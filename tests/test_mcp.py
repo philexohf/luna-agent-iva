@@ -51,7 +51,7 @@ def _make(tmp_path, **kw):
         return client
 
     mgr = MCPManager(tmp_path / "mcp" / "servers.json", client_factory=factory, secret_resolver=lambda ref: f"tok:{ref}")
-    server = MCPServer(id="cloud", name="vimo cloud", url="http://example/mcp", token_ref="MCP_CLOUD_TOKEN")
+    server = MCPServer(id="cloud", name="vision cloud", url="http://example/mcp", token_ref="MCP_CLOUD_TOKEN")
     mgr.upsert(server)
     return mgr, created
 
@@ -62,8 +62,8 @@ def test_mcp_tools_mapping_and_execution(tmp_path):
     assert result["ok"] is True
     assert result["tool_count"] == 2
     tools = {t.name: t for t in mgr.to_tools()}
-    assert set(tools) == {"mcp__vimo_cloud__inspect_batch", "mcp__vimo_cloud__delete_model"}
-    tool = tools["mcp__vimo_cloud__inspect_batch"]
+    assert set(tools) == {"mcp__vision_cloud__inspect_batch", "mcp__vision_cloud__delete_model"}
+    tool = tools["mcp__vision_cloud__inspect_batch"]
     assert tool.approval_tier is ApprovalTier.ASK
     assert tool.requires_confirmation() is True
     assert tool.readonly is True
@@ -83,7 +83,7 @@ def test_mcp_allowlist_filters_tools(tmp_path):
     server.allow = ["inspect_batch"]
     mgr.upsert(server)
     mgr.test_connection("cloud")
-    assert [t.name for t in mgr.to_tools()] == ["mcp__vimo_cloud__inspect_batch"]
+    assert [t.name for t in mgr.to_tools()] == ["mcp__vision_cloud__inspect_batch"]
 
 
 def test_mcp_failure_prefix_and_health(tmp_path):

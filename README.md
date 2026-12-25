@@ -16,9 +16,10 @@
 - 采集与设备联动：支持模拟相机、UVC 摄像头（如 Logitech C270）、模拟 PLC 和 Modbus TCP，能按「触发 → 采集 → 推理 → 信号回写」跑完一个周期。
 - 质量回归：判定和报告只认 `RunRecord` 这一份证据；误判漏判记为反馈工单，加入回归集后可以和历史版本对比，还能导出只读诊断包。
 - 知识库与工具：项目级、全局两级 RAG 知识库，可以接入 MCP 服务并动态注册工具。
+- 技能（Skills）：内置需求澄清、方案设计、采集排障、模型评估与阈值、部署验收 5 个 SOP 技能，也支持全局和项目级自定义技能卡；运行时注入 system prompt，智能体按匹配技能读取并执行。技能回答“怎么做”，知识库负责“查资料”，MCP 负责“接外部工具”。
 - 部署验收：检查目标环境，生成离线部署包（模型权重、独立脚本、校验清单），在目标环境自检并留下验收记录。
 - 安全与审计：审批默认拒绝、路径作用域限制、凭据读取拦截、可选的登录认证和多用户隔离，关键操作有审计和计量记录。
-- 工作台：深色三栏界面。左侧放项目、会话、记忆和工作区文件，中间是对话，右侧是方案、设备、任务、知识库、反馈、诊断、模型、部署、MCP 和审计面板。
+- 工作台：深色三栏界面。左侧放项目、当前项目详情、记忆和工作区文件，中间是对话，右侧是方案、设备、任务、反馈、诊断、模型、部署和审计面板；顶部提供知识库、技能、MCP、状态机和刷新入口。
 
 ## 使用流程
 
@@ -43,7 +44,7 @@ frontend/ (React + Vite) ──HTTP/SSE──▶ industrial/server.py (FastAPI)
 
 ```text
 engine/               通用智能体引擎（对话循环、工具、审批、任务、审计、RAG、MCP 等）
-industrial/           工业视觉应用层（项目、方案、视觉、采集、PLC、反馈、诊断、部署、服务端）
+industrial/           工业视觉应用层（项目、方案、视觉、采集、PLC、技能、反馈、诊断、部署、服务端）
 frontend/             React 18 + Vite + Ant Design 工作台
 tests/                单元测试、集成测试和边界测试
 cli.py                命令行入口（serve / chat / projects / doctor）
@@ -171,9 +172,11 @@ cd frontend && npm run dev
 
 ## 工作台
 
-- 左侧栏：项目列表、会话记录、当前项目配置、需求采集表、项目记忆和工作区文件。工作区文件按目录分组显示缩略图，可以预览、刷新、删除。
-- 中间对话区：多轮对话、任务清单、思考过程和 Markdown 渲染。输入框左下有 `+` 上传图片、麦克风语音输入，可以切换规划/执行模式和模型；顶部可清空对话，右下角 `↑` 发送。语音输入基于浏览器 Web Speech API（推荐 Chrome / Edge），识别文字自动追加到输入框。
-- 右侧面板（可折叠）：方案预览、采集设备、运行任务、知识库、反馈回归、诊断、模型管理、部署验收、MCP 和审计。
+- 左侧栏：项目列表、项目配置、需求采集、项目记忆和工作区文件。工作区文件归属当前项目，按目录分组显示缩略图，支持预览、删除和全部清空；空工作区可直接「去采集」。
+- 中间对话区：多轮对话、任务清单、思考过程和 Markdown 渲染。输入框左下提供 `+` 上传图片、麦克风语音输入、规划/执行模式和模型切换，右侧提供会话记录、清空对话与 `↑` 发送。语音输入基于浏览器 Web Speech API（推荐 Chrome / Edge），识别文字自动追加到输入框。
+- 顶部栏：知识库、技能、MCP、任务状态机、刷新和工作台收起/展开按钮。
+- 右侧面板（可折叠）：方案预览、采集设备、运行任务、反馈回归、诊断、模型管理、部署验收和审计。
+- 技能管理：点击顶部「技能」可查看内置技能、新增/编辑/删除全局或项目技能，并查看完整 Markdown 规范。
 - 规划 / 执行模式：规划模式只读，写操作会被拒绝；切到执行模式才能采集、推理、改方案和部署，高风险操作仍然要人工审批。
 - 审批与问答：工具调用需要确认或智能体发起澄清时会弹框；超时没响应的话，确认框按拒绝处理，问答按默认选项处理。
 
@@ -190,6 +193,7 @@ cd frontend && npm run dev
 | PLC 与设备 | `/api/plcs`、`/api/plcs/{id}/status`、`/api/plcs/{id}/cycle`、`/api/projects/{pid}/cycles`、`/api/devices/snapshots`、`/api/devices/snapshot`、`/api/devices/restore` |
 | 模型与设置 | `GET/POST/DELETE /api/models`、`GET/POST /api/settings` |
 | 知识库 | `GET/POST/DELETE /api/knowledge`、`POST /api/knowledge/search` |
+| 技能 | `GET/POST/DELETE /api/skills`、`GET /api/skills/{name}` |
 | 质量与交付 | `/api/projects/{pid}/feedback`、`/api/projects/{pid}/regression`、`/api/runs/{run_id}/regression-eval`、`/api/projects/{pid}/diagnostics`、`/api/diagnostics/{id}`、`/api/projects/{pid}/deployments*`、`/api/deployments/{id}/verify|accept` |
 | 平台与治理 | `/api/mcp*`、`/api/sessions*`、`/api/audit`、`/api/usage`、`/api/health`、`/api/info`、`/api/state`、`/api/auth/login`、`/api/auth/logout` |
 
@@ -210,10 +214,12 @@ cd frontend && npm run dev
 │   ├── runs/                      # RunRecord 证据记录
 │   ├── solutions/<sid>/           # 方案版本与制品
 │   ├── knowledge/                 # 项目级知识库文档
+│   ├── skills/                    # 项目级自定义技能（Markdown SOP）
 │   └── traces/                    # 项目事件追踪
 ├── devices/                       # cameras.json / plcs.json
 ├── models/                        # models.json 与各模型权重
 ├── RAG/                           # 全局知识库文档
+├── skills/                        # 全局自定义技能（Markdown SOP）
 ├── jobs/                          # 后台任务持久化
 ├── mcp/                           # MCP 服务配置（密钥引用不落明文）
 ├── agent/                         # 计量与审计数据库、日志

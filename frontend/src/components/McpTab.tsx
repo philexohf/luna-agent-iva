@@ -84,6 +84,9 @@ export function McpTab({ onUnauthorized }: { onUnauthorized: () => void }) {
     Modal.confirm({
       title: '删除 MCP 服务器',
       content: `确认删除 ${server.name}（${server.id}）？`,
+      okText: '删除',
+      cancelText: '取消',
+      okButtonProps: { danger: true },
       onOk: async () => {
         try {
           await endpoints.deleteMcpServer(server.id)
@@ -143,7 +146,7 @@ export function McpTab({ onUnauthorized }: { onUnauthorized: () => void }) {
           <label className="muted">服务器 ID</label>
           <Input value={form.id} onChange={(e) => setForm({ ...form, id: e.target.value })} placeholder="cloud" />
           <label className="muted">名称</label>
-          <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="ViMo Cloud" />
+          <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="视觉云平台" />
           <label className="muted">URL</label>
           <Input value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} placeholder="http://.../mcp" />
           <label className="muted">传输协议</label>

@@ -74,10 +74,25 @@ export function DeploymentTab({ projectId, refreshTick, onRefresh, onUnauthorize
 
   const doPackage = async () => {
     if (!projectId) return
+    let target: Record<string, unknown>
     try {
-      const target = parseTarget()
-      if (!window.confirm('生成部署包（模型/配置/自检脚本）并写入项目？')) return
-      setBusy(true)
+      target = parseTarget()
+    } catch {
+      return
+    }
+    const confirmed = await new Promise<boolean>((resolve) => {
+      Modal.confirm({
+        title: '生成部署包',
+        content: '将生成部署包（模型 / 配置 / 自检脚本）并写入项目，确认继续？',
+        okText: '生成',
+        cancelText: '取消',
+        onOk: () => resolve(true),
+        onCancel: () => resolve(false),
+      })
+    })
+    if (!confirmed) return
+    setBusy(true)
+    try {
       const data = await endpoints.packageDeployment(projectId, {
         solution_id: solutionId || undefined,
         target_env: target,

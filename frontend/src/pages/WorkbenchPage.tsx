@@ -13,6 +13,7 @@ import { DevicesTab } from '../components/DevicesTab'
 import { RunsTab } from '../components/RunsTab'
 import { McpTab } from '../components/McpTab'
 import { KnowledgeTab } from '../components/KnowledgeTab'
+import { SkillsTab } from '../components/SkillsTab'
 import { FeedbackTab } from '../components/FeedbackTab'
 import { DiagnosticsTab } from '../components/DiagnosticsTab'
 import { DeploymentTab } from '../components/DeploymentTab'
@@ -38,6 +39,7 @@ export function WorkbenchPage() {
   const [sessionsOpen, setSessionsOpen] = useState(false)
   const [panelTab, setPanelTab] = useState('solutions')
   const [knowledgeOpen, setKnowledgeOpen] = useState(false)
+  const [skillsOpen, setSkillsOpen] = useState(false)
   const [mcpOpen, setMcpOpen] = useState(false)
   const [rightOpen, setRightOpen] = useState(true)
   const [agentState, setAgentState] = useState('idle')
@@ -240,6 +242,7 @@ export function WorkbenchPage() {
           <div className="topbar-left" />
           <div className="topbar-right">
             <button type="button" className="ghost-btn" onClick={() => setKnowledgeOpen(true)}>知识库</button>
+            <button type="button" className="ghost-btn" onClick={() => setSkillsOpen(true)}>技能</button>
             <button type="button" className="ghost-btn" onClick={() => setMcpOpen(true)}>MCP</button>
             <span
               className="state-symbol"
@@ -401,6 +404,23 @@ export function WorkbenchPage() {
       >
         <div style={{ maxHeight: '70vh', overflowY: 'auto' }}>
           <KnowledgeTab
+            projectId={currentProjectId}
+            refreshTick={refreshTick}
+            onRefresh={onProjectRefresh}
+            onUnauthorized={() => setNeedsLogin(true)}
+          />
+        </div>
+      </Modal>
+
+      <Modal
+        open={skillsOpen}
+        title="技能"
+        footer={null}
+        onCancel={() => setSkillsOpen(false)}
+        width={820}
+      >
+        <div style={{ maxHeight: '70vh', overflowY: 'auto' }}>
+          <SkillsTab
             projectId={currentProjectId}
             refreshTick={refreshTick}
             onRefresh={onProjectRefresh}

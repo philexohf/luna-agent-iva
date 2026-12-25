@@ -345,6 +345,39 @@ export const endpoints = {
     apiDelete<{ ok: boolean; name: string }>(
       `/api/knowledge?scope=${encodeURIComponent(scope)}&name=${encodeURIComponent(name)}&project_id=${encodeURIComponent(pid)}`,
     ),
+  skills: (pid: string) =>
+    api<{
+      project_id: string | null
+      builtin_count: number
+      global_count: number
+      project_count: number
+      skills: Array<{
+        name: string
+        description: string
+        scope: 'builtin' | 'global' | 'project'
+        file: string
+        size: number
+        modified: string
+        readonly: boolean
+      }>
+    }>(`/api/skills?project_id=${encodeURIComponent(pid)}`),
+  getSkill: (name: string, scope: string, pid: string) =>
+    api<{ name: string; description: string; scope: string; file: string; content: string; readonly: boolean }>(
+      `/api/skills/${encodeURIComponent(name)}?scope=${encodeURIComponent(scope)}&project_id=${encodeURIComponent(pid)}`,
+    ),
+  addSkill: (payload: {
+    name: string
+    content: string
+    description?: string
+    scope: 'global' | 'project'
+    project_id?: string
+    overwrite?: boolean
+  }) =>
+    apiPost<{ ok: boolean; name: string; description: string; scope: string; file: string; size: number }>('/api/skills', payload),
+  deleteSkill: (scope: string, name: string, pid: string) =>
+    apiDelete<{ ok: boolean; name: string; scope: string }>(
+      `/api/skills?scope=${encodeURIComponent(scope)}&name=${encodeURIComponent(name)}&project_id=${encodeURIComponent(pid)}`,
+    ),
   searchKnowledge: (query: string, pid: string, top_k = 4) =>
     apiPost<{ query: string; hits: Array<{ scope: string; section: string; text: string; score: number; bm25: number; vector: number }> }>(
       '/api/knowledge/search',

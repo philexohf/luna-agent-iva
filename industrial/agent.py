@@ -21,6 +21,7 @@ from .mcp.client import MCPManager
 from .project import ProjectStore
 from .runs import RunStore
 from .session import SessionStore
+from .skills import SkillStore
 from .solution import SolutionStore
 from .tools import make_tools
 from .vision.models import VisionModelRegistry
@@ -56,6 +57,8 @@ PLAN_ALLOWED_EXTRA = {
     "mcp_servers",
     "knowledge_search",
     "knowledge_list",
+    "skill_list",
+    "skill_read",
     "feedback_list",
     "feedback_compare",
     "regression_eval",
@@ -89,6 +92,7 @@ class IndustrialAgent(AgentCore):
         acquisition_service: AcquisitionService | None = None,
         trigger_service: TriggerService | None = None,
         knowledge_service: KnowledgeService | None = None,
+        skill_store: SkillStore | None = None,
         feedback_store: FeedbackStore | None = None,
         diagnostics_service: DiagnosticsService | None = None,
         deployment_service: DeploymentService | None = None,
@@ -123,6 +127,7 @@ class IndustrialAgent(AgentCore):
         self.knowledge = knowledge_service or KnowledgeService(
             self.projects, data_dir=self.base_dir
         )
+        self.skills = skill_store or SkillStore(self.projects, data_dir=self.base_dir)
         self.feedback = feedback_store or FeedbackStore(self.projects, self.runs)
         self.diagnostics = diagnostics_service or DiagnosticsService(
             self.projects,
@@ -198,6 +203,7 @@ class IndustrialAgent(AgentCore):
             acquisition_service=self.acquisition,
             trigger_service=self.trigger,
             knowledge_service=self.knowledge,
+            skill_store=self.skills,
             feedback_store=self.feedback,
             diagnostics_service=self.diagnostics,
             deployment_service=self.deployment,
@@ -325,6 +331,12 @@ class IndustrialAgent(AgentCore):
             ])
             if names:
                 parts.append("- 可用文档：" + "、".join(names) + (" …" if len(ks.get("documents", [])) > len(names) else ""))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            catalog = self.skills.catalog(project_id=self.current_project_id, user_id=self.user_id)
+            if catalog:
+                parts.extend(["", catalog])
         except Exception:  # noqa: BLE001
             pass
         parts.extend([

@@ -180,6 +180,8 @@ export function DevicesTab({ projectId, models, solutions, refreshTick, onRefres
     Modal.confirm({
       title: '恢复设备快照',
       content: `将恢复相机/PLC 参数与 IO 状态到快照 ${snapshotId}，确认？`,
+      okText: '恢复',
+      cancelText: '取消',
       onOk: async () => {
         try {
           const data = await endpoints.restoreDeviceSnapshot(snapshotId, projectId)

@@ -20,7 +20,7 @@ from .util import (
 )
 
 ALLOWED_STATUS = ("draft", "previewing", "exported", "archived")
-ARTIFACT_KINDS = ("script", "smg", "report", "exe")
+ARTIFACT_KINDS = ("script", "report", "exe")
 
 
 @dataclass

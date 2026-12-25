@@ -1449,6 +1449,78 @@ def build_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"query": body.get("query"), "hits": hits}
 
+    # ---------- 技能库（Skills） ----------
+
+    @app.get("/api/skills")
+    def list_skills(request: Request, project_id: str = Query("")) -> dict[str, Any]:
+        uid = _uid(request)
+        ag = _agent_for(uid)
+        pid = project_id or getattr(ag, "current_project_id", None)
+        try:
+            return ag.skills.summary(project_id=pid or None, user_id=uid)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="项目不存在") from exc
+
+    @app.get("/api/skills/{name}")
+    def get_skill(request: Request, name: str, scope: str = Query(""), project_id: str = Query("")) -> dict[str, Any]:
+        uid = _uid(request)
+        ag = _agent_for(uid)
+        pid = project_id or getattr(ag, "current_project_id", None)
+        try:
+            return ag.skills.read_skill(name, scope=scope or None, project_id=pid or None, user_id=uid)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="项目不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/skills")
+    def save_skill(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        uid = _uid(request)
+        ag = _agent_for(uid)
+        scope = str(body.get("scope") or "project")
+        if scope not in ("global", "project"):
+            raise HTTPException(status_code=400, detail="scope 只支持 global / project")
+        pid = str(body.get("project_id") or getattr(ag, "current_project_id", None) or "") or None
+        if scope == "project" and not pid:
+            raise HTTPException(status_code=400, detail="项目级技能需要 project_id 或先打开项目")
+        try:
+            return ag.skills.save_skill(
+                str(body.get("name") or ""),
+                str(body.get("content") or ""),
+                description=str(body.get("description") or ""),
+                scope=scope,
+                project_id=pid if scope == "project" else None,
+                user_id=uid,
+                overwrite=bool(body.get("overwrite", False)),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="项目不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/skills")
+    def remove_skill(
+        request: Request,
+        scope: str = Query("project"),
+        name: str = Query(...),
+        project_id: str = Query(""),
+    ) -> dict[str, Any]:
+        uid = _uid(request)
+        ag = _agent_for(uid)
+        if scope == "builtin":
+            raise HTTPException(status_code=400, detail="不允许删除内置技能")
+        if scope not in ("global", "project"):
+            raise HTTPException(status_code=400, detail="scope 只支持 global / project")
+        pid = project_id or getattr(ag, "current_project_id", None) or None
+        if scope == "project" and not pid:
+            raise HTTPException(status_code=400, detail="缺少 project_id")
+        try:
+            return ag.skills.delete_skill(name, scope=scope, project_id=pid if scope == "project" else None, user_id=uid)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="项目不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     # ---------- MCP ----------
 
     @app.get("/api/mcp")

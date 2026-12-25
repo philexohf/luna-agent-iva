@@ -22,6 +22,7 @@ from .requirements import assess_requirements
 from .trigger import TriggerService
 from .project import ProjectStore
 from .runs import RunStore
+from .skills import SkillStore
 from .solution import SolutionStore
 from .util import (
     FAILED_DENY,
@@ -62,6 +63,7 @@ class ToolContext:
         acquisition_service: AcquisitionService | None,
         trigger_service: TriggerService | None,
         knowledge_service: KnowledgeService | None,
+        skill_store: SkillStore | None,
         feedback_store: FeedbackStore | None,
         diagnostics_service: DiagnosticsService | None,
         deployment_service: DeploymentService | None,
@@ -82,6 +84,7 @@ class ToolContext:
         self.acquisition = acquisition_service
         self.trigger = trigger_service
         self.knowledge = knowledge_service
+        self.skills = skill_store
         self.feedback = feedback_store
         self.diagnostics = diagnostics_service
         self.deployment = deployment_service
@@ -151,6 +154,7 @@ def make_tools(
     acquisition_service: AcquisitionService | None = None,
     trigger_service: TriggerService | None = None,
     knowledge_service: KnowledgeService | None = None,
+    skill_store: SkillStore | None = None,
     feedback_store: FeedbackStore | None = None,
     diagnostics_service: DiagnosticsService | None = None,
     deployment_service: DeploymentService | None = None,
@@ -173,6 +177,7 @@ def make_tools(
         acquisition_service=acquisition_service,
         trigger_service=trigger_service,
         knowledge_service=knowledge_service,
+        skill_store=skill_store,
         feedback_store=feedback_store,
         diagnostics_service=diagnostics_service,
         deployment_service=deployment_service,
@@ -993,6 +998,69 @@ def make_tools(
             name, scope=scope, project_id=pid, user_id=user_id
         ))
 
+    def skill_list(args: dict[str, Any]) -> str:
+        if ctx.skills is None:
+            return _json({"skills": [], "note": "技能库未装配"})
+        pid = ctx.pid(args, required=False)
+        data = ctx.skills.summary(project_id=pid, user_id=user_id)
+        return _json(data)
+
+    def skill_read(args: dict[str, Any]) -> str:
+        if ctx.skills is None:
+            return f"{FAILED_EXEC} 技能库未装配"
+        name = str(args.get("name") or "").strip()
+        if not name:
+            return _fail("缺少 name")
+        scope = str(args.get("scope") or "").strip() or None
+        if scope is not None and scope not in ("builtin", "global", "project"):
+            return _fail("scope 只支持 builtin / global / project")
+        pid = ctx.pid(args, required=False)
+        return _json(ctx.skills.read_skill(name, scope=scope, project_id=pid, user_id=user_id))
+
+    def skill_save(args: dict[str, Any]) -> str:
+        if ctx.skills is None:
+            return f"{FAILED_EXEC} 技能库未装配"
+        name = str(args.get("name") or "").strip()
+        content = str(args.get("content") or "")
+        if not name or not content.strip():
+            return _fail("缺少 name 或 content")
+        scope = str(args.get("scope") or "project")
+        if scope not in ("global", "project"):
+            return _fail("scope 只支持 global / project")
+        pid = ctx.pid(args, required=False) if scope == "project" else None
+        denied = ctx.approve("skill_save", args)
+        if denied:
+            return denied
+        return _json(ctx.skills.save_skill(
+            name,
+            content,
+            description=str(args.get("description") or ""),
+            scope=scope,
+            project_id=pid,
+            user_id=user_id,
+            overwrite=bool(args.get("overwrite", False)),
+        ))
+
+    def skill_delete(args: dict[str, Any]) -> str:
+        if ctx.skills is None:
+            return f"{FAILED_EXEC} 技能库未装配"
+        name = str(args.get("name") or "").strip()
+        if not name:
+            return _fail("缺少 name")
+        scope = str(args.get("scope") or "project")
+        if scope not in ("global", "project"):
+            return _fail("scope 只支持 global / project")
+        pid = ctx.pid(args, required=False) if scope == "project" else None
+        denied = ctx.approve("skill_delete", args)
+        if denied:
+            return denied
+        return _json(ctx.skills.delete_skill(
+            name,
+            scope=scope,
+            project_id=pid,
+            user_id=user_id,
+        ))
+
     def requirements_assess(args: dict[str, Any]) -> str:
         pid = ctx.pid(args)
         project = projects.get(pid, owner=user_id)
@@ -1664,6 +1732,61 @@ def make_tools(
             cost_hint=_FREE,
             approval_tier=ApprovalTier.ALLOW,
             check_fn=lambda: knowledge_service is not None,
+        ),
+        Tool(
+            name="skill_list",
+            description="列出可用技能（内置 + 全局 + 项目级 SOP 技能卡）",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(skill_list),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: skill_store is not None,
+        ),
+        Tool(
+            name="skill_read",
+            description="读取指定技能的完整操作规范正文；执行匹配任务前先读取并遵循步骤",
+            parameters={
+                "name": {"type": "string", "description": "技能名称"},
+                "scope": {"type": "string", "description": "builtin / global / project（可选，默认自动查找）", "optional": True},
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(skill_read),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: skill_store is not None,
+        ),
+        Tool(
+            name="skill_save",
+            description="保存或覆盖全局/项目级技能卡（Markdown，需确认）",
+            parameters={
+                "name": {"type": "string", "description": "技能名称"},
+                "content": {"type": "string", "description": "技能正文（Markdown）"},
+                "description": {"type": "string", "description": "技能简介（可选）", "optional": True},
+                "scope": {"type": "string", "description": "project / global（可选，默认 project）", "optional": True},
+                "overwrite": {"type": "boolean", "description": "是否覆盖同名技能（可选）", "optional": True},
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(skill_save),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+            check_fn=lambda: skill_store is not None,
+        ),
+        Tool(
+            name="skill_delete",
+            description="删除全局/项目级技能卡（需确认；内置技能不可删除）",
+            parameters={
+                "name": {"type": "string", "description": "技能名称"},
+                "scope": {"type": "string", "description": "project / global（可选，默认 project）", "optional": True},
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(skill_delete),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+            check_fn=lambda: skill_store is not None,
         ),
         Tool(
             name="knowledge_add",
