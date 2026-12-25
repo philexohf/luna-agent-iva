@@ -36,6 +36,7 @@ export function WorkbenchPage() {
   const [loginBusy, setLoginBusy] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [sessionsOpen, setSessionsOpen] = useState(false)
+  const [panelTab, setPanelTab] = useState('solutions')
   const [knowledgeOpen, setKnowledgeOpen] = useState(false)
   const [mcpOpen, setMcpOpen] = useState(false)
   const [rightOpen, setRightOpen] = useState(true)
@@ -170,6 +171,11 @@ export function WorkbenchPage() {
     void refreshAll()
   }
 
+  const goCapture = () => {
+    setPanelTab('devices')
+    setRightOpen(true)
+  }
+
   const clearHistory = async () => {
     try {
       await endpoints.clearHistory()
@@ -209,6 +215,7 @@ export function WorkbenchPage() {
           memory={memory}
           files={files}
           onRefresh={onProjectRefresh}
+          onGoCapture={goCapture}
           onUnauthorized={() => setNeedsLogin(true)}
         />
         <div className="sidebar-footer">
@@ -242,7 +249,14 @@ export function WorkbenchPage() {
             >
               <ApartmentOutlined />
             </span>
-            <button type="button" className="ghost-btn" onClick={() => void refreshAll()}>刷新</button>
+            <button
+              type="button"
+              className="ghost-btn"
+              title="同步后端状态（项目 / 文件 / 任务）"
+              onClick={() => void refreshAll()}
+            >
+              刷新
+            </button>
             <button
               type="button"
               className={`ghost-btn icon-btn ${rightOpen ? 'active' : ''}`}
@@ -277,7 +291,8 @@ export function WorkbenchPage() {
           {info ? (
             <Tabs
               size="small"
-              defaultActiveKey="solutions"
+              activeKey={panelTab}
+              onChange={setPanelTab}
               items={[
                 {
                   key: 'solutions',

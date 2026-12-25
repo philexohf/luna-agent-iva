@@ -11,10 +11,11 @@ interface Props {
   memory: string
   files: Array<{ path: string; size: number; readable: boolean }>
   onRefresh: () => void
+  onGoCapture?: () => void
   onUnauthorized: () => void
 }
 
-export function ProjectPanel({ projects, currentProjectId, project, memory, files, onRefresh, onUnauthorized }: Props) {
+export function ProjectPanel({ projects, currentProjectId, project, memory, files, onRefresh, onGoCapture, onUnauthorized }: Props) {
   const [createOpen, setCreateOpen] = useState(false)
   const [newName, setNewName] = useState('')
   const [newSpec, setNewSpec] = useState(JSON.stringify({
@@ -234,8 +235,12 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
               <details className="side-details">
                 <summary>
                   <span>需求采集</span>
-                  <Tag color={requirements.complete ? 'green' : 'orange'}>
-                    {requirements.complete ? '齐全' : `缺 ${requirements.missing_required.length} 项`}
+                  <Tag
+                    color={requirements.complete ? 'green' : 'orange'}
+                    title={requirements.complete ? '需求已齐全' : `待补：${requirements.missing_required.join('、')}`}
+                    style={!requirements.complete ? { color: '#fa8c16', borderColor: 'rgba(250, 140, 22, 0.4)', background: 'rgba(250, 140, 22, 0.1)' } : undefined}
+                  >
+                    {requirements.complete ? '齐全' : `待补 ${requirements.missing_required.length} 项`}
                   </Tag>
                 </summary>
                 <div className="details-body">
@@ -250,7 +255,7 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
             <details className="side-details">
               <summary>
                 <span>项目记忆</span>
-                <button type="button" className="mini-btn" onClick={(e) => { e.preventDefault(); e.stopPropagation(); setMemOpen(true) }}>追加</button>
+                <button type="button" className="mini-btn" onClick={(e) => { e.preventDefault(); e.stopPropagation(); setMemOpen(true) }}>补充记忆</button>
               </summary>
               <pre className="code" style={{ maxHeight: 200 }}>{memory || '（空）'}</pre>
             </details>
@@ -261,31 +266,41 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
               <details className="side-details" open>
                 <summary>
                   <span className="workspace-project-name" title={project.name}>{project.name}</span>
-                  <span
-                    className="workspace-project-actions"
-                    onClick={(e) => {
-                      e.preventDefault()
-                      e.stopPropagation()
-                    }}
-                  >
-                    <span className="file-meta">{files.length}</span>
-                    <Popconfirm
-                      title="清空工作区文件？"
-                      description={`将永久删除「${project.name}」工作区内的全部 ${files.length} 个文件（含采集图片），且不可恢复。`}
-                      okText="全部删除"
-                      cancelText="取消"
-                      okButtonProps={{ danger: true }}
-                      onConfirm={() => void clearAllFiles()}
-                      disabled={files.length === 0}
+                  {files.length > 0 && (
+                    <span
+                      className="workspace-project-actions"
+                      onClick={(e) => {
+                        e.preventDefault()
+                        e.stopPropagation()
+                      }}
                     >
-                      <button type="button" className="mini-btn danger" disabled={files.length === 0}>
-                        全部删除
-                      </button>
-                    </Popconfirm>
-                  </span>
+                      <span className="file-meta">{files.length}</span>
+                      <Popconfirm
+                        title="清空工作区文件？"
+                        description={`将永久删除「${project.name}」工作区内的全部 ${files.length} 个文件（含采集图片），且不可恢复。`}
+                        okText="全部删除"
+                        cancelText="取消"
+                        okButtonProps={{ danger: true }}
+                        onConfirm={() => void clearAllFiles()}
+                      >
+                        <button type="button" className="mini-btn danger">
+                          全部删除
+                        </button>
+                      </Popconfirm>
+                    </span>
+                  )}
                 </summary>
                 <div className="side-files">
-                {files.length === 0 && <div className="side-empty">工作区为空</div>}
+                {files.length === 0 && (
+                  <div className="side-empty workspace-empty">
+                    <span>工作区为空</span>
+                    {onGoCapture && (
+                      <button type="button" className="mini-btn" onClick={onGoCapture}>
+                        去采集
+                      </button>
+                    )}
+                  </div>
+                )}
                 {folders.map(([folder, items]) => (
                   <details key={folder} className="side-folder" open>
                     <summary>
@@ -343,7 +358,7 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
         <Input.TextArea rows={10} value={editSpec} onChange={(e) => setEditSpec(e.target.value)} />
       </Modal>
 
-      <Modal open={memOpen} title="添加记忆" onOk={() => void appendMemory()} onCancel={() => setMemOpen(false)}>
+      <Modal open={memOpen} title="补充项目记忆" onOk={() => void appendMemory()} onCancel={() => setMemOpen(false)}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <select
             value={memSection}
