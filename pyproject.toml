@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "luna_industrial"
+version = "0.1.0"
+description = "露娜工业智能体：面向工业视觉检测的方案智能体"
+readme = "README.md"
+license = "Apache-2.0"
+authors = [
+    { name = "Zhang Fei" },
+]
+requires-python = ">=3.10"
+dependencies = [
+    "PyYAML>=6.0",
+]
+
+[project.scripts]
+luna-industrial = "luna_industrial.industrial.cli:main"
+
+[project.optional-dependencies]
+engine = [
+    "openai>=1.0",
+    "fastapi>=0.100",
+    "uvicorn>=0.22",
+    "pydantic>=2.0",
+]
+vision = [
+    "Pillow>=9.0",
+    "numpy>=1.21",
+]
+mcp = [
+    "mcp>=1.0",
+]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.24",
+]
+
+[tool.setuptools]
+packages = [
+    "luna_industrial",
+    "luna_industrial.engine",
+    "luna_industrial.industrial",
+    "luna_industrial.industrial.mcp",
+    "luna_industrial.industrial.vision",
+    "luna_industrial.industrial.adapters",
+    "luna_industrial.industrial.adapters.camera",
+    "luna_industrial.industrial.adapters.plc",
+]
+
+[tool.setuptools.package-dir]
+luna_industrial = "."
+
+[tool.setuptools.package-data]
+"luna_industrial.industrial" = ["prompts/*.md", "chains/*.yaml", "static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["docs", "frontend", "node_modules", ".venv", "__pycache__"]

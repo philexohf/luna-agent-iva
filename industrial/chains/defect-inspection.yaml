@@ -1,0 +1,48 @@
+id: defect-inspection
+name: 缺陷检测方案搭建
+subject: industrial-vision
+entry: s1
+steps:
+  - id: s1
+    step: clarify
+    tools: [project_update, project_memory_read]
+    prompt: |
+      当前环节：需求澄清。缺工件、缺陷类型、节拍、判定口径时最多问一次，
+      然后按合理默认写入项目 spec 并说明假设。
+    complete_on: tool:project_update
+    next: s2
+
+  - id: s2
+    step: propose
+    tools: [vision_models, solution_create]
+    prompt: |
+      当前环节：方案提案。列出候选模型与参数、判定规则、预期误检/漏检风险；
+      创建 draft 方案（不要把未验证参数写成定论）。
+    complete_on: tool:solution_create
+    next: s3
+
+  - id: s3
+    step: trial
+    tools: [vision_run, vision_overlay, vision_metrics]
+    prompt: |
+      当前环节：试跑。必须调用 vision_run；依据 RunRecord 说明哪些图 NG、
+      判据是什么、哪些结论尚未验证。
+    complete_on: tool:vision_run
+    on_fail: s4
+    next: s4
+
+  - id: s4
+    step: review
+    tools: [solution_apply]
+    prompt: |
+      当前环节：定稿。把定稿参数写回方案（solution_apply），
+      并给出导出前检查清单；不得用模型自评替代 RunRecord。
+    complete_on: tool:solution_apply
+    next: s5
+
+  - id: s5
+    step: handoff
+    exit: true
+    complete_on: text
+    prompt: |
+      收尾：给出本方案的一页摘要（模型/哈希/参数/判据/验证结论/未决项）。

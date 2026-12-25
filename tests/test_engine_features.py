@@ -1,0 +1,198 @@
+"""引擎增强：统一审批闸门、空回复 nudge、参数校验、异步任务管理器。"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+
+from luna_industrial.engine.agent import AgentCore
+from luna_industrial.engine.jobs import JobManager
+from luna_industrial.engine.tools import ApprovalTier, Tool, is_failed_result
+from luna_industrial.industrial.agent import IndustrialAgent
+
+from _fakes import FakeLLM
+
+
+class _MiniAgent(AgentCore):
+    def __init__(self, tmp_path, handler, confirm=None):
+        super().__init__(
+            llm=FakeLLM([]),
+            agent_root=str(tmp_path / "agent"),
+            log_enabled=False,
+        )
+        self.system_prompt = ""
+        self._custom = Tool(
+            name="risky",
+            description="risk tool",
+            parameters={},
+            handler=handler,
+            approval_tier=ApprovalTier.ASK,
+        )
+        self._all_tools = [self._custom]
+        self.tool_map = {"risky": self._custom}
+        self.approval_callback = confirm
+
+    @property
+    def tools(self):
+        return self._all_tools
+
+
+def test_engine_central_approval_gate_fails_closed(tmp_path):
+    calls = []
+
+    def handler(args):
+        calls.append(args)
+        return "executed"
+
+    agent_deny = _MiniAgent(tmp_path, handler, confirm=None)
+    out = agent_deny._execute_tool("risky", {})
+    assert out.startswith("安全拒绝") and is_failed_result(out)
+    assert calls == []
+
+    agent_no = _MiniAgent(tmp_path / "b", handler, confirm=lambda _n, _a: False)
+    out = agent_no._execute_tool("risky", {})
+    assert out.startswith("安全拒绝") and calls == []
+
+    agent_yes = _MiniAgent(tmp_path / "c", handler, confirm=lambda _n, _a: True)
+    assert agent_yes._execute_tool("risky", {}) == "executed"
+    assert calls == [{}]
+
+
+def test_industrial_confirm_called_once_not_twice(tmp_path):
+    confirm_calls = []
+
+    def confirm(name, args):
+        confirm_calls.append(name)
+        return True
+
+    agent = IndustrialAgent(
+        llm=FakeLLM([
+            {"tool_calls": [{"name": "vision_run", "args": {"model_id": "builtin-anomaly-v1", "images": ["ng.png"]}}]},
+            "完成",
+        ]),
+        data_dir=tmp_path / "data",
+        confirm=confirm,
+        max_turns=4,
+    )
+    p = agent.projects.create("P")
+    agent.set_current_project(p.id)
+    img = Image.new("RGB", (100, 100), (128, 128, 128))
+    ImageDraw.Draw(img).rectangle([10, 10, 49, 49], fill=(5, 5, 5))
+    img.save(agent.projects.workspace(p.id) / "ng.png")
+    assert "完成" in agent.chat("试跑")
+    assert confirm_calls.count("vision_run") == 1
+
+
+def test_engine_tool_validate_types_and_enum():
+    tool = Tool(
+        name="t",
+        description="d",
+        parameters={
+            "n": {"type": "number"},
+            "arr": {"type": "array"},
+            "obj": {"type": "object"},
+            "mode": {"type": "string", "enum": ["a", "b"]},
+        },
+        handler=lambda _a: "",
+    )
+    assert tool.validate({"n": 1.5, "arr": [1], "obj": {"x": 1}, "mode": "a"}) is None
+    assert "number" in tool.validate({"n": True, "arr": [], "obj": {}, "mode": "a"})
+    assert "number" in tool.validate({"n": "1.5", "arr": [], "obj": {}, "mode": "a"})
+    assert "array" in tool.validate({"n": 1, "arr": "x", "obj": {}, "mode": "a"})
+    assert "object" in tool.validate({"n": 1, "arr": [], "obj": [1], "mode": "a"})
+    assert "取值非法" in tool.validate({"n": 1, "arr": [], "obj": {}, "mode": "c"})
+
+
+def test_empty_response_nudge_retries_then_succeeds(tmp_path):
+    llm = FakeLLM(["", "有效回答"])
+    agent = IndustrialAgent(llm=llm, data_dir=tmp_path / "data", confirm=lambda *_: True, max_turns=4)
+    answer = agent.chat("你好")
+    assert answer == "有效回答"
+    assert len(llm.calls) == 2
+    assert any(m.get("role") == "system" and "空" in str(m.get("content")) for m in agent.messages)
+
+
+def test_empty_response_twice_returns_safe_notice(tmp_path):
+    llm = FakeLLM(["", ""])
+    agent = IndustrialAgent(llm=llm, data_dir=tmp_path / "data", confirm=lambda *_: True, max_turns=4)
+    answer = agent.chat("你好")
+    assert "空响应" in answer
+    assert len(llm.calls) == 2
+
+
+def test_job_manager_lifecycle_progress_cancel_and_persistence(tmp_path):
+    events = []
+    manager = JobManager(max_workers=1, state_dir=tmp_path / "jobs", event_callback=lambda ev, job: events.append(ev))
+
+    def work(ctx):
+        ctx.update(progress=0.5, message="half")
+        return {"value": 42}
+
+    job = manager.submit(work, owner="alice", kind="demo")
+    done = manager.wait(job.id, owner="alice", timeout=5)
+    assert done.status == "succeeded" and done.result == {"value": 42} and done.progress == 1.0
+    assert manager.get(job.id, owner="alice").status == "succeeded"
+    assert "job.started" in events and "job.succeeded" in events
+    assert len(manager.list(owner="alice")) == 1
+
+    started = threading.Event()
+
+    def blocking(ctx):
+        started.set()
+        ctx.cancel_event.wait(timeout=5)
+        return "should-not-win"
+
+    job2 = manager.submit(blocking, owner="alice", kind="slow")
+    assert started.wait(timeout=3)
+    assert manager.cancel(job2.id, owner="alice") is True
+    cancelled = manager.wait(job2.id, owner="alice", timeout=5)
+    assert cancelled.status == "cancelled"
+    assert manager.cancel(job2.id, owner="alice") is False
+    manager.shutdown(wait=True)
+
+    # 持久化：重启后历史任务仍在，未结束任务标为 failed（进程中断）
+    path = tmp_path / "jobs" / "jobs"
+    (path / "job_orphan.json").write_text(json.dumps({
+        "id": "job_orphan", "owner": "alice", "kind": "demo", "status": "running"
+    }), encoding="utf-8")
+    manager2 = JobManager(max_workers=1, state_dir=tmp_path / "jobs")
+    assert manager2.get(job.id, owner="alice").status == "succeeded"
+    orphan = manager2.get("job_orphan", owner="alice")
+    assert orphan.status == "failed" and "中断" in (orphan.error or "")
+    manager2.shutdown(wait=True)
+
+
+def test_background_vision_run_and_job_tools(tmp_path):
+    agent = IndustrialAgent(
+        llm=FakeLLM([
+            {"tool_calls": [{"name": "vision_run", "args": {
+                "model_id": "builtin-anomaly-v1", "images": ["ng.png"], "background": True
+            }}]},
+            "已提交后台任务",
+        ]),
+        data_dir=tmp_path / "data",
+        confirm=lambda *_: True,
+        max_turns=4,
+    )
+    p = agent.projects.create("P")
+    agent.set_current_project(p.id)
+    img = Image.new("RGB", (100, 100), (128, 128, 128))
+    ImageDraw.Draw(img).rectangle([10, 10, 49, 49], fill=(5, 5, 5))
+    img.save(agent.projects.workspace(p.id) / "ng.png")
+    assert "已提交后台任务" in agent.chat("后台试跑")
+    tool_msgs = [m["content"] for m in agent.messages if m.get("role") == "tool"]
+    payload = json.loads(tool_msgs[0])
+    assert payload["ok"] is True and payload["job_id"]
+    job = agent.jobs.wait(payload["job_id"], owner="default", timeout=5)
+    assert job.status == "succeeded"
+    run_id = job.result["run_id"]
+    assert agent.runs.get(run_id).status == "succeeded"
+    status_tool = next(t for t in agent.tools if t.name == "job_status")
+    status = json.loads(status_tool.handler({"job_id": payload["job_id"]}))
+    assert status["job"]["status"] == "succeeded"
+    listing = json.loads(next(t for t in agent.tools if t.name == "job_list").handler({}))
+    assert any(j["id"] == payload["job_id"] for j in listing["jobs"])

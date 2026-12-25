@@ -1,0 +1,362 @@
+import { useCallback, useEffect, useState } from 'react'
+import { Button, Input, Modal, Tabs, Tag, message } from 'antd'
+import { endpoints } from '../api/endpoints'
+import { ApiError, getToken, setToken } from '../api/client'
+import type { InfoResponse, Project, Solution } from '../api/types'
+import { useChatStore } from '../store/chat'
+import { ChatPanel } from '../components/ChatPanel'
+import { ProjectPanel } from '../components/ProjectPanel'
+import { SolutionsTab } from '../components/SolutionsTab'
+import { DevicesTab } from '../components/DevicesTab'
+import { RunsTab } from '../components/RunsTab'
+import { McpTab } from '../components/McpTab'
+import { KnowledgeTab } from '../components/KnowledgeTab'
+import { FeedbackTab } from '../components/FeedbackTab'
+import { DiagnosticsTab } from '../components/DiagnosticsTab'
+import { DeploymentTab } from '../components/DeploymentTab'
+import { ModelsTab } from '../components/ModelsTab'
+import { SettingsPanel } from '../components/SettingsPanel'
+import { AuditTab } from '../components/AuditTab'
+
+export function WorkbenchPage() {
+  const [info, setInfo] = useState<InfoResponse | null>(null)
+  const [projects, setProjects] = useState<Project[]>([])
+  const [currentProjectId, setCurrentProjectId] = useState<string | null>(null)
+  const [project, setProject] = useState<Project | null>(null)
+  const [memory, setMemory] = useState('')
+  const [files, setFiles] = useState<Array<{ path: string; size: number; readable: boolean }>>([])
+  const [solutions, setSolutions] = useState<Solution[]>([])
+  const [refreshTick, setRefreshTick] = useState(0)
+  const [needsLogin, setNeedsLogin] = useState(false)
+  const [loginUser, setLoginUser] = useState('default')
+  const [loginPass, setLoginPass] = useState('')
+  const [loginBusy, setLoginBusy] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [rightOpen, setRightOpen] = useState(true)
+
+  const handleErr = useCallback((e: unknown) => {
+    if (e instanceof ApiError && e.status === 401) {
+      setNeedsLogin(true)
+      return
+    }
+    message.error((e as Error).message || '加载失败')
+  }, [])
+
+  const loadProjectScoped = useCallback(async (pid: string | null) => {
+    if (!pid) {
+      setProject(null)
+      setMemory('')
+      setFiles([])
+      setSolutions([])
+      return
+    }
+    try {
+      const [proj, fileData, solData] = await Promise.all([
+        endpoints.project(pid),
+        endpoints.files(pid),
+        endpoints.solutions(pid),
+      ])
+      setProject(proj.project)
+      setMemory(proj.memory)
+      setFiles(fileData.files)
+      setSolutions(solData.solutions)
+    } catch (e) {
+      handleErr(e)
+    }
+  }, [handleErr])
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const [infoData, projData] = await Promise.all([endpoints.info(), endpoints.projects()])
+      setInfo(infoData)
+      setProjects(projData.projects)
+      const pid = projData.current_project_id || infoData.current_project_id || null
+      setCurrentProjectId(pid)
+      await loadProjectScoped(pid)
+      setRefreshTick((n) => n + 1)
+    } catch (e) {
+      handleErr(e)
+    }
+  }, [handleErr, loadProjectScoped])
+
+  useEffect(() => {
+    void refreshAll()
+    void endpoints
+      .history()
+      .then((data) => {
+        if (useChatStore.getState().entries.length === 0) {
+          useChatStore.getState().loadMessages(data.messages as Array<{ role: string; content: unknown }>)
+        }
+      })
+      .catch((e) => {
+        if (e instanceof ApiError && e.status === 401) setNeedsLogin(true)
+      })
+  }, [refreshAll])
+
+  const doLogin = async () => {
+    if (!loginPass.trim()) return message.warning('请输入密码')
+    setLoginBusy(true)
+    try {
+      const data = await endpoints.login(loginUser.trim() || 'default', loginPass)
+      setToken(data.token)
+      setNeedsLogin(false)
+      setLoginPass('')
+      message.success(`已登录：${data.user_id}`)
+      await refreshAll()
+    } catch (e) {
+      message.error((e as Error).message || '登录失败')
+    } finally {
+      setLoginBusy(false)
+    }
+  }
+
+  const logout = async () => {
+    try {
+      await endpoints.logout()
+    } catch {
+      /* ignore */
+    }
+    setToken('')
+    setInfo(null)
+    setNeedsLogin(true)
+    message.info('已退出登录')
+  }
+
+  const onProjectRefresh = () => {
+    void refreshAll()
+  }
+
+  const switchPhase = async (next?: 'plan' | 'execute') => {
+    if (!info) return
+    const target = next || (info.phase === 'plan' ? 'execute' : 'plan')
+    try {
+      await endpoints.setPhase(target)
+      message.success(target === 'plan' ? '已切换到只读规划阶段' : '已切换到执行阶段')
+      await refreshAll()
+    } catch (e) {
+      message.error((e as Error).message || '切换阶段失败')
+    }
+  }
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="sidebar-brand">
+          <img src="/luna-logo.webp" className="brand-mark-img" alt="露娜" />
+          <div>
+            <div className="brand-title">露娜工业智能体</div>
+            <div className="brand-sub">INDUSTRIAL VISION AGENT</div>
+          </div>
+        </div>
+        <ProjectPanel
+          projects={projects}
+          currentProjectId={currentProjectId}
+          project={project}
+          memory={memory}
+          files={files}
+          onRefresh={onProjectRefresh}
+          onUnauthorized={() => setNeedsLogin(true)}
+        />
+        <div className="sidebar-footer">
+          {info && (
+            <div className="user-chip">
+              <span className="avatar-dot">{String(info.user_id || 'U').slice(0, 1).toUpperCase()}</span>
+              <div>
+                <div className="user-name">{info.user_id}</div>
+                <div className="user-role">本地工作区</div>
+              </div>
+            </div>
+          )}
+          <div className="sidebar-footer-actions">
+            <Button size="small" onClick={() => setSettingsOpen(true)}>设置</Button>
+            {getToken() ? <Button size="small" onClick={() => void logout()}>退出</Button> : null}
+          </div>
+        </div>
+      </aside>
+
+      <section className="main-area">
+        <header className="topbar">
+          <div className="topbar-left">
+            <span className="topbar-project">{project ? project.name : (currentProjectId || '未打开项目')}</span>
+            {info?.state && <span className={`status-chip status-${info.state}`}>{info.state}</span>}
+          </div>
+          <div className="topbar-right">
+            <button type="button" className="ghost-btn" onClick={() => void refreshAll()}>刷新</button>
+            <button
+              type="button"
+              className={`ghost-btn icon-btn ${rightOpen ? 'active' : ''}`}
+              title={rightOpen ? '收起工作台' : '展开工作台'}
+              aria-label={rightOpen ? '收起工作台' : '展开工作台'}
+              onClick={() => setRightOpen((v) => !v)}
+            >
+              {rightOpen ? '»' : '«'}
+            </button>
+          </div>
+        </header>
+        <div className="main-content">
+          <ChatPanel
+            projectId={currentProjectId}
+            model={info?.model}
+            multimodal={info?.multimodal}
+            phase={info?.phase}
+            onPhaseChange={(p) => void switchPhase(p)}
+            onModelChanged={() => void refreshAll()}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onUnauthorized={() => setNeedsLogin(true)}
+          />
+        </div>
+      </section>
+
+      {rightOpen && (
+      <aside className="right-panel">
+        <div className="right-panel-head">
+          <span className="panel-label">工作台</span>
+        </div>
+          {info ? (
+            <Tabs
+              size="small"
+              defaultActiveKey="solutions"
+              items={[
+                {
+                  key: 'solutions',
+                  label: '方案预览',
+                  children: (
+                    <SolutionsTab
+                      projectId={currentProjectId}
+                      models={info.models || []}
+                      refreshTick={refreshTick}
+                      onRefresh={onProjectRefresh}
+                      onUnauthorized={() => setNeedsLogin(true)}
+                    />
+                  ),
+                },
+                {
+                  key: 'devices',
+                  label: '采集设备',
+                  children: (
+                    <DevicesTab
+                      projectId={currentProjectId}
+                      models={info.models || []}
+                      solutions={solutions}
+                      refreshTick={refreshTick}
+                      onRefresh={onProjectRefresh}
+                      onUnauthorized={() => setNeedsLogin(true)}
+                    />
+                  ),
+                },
+                {
+                  key: 'runs',
+                  label: '运行任务',
+                  children: (
+                    <RunsTab
+                      projectId={currentProjectId}
+                      refreshTick={refreshTick}
+                      onRefresh={onProjectRefresh}
+                      onUnauthorized={() => setNeedsLogin(true)}
+                    />
+                  ),
+                },
+                {
+                  key: 'knowledge',
+                  label: '知识库',
+                  children: (
+                    <KnowledgeTab
+                      projectId={currentProjectId}
+                      refreshTick={refreshTick}
+                      onRefresh={onProjectRefresh}
+                      onUnauthorized={() => setNeedsLogin(true)}
+                    />
+                  ),
+                },
+                {
+                  key: 'feedback',
+                  label: '反馈回归',
+                  children: (
+                    <FeedbackTab
+                      projectId={currentProjectId}
+                      refreshTick={refreshTick}
+                      onRefresh={onProjectRefresh}
+                      onUnauthorized={() => setNeedsLogin(true)}
+                    />
+                  ),
+                },
+                {
+                  key: 'diagnostics',
+                  label: '诊断',
+                  children: (
+                    <DiagnosticsTab
+                      projectId={currentProjectId}
+                      refreshTick={refreshTick}
+                      onRefresh={onProjectRefresh}
+                      onUnauthorized={() => setNeedsLogin(true)}
+                    />
+                  ),
+                },
+                {
+                  key: 'models',
+                  label: '模型管理',
+                  children: (
+                    <ModelsTab
+                      refreshTick={refreshTick}
+                      onRefresh={onProjectRefresh}
+                      onUnauthorized={() => setNeedsLogin(true)}
+                    />
+                  ),
+                },
+                {
+                  key: 'deployment',
+                  label: '部署验收',
+                  children: (
+                    <DeploymentTab
+                      projectId={currentProjectId}
+                      refreshTick={refreshTick}
+                      onRefresh={onProjectRefresh}
+                      onUnauthorized={() => setNeedsLogin(true)}
+                    />
+                  ),
+                },
+                {
+                  key: 'mcp',
+                  label: 'MCP',
+                  children: <McpTab onUnauthorized={() => setNeedsLogin(true)} />,
+                },
+                {
+                  key: 'audit',
+                  label: '审计',
+                  children: <AuditTab onUnauthorized={() => setNeedsLogin(true)} />,
+                },
+              ]}
+            />
+          ) : (
+            <div className="muted">加载中…</div>
+          )}
+      </aside>
+      )}
+
+      <SettingsPanel
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        onSaved={() => void refreshAll()}
+        onUnauthorized={() => setNeedsLogin(true)}
+      />
+
+      <Modal
+        open={needsLogin}
+        title="登录露娜工业智能体"
+        okText="登录"
+        confirmLoading={loginBusy}
+        onOk={() => void doLogin()}
+        onCancel={() => setNeedsLogin(false)}
+        maskClosable={false}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <label className="muted">用户名</label>
+          <Input value={loginUser} onChange={(e) => setLoginUser(e.target.value)} placeholder="default / admin" />
+          <label className="muted">密码</label>
+          <Input.Password value={loginPass} onChange={(e) => setLoginPass(e.target.value)} onPressEnter={() => void doLogin()} />
+          <div className="muted">启用认证后需登录；默认本地单机模式无需登录。</div>
+        </div>
+      </Modal>
+    </div>
+  )
+}

@@ -1,0 +1,113 @@
+"""HTTP 服务：健康、项目/方案/执行/MCP 路由、SSE 对话与审批 fail-closed。"""
+
+from __future__ import annotations
+
+import json
+
+from fastapi.testclient import TestClient
+
+from luna_industrial.industrial.server import build_app
+
+from _fakes import FakeLLM
+
+
+def _client(tmp_path, script=None, confirm=None):
+    app = build_app(data_dir=tmp_path / "data", llm=FakeLLM(script or []))
+    return TestClient(app), app
+
+
+def test_health_info_and_static(tmp_path):
+    client, _ = _client(tmp_path)
+    r = client.get("/api/health")
+    assert r.status_code == 200 and r.json()["ok"] is True
+    info = client.get("/api/info").json()
+    assert info["name"] == "露娜工业智能体"
+    assert any(m["id"] == "builtin-anomaly-v1" for m in info["models"])
+    page = client.get("/")
+    assert page.status_code == 200 and "露娜工业智能体" in page.text
+
+
+def test_project_solution_run_routes(tmp_path):
+    client, app = _client(tmp_path)
+    r = client.post("/api/projects", json={"name": "连接器", "spec": {"workpiece": "端子"}})
+    assert r.status_code == 200
+    pid = r.json()["project"]["id"]
+    assert client.post("/api/projects/switch", json={"project_id": pid}).status_code == 200
+    assert client.get("/api/info").json()["current_project_id"] == pid
+    mem = client.post(f"/api/projects/{pid}/memory", json={"section": "已验证结论", "text": "run_x: 召回 0.96"}).json()
+    assert "run_x" in mem["memory"]
+    assert "run_x" in client.get(f"/api/projects/{pid}/memory").json()["memory"]
+
+    sol = client.post("/api/solutions", json={
+        "project_id": pid,
+        "name": "方案A",
+        "spec": {"model": {"id": "builtin-anomaly-v1"}, "params": {"score_threshold": 0.5}},
+    }).json()["solution"]
+    sid = sol["id"]
+    ver = client.patch(f"/api/solutions/{sid}", json={"patch": {"params": {"score_threshold": 0.6}}, "reason": "调参"}).json()["version"]
+    assert ver["version"] == 2
+    diff = client.get(f"/api/solutions/{sid}/diff", params={"v1": 1, "v2": 2}).json()
+    assert any(c["path"] == "params.score_threshold" for c in diff["changes"])
+    preview = client.get(f"/api/solutions/{sid}/preview").json()
+    assert preview["version"] == 2
+    exported = client.post(f"/api/solutions/{sid}/export", json={}).json()
+    assert exported["ok"] is True and exported["verified_by_run"] is None
+    assert client.get("/api/audit").json()["items"] is not None
+    assert "summary" in client.get("/api/usage").json()
+
+
+def test_chat_sse_streams_text(tmp_path):
+    client, app = _client(tmp_path, script=["你好，这是工业智能体。"])
+    app.state.agent.projects.create("P")
+    with client.stream("POST", "/api/chat", json={"message": "hi"}) as resp:
+        assert resp.status_code == 200
+        body = "".join(resp.iter_text())
+    assert "event: text" in body
+    assert "你好，这是工业智能体。" in body
+    assert "event: done" in body
+
+
+def test_frontend_dist_served_when_built(tmp_path):
+    import re
+    from pathlib import Path
+
+    import pytest
+
+    dist = Path(__file__).resolve().parents[1] / "frontend" / "dist" / "index.html"
+    if not dist.is_file():
+        pytest.skip("frontend/dist 未构建")
+    client, _ = _client(tmp_path)
+    r = client.get("/")
+    assert r.status_code == 200 and 'id="root"' in r.text
+    m = re.search(r'/assets/[^"]+\.js', r.text)
+    assert m is not None
+    asset = client.get(m.group(0))
+    assert asset.status_code == 200 and len(asset.content) > 1000
+    # SPA 回退不吞掉未知 API
+    assert client.get("/some/client/route").status_code == 200
+    assert client.get("/api/no-such-route").status_code == 404
+
+
+def test_confirm_route_unknown_fails_closed(tmp_path):
+    client, _ = _client(tmp_path)
+    r = client.post("/api/confirm", json={"id": "no-such", "approved": True})
+    assert r.status_code == 404
+
+
+def test_mcp_routes_and_session_routes(tmp_path):
+    client, app = _client(tmp_path)
+    pid = client.post("/api/projects", json={"name": "P"}).json()["project"]["id"]
+    client.post("/api/projects/switch", json={"project_id": pid})
+    saved = client.post("/api/mcp", json={
+        "id": "cloud", "name": "cloud", "url": "http://127.0.0.1:9/mcp", "token_ref": "env:MCP_TOKEN"
+    })
+    assert saved.status_code == 200
+    listing = client.get("/api/mcp").json()["servers"]
+    assert listing[0]["id"] == "cloud"
+    test_res = client.post("/api/mcp/cloud/test").json()
+    assert test_res["ok"] is False  # 无 mcp SDK / 不可达时明确失败
+    # 会话保存/列表
+    sess = client.post("/api/sessions", json={"project_id": pid, "name": "快照1"}).json()["session"]
+    items = client.get("/api/sessions", params={"project_id": pid}).json()["sessions"]
+    assert any(i["id"] == sess["id"] for i in items)
+    assert client.post(f"/api/sessions/{sess['id']}/load", json={"project_id": pid}).status_code == 200

@@ -1,0 +1,402 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Button, Input, Modal, Tag, message } from 'antd'
+import { useChatStore } from '../store/chat'
+import { useChatStream } from '../hooks/useChatStream'
+import { renderMarkdownHtml } from '../lib/markdown'
+import { endpoints } from '../api/endpoints'
+
+function parseDetail(detail: string): { risk?: Record<string, unknown>; args?: Record<string, unknown> } {
+  try {
+    const data = JSON.parse(detail)
+    if (data && typeof data === 'object') {
+      const risk = data._risk && typeof data._risk === 'object' ? (data._risk as Record<string, unknown>) : undefined
+      const args = { ...data }
+      delete args._risk
+      return { risk, args }
+    }
+  } catch {
+    /* plain text */
+  }
+  return {}
+}
+
+interface ChatPanelProps {
+  projectId: string | null
+  model?: string
+  multimodal?: boolean
+  phase?: string
+  onPhaseChange?: (phase: 'plan' | 'execute') => void
+  onModelChanged?: () => void
+  onOpenSettings?: () => void
+  onUnauthorized: () => void
+}
+
+type LlmSettings = Awaited<ReturnType<typeof endpoints.settings>>
+
+export function ChatPanel({
+  projectId,
+  model,
+  multimodal,
+  phase,
+  onPhaseChange,
+  onModelChanged,
+  onOpenSettings,
+  onUnauthorized,
+}: ChatPanelProps) {
+  const entries = useChatStore((s) => s.entries)
+  const todos = useChatStore((s) => s.todos)
+  const busy = useChatStore((s) => s.busy)
+  const [text, setText] = useState('')
+  const [images, setImages] = useState<string[]>([])
+  const [askAnswer, setAskAnswer] = useState('')
+  const [modelMenuOpen, setModelMenuOpen] = useState(false)
+  const [llmSettings, setLlmSettings] = useState<LlmSettings | null>(null)
+  const fileRef = useRef<HTMLInputElement | null>(null)
+  const { send, stop, pendingConfirm, resolveConfirm, pendingAsk, resolveAsk } = useChatStream({ onUnauthorized })
+
+  const confirmInfo = useMemo(() => (pendingConfirm ? parseDetail(pendingConfirm.detail) : {}), [pendingConfirm])
+
+  useEffect(() => {
+    setAskAnswer('')
+  }, [pendingAsk?.id])
+
+  const submit = () => {
+    const value = text.trim()
+    if ((!value && images.length === 0) || busy) return
+    const sendingImages = images
+    setText('')
+    setImages([])
+    void send(value, sendingImages.length ? sendingImages : undefined)
+  }
+
+  const pickImages = (files: FileList | null) => {
+    if (!files || files.length === 0) return
+    const remaining = 8 - images.length
+    if (remaining <= 0) {
+      message.warning('单次最多发送 8 张图片')
+      return
+    }
+    const picked = Array.from(files).slice(0, remaining)
+    for (const file of picked) {
+      if (!file.type.startsWith('image/')) {
+        message.warning(`跳过非图片文件：${file.name}`)
+        continue
+      }
+      if (file.size > 6 * 1024 * 1024) {
+        message.warning(`图片过大（>6MB）：${file.name}`)
+        continue
+      }
+      const reader = new FileReader()
+      reader.onload = () => {
+        const url = String(reader.result || '')
+        if (url.startsWith('data:image/')) setImages((prev) => (prev.length >= 8 ? prev : [...prev, url]))
+      }
+      reader.readAsDataURL(file)
+    }
+    if (fileRef.current) fileRef.current.value = ''
+  }
+
+  const clearHistory = async () => {
+    try {
+      await endpoints.clearHistory()
+      useChatStore.getState().reset()
+    } catch (e) {
+      useChatStore.getState().addNote((e as Error).message, 'error')
+    }
+  }
+
+  const openModelMenu = async () => {
+    if (modelMenuOpen) {
+      setModelMenuOpen(false)
+      return
+    }
+    try {
+      const data = await endpoints.settings()
+      setLlmSettings(data)
+      setModelMenuOpen(true)
+    } catch (e) {
+      if ((e as Error).message === 'unauthorized') onUnauthorized()
+      else message.error((e as Error).message || '加载模型列表失败')
+    }
+  }
+
+  const switchModel = async (provider: string, modelId: string) => {
+    try {
+      await endpoints.updateSettings({ provider, model: modelId })
+      setModelMenuOpen(false)
+      message.success(`已切换模型：${modelId}`)
+      onModelChanged?.()
+    } catch (e) {
+      if ((e as Error).message === 'unauthorized') onUnauthorized()
+      else message.error((e as Error).message || '切换模型失败')
+    }
+  }
+
+  const suggestions = [
+    '为连接器端子搭建缺陷检测方案',
+    '采集样图并试跑推理',
+    '对比最近一次误检的基线版本',
+    '生成当前方案的部署验收包',
+  ]
+
+  return (
+    <section className="chat-panel">
+      {todos.length > 0 && (
+        <div className="todo-strip">
+          <div className="todo-strip-label">任务</div>
+          <div className="todo-strip-list">
+            {todos.map((t, idx) => {
+              const label = t.content || t.title || `任务 ${idx + 1}`
+              const icon = t.status === 'done' ? '✓' : t.status === 'doing' ? '◐' : t.status === 'skipped' ? '–' : '○'
+              const color = t.status === 'done' ? '#4ade80' : t.status === 'doing' ? '#ffb454' : '#8b93a7'
+              return (
+                <div key={t.id || idx} className="todo-strip-item" style={{ color }}>
+                  <span>{icon}</span>
+                  <span style={{ textDecoration: t.status === 'skipped' ? 'line-through' : 'none' }}>{label}</span>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      <div className="chat-body">
+        {entries.length === 0 && (
+          <div className="chat-hero">
+            <img src="/luna-logo.webp" className="hero-mark-img" alt="露娜" />
+            <h1>露娜工业智能体</h1>
+            <p>工业视觉缺陷检测工作台</p>
+            <div className="hero-suggestions">
+              {suggestions.map((s) => (
+                <button type="button" key={s} className="suggestion-chip" onClick={() => void send(s)} disabled={busy}>
+                  {s}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        {entries.map((entry) => {
+          if (entry.kind === 'note') {
+            return (
+              <div key={entry.id} className={`note-row ${entry.level === 'error' ? 'error' : ''}`}>
+                {entry.text}
+              </div>
+            )
+          }
+          if (entry.kind === 'tool') {
+            const cls = entry.status === 'pending' ? 'pending' : entry.status === 'success' ? 'success' : 'failed'
+            const label = entry.status === 'pending' ? '执行中' : entry.status === 'success' ? '成功' : entry.status === 'interrupted' ? '已中断' : '失败'
+            return (
+              <div key={entry.id} className="tool-row">
+                <span className={cls}>●</span>
+                <span className="name">{entry.name}</span>
+                <span className={cls}>{label}</span>
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{entry.args}</span>
+              </div>
+            )
+          }
+          return (
+            <div key={entry.id} className={`msg-row ${entry.role}`}>
+              <div className="bubble">
+                {entry.reasoning && (
+                  <details className="reasoning">
+                    <summary>思考过程</summary>
+                    {entry.reasoning}
+                  </details>
+                )}
+                {entry.role === 'assistant' ? (
+                  <div className="md" dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(entry.content) }} />
+                ) : (
+                  <div>
+                    {entry.images && entry.images.length > 0 && (
+                      <div className="thumb-grid" style={{ marginTop: 0, marginBottom: entry.content ? 6 : 0 }}>
+                        {entry.images.map((url, idx) => (
+                          <div key={`${entry.id}_img_${idx}`} className="thumb-card">
+                            <img src={url} alt={`上传图片 ${idx + 1}`} style={{ maxHeight: 120, objectFit: 'cover' }} />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {entry.content && <div>{entry.content}</div>}
+                  </div>
+                )}
+              </div>
+            </div>
+          )
+        })}
+      </div>
+
+      <div className="composer-wrap">
+        <div className="composer-card">
+          {images.length > 0 && (
+            <div className="composer-thumbs">
+              {images.map((url, idx) => (
+                <div key={idx} className="composer-thumb">
+                  <img src={url} alt={`待发送图片 ${idx + 1}`} />
+                  <button
+                    type="button"
+                    className="thumb-remove"
+                    onClick={() => setImages((prev) => prev.filter((_, i) => i !== idx))}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          <Input.TextArea
+            className="composer-input"
+            variant="borderless"
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            autoSize={{ minRows: 2, maxRows: 8 }}
+            placeholder="随便问点什么，/ 可查看命令，@ 可添加上下文…"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault()
+                submit()
+              }
+            }}
+          />
+          <div className="composer-toolbar">
+            <div className="composer-tools">
+              <input
+                ref={fileRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                multiple
+                style={{ display: 'none' }}
+                onChange={(e) => pickImages(e.target.files)}
+              />
+              <button
+                type="button"
+                className="plus-btn"
+                title="添加图片"
+                aria-label="添加图片"
+                onClick={() => fileRef.current?.click()}
+                disabled={busy}
+              >
+                +
+              </button>
+              <select
+                className="composer-select phase-select"
+                value={phase === 'plan' ? 'plan' : 'execute'}
+                onChange={(e) => onPhaseChange?.(e.target.value as 'plan' | 'execute')}
+                title="规划 / 执行模式"
+              >
+                <option value="execute">执行</option>
+                <option value="plan">只读规划</option>
+              </select>
+              <div className="model-picker">
+                <button type="button" className="composer-select model-btn" onClick={() => void openModelMenu()}>
+                  <span className={`model-dot ${multimodal ? 'mm' : ''}`} />
+                  <span className="model-text">{model || '选择模型'}</span>
+                  <span className="chevron">▾</span>
+                </button>
+                {modelMenuOpen && llmSettings && (
+                  <div className="model-menu">
+                    {llmSettings.providers.map((provider) => (
+                      <div key={provider.id} className="model-menu-group">
+                        <div className="model-menu-head">{provider.id}</div>
+                        {provider.models.map((m) => (
+                          <button
+                            type="button"
+                            key={`${provider.id}/${m.id}`}
+                            className={`model-item ${llmSettings.provider === provider.id && llmSettings.model === m.id ? 'active' : ''}`}
+                            onClick={() => void switchModel(provider.id, m.id)}
+                          >
+                            <span>{m.id}</span>
+                            <span className="model-item-label">{m.label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    ))}
+                    <button
+                      type="button"
+                      className="model-item config"
+                      onClick={() => {
+                        setModelMenuOpen(false)
+                        onOpenSettings?.()
+                      }}
+                    >
+                      模型与密钥设置…
+                    </button>
+                  </div>
+                )}
+              </div>
+              <button type="button" className="composer-text-btn" onClick={() => void clearHistory()} disabled={busy || entries.length === 0}>
+                清空对话
+              </button>
+              <span className="composer-hint">{projectId || '未打开项目'}</span>
+            </div>
+            {busy ? (
+              <button type="button" className="send-btn stop" onClick={stop}>停止</button>
+            ) : (
+              <button
+                type="button"
+                className="send-btn"
+                title="发送 (Enter)"
+                aria-label="发送"
+                onClick={submit}
+                disabled={!text.trim() && images.length === 0}
+              >
+                ↑
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <Modal
+        open={!!pendingAsk}
+        title="确认 / 补充"
+        okText="提交"
+        cancelText="跳过"
+        onOk={() => void resolveAsk(askAnswer.trim(), !askAnswer.trim())}
+        onCancel={() => void resolveAsk(null, true)}
+        width={560}
+      >
+        <div style={{ marginBottom: 10, whiteSpace: 'pre-wrap' }}>{pendingAsk?.question}</div>
+        {pendingAsk && pendingAsk.options.length > 0 && (
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+            {pendingAsk.options.map((opt) => (
+              <Button key={opt} size="small" type={askAnswer === opt ? 'primary' : 'default'} onClick={() => setAskAnswer(opt)}>
+                {opt}
+              </Button>
+            ))}
+          </div>
+        )}
+        <Input.TextArea rows={3} value={askAnswer} onChange={(e) => setAskAnswer(e.target.value)} placeholder="选择或输入回答" />
+        <div className="muted" style={{ marginTop: 8 }}>120 秒未响应将跳过。</div>
+      </Modal>
+
+      <Modal
+        open={!!pendingConfirm}
+        title={`审批：${pendingConfirm?.name || ''}`}
+        okText="批准"
+        cancelText="拒绝"
+        onOk={() => void resolveConfirm(true)}
+        onCancel={() => void resolveConfirm(false)}
+        width={640}
+      >
+        {confirmInfo.risk && (
+          <div style={{ marginBottom: 10 }}>
+            <Tag color="orange">风险等级：{String(confirmInfo.risk.level || '-')}</Tag>
+            {confirmInfo.risk.why ? <span className="muted">{String(confirmInfo.risk.why)}</span> : null}
+            {Array.isArray(confirmInfo.risk.sensitive_fields) && (confirmInfo.risk.sensitive_fields as unknown[]).length > 0 && (
+              <div style={{ marginTop: 6 }}>
+                <Tag color="red">敏感字段：{(confirmInfo.risk.sensitive_fields as unknown[]).join(', ')}</Tag>
+              </div>
+            )}
+          </div>
+        )}
+        <pre className="code" style={{ maxHeight: 320, overflow: 'auto' }}>
+          {JSON.stringify(confirmInfo.args || pendingConfirm?.detail || '', null, 2)}
+        </pre>
+        <div className="muted" style={{ marginTop: 8 }}>
+          60 秒未响应自动拒绝。
+        </div>
+      </Modal>
+    </section>
+  )
+}

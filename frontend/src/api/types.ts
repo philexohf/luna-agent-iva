@@ -1,0 +1,197 @@
+export interface Project {
+  id: string
+  name: string
+  owner: string
+  root: string
+  spec: Record<string, unknown>
+  status: string
+  created_at: string
+  updated_at: string
+}
+
+export interface Solution {
+  id: string
+  project_id: string
+  name: string
+  owner: string
+  version: number
+  status: string
+  created_at: string
+  updated_at: string
+}
+
+export interface SolutionVersion {
+  solution_id: string
+  version: number
+  spec: Record<string, unknown>
+  spec_hash: string
+  created_by: string
+  reason: string
+  created_at: string
+}
+
+export interface Artifact {
+  id: string
+  solution_id: string
+  version: number
+  kind: string
+  path: string
+  sha256: string
+  size: number
+  created_at: string
+}
+
+export interface RunRecord {
+  id: string
+  project_id: string
+  owner: string
+  solution_id: string | null
+  solution_version: number | null
+  spec_hash: string
+  model_id: string
+  model_hash: string
+  input_hash: string
+  input_manifest: Array<{ file: string; size: number; sha256: string }>
+  params: Record<string, unknown>
+  device: string
+  status: string
+  results: Array<{
+    file: string
+    sha256: string
+    score: number
+    verdict: string
+    defects: Array<{ type: string; bbox: number[]; score: number; area_ratio: number }>
+    width: number
+    height: number
+    anomaly_ratio: number
+  }>
+  metrics: Record<string, unknown>
+  error: string | null
+  started_at: string
+  finished_at: string | null
+  seed: number | null
+}
+
+export interface Job {
+  id: string
+  owner: string
+  kind: string
+  status: string
+  progress: number
+  message: string
+  metadata: Record<string, unknown>
+  result: unknown
+  error: string | null
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+}
+
+export interface CameraInfo {
+  id: string
+  name: string
+  type: string
+  enabled: boolean
+  available: boolean
+  error?: string | null
+  status?: Record<string, unknown>
+}
+
+export interface PLCInfo {
+  id: string
+  name: string
+  type: string
+  enabled: boolean
+  available: boolean
+  error?: string | null
+  status?: Record<string, unknown>
+}
+
+export interface CycleRecord {
+  cycle_id: string
+  project_id: string
+  owner: string
+  cycle_index: number
+  plc_id: string
+  camera_id: string
+  model_id: string
+  solution_id: string | null
+  snapshot_id: string
+  status: string
+  acquisition_id: string | null
+  run_id: string | null
+  verdict: string | null
+  frames: string[]
+  signals_after: Record<string, unknown>
+  error: string | null
+  started_at: string
+  finished_at: string | null
+}
+
+export interface MCPServerInfo {
+  id: string
+  name: string
+  url: string
+  transport: string
+  token_ref: string
+  enabled: boolean
+  allow: string[] | null
+  risk_default: string
+  available?: boolean
+}
+
+export interface SessionSummary {
+  id: string
+  name: string
+  updated_at: string
+  message_count: number
+}
+
+export interface AuditItem {
+  ts?: string
+  user_id?: string
+  event_type?: string
+  target?: string
+  outcome?: string
+  detail?: string | Record<string, unknown>
+}
+
+export interface FeedbackRecord {
+  id: string
+  project_id: string
+  owner: string
+  kind: string
+  sample: string
+  expected_verdict: string
+  actual_verdict: string
+  priority: string
+  expected: string
+  note: string
+  solution_id: string | null
+  solution_version: number | null
+  baseline_run_id: string | null
+  current_run_id: string | null
+  status: string
+  created_at: string
+  updated_at: string
+}
+
+export interface RegressionEntry {
+  sample: string
+  expected_verdict: string
+  feedback_id: string | null
+  note: string
+  added_at: string
+}
+
+export interface InfoResponse {
+  name: string
+  version: string
+  user_id: string
+  current_project_id: string | null
+  model?: string
+  multimodal?: boolean
+  phase?: string
+  models: Array<{ id: string; name: string; framework: string; available: boolean; model_hash: string }>
+  state: string
+}

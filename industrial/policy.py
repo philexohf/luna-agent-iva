@@ -1,0 +1,120 @@
+"""工业风险策略矩阵：工具风险分级、敏感字段识别与确认要求。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+RISK_READ = "read"
+RISK_COMPUTE = "compute"
+RISK_PARAM = "param"
+RISK_PRODUCTION = "production"
+RISK_EXTERNAL = "external"
+RISK_DELIVERABLE = "deliverable"
+
+_RISK_MATRIX: dict[str, dict[str, Any]] = {
+    "project_list": {"level": RISK_READ, "confirm": False, "why": "只读项目列表"},
+    "project_create": {"level": RISK_PARAM, "confirm": True, "why": "创建项目"},
+    "project_open": {"level": RISK_PARAM, "confirm": True, "why": "切换项目会重建会话与工作区上下文"},
+    "project_update": {"level": RISK_PARAM, "confirm": True, "why": "修改项目需求 spec"},
+    "project_memory_read": {"level": RISK_READ, "confirm": False, "why": "只读项目记忆"},
+    "project_memory_append": {"level": RISK_PARAM, "confirm": True, "why": "写入项目记忆"},
+    "mcp_servers": {"level": RISK_READ, "confirm": False, "why": "只读 MCP 配置"},
+    "mcp_test": {"level": RISK_EXTERNAL, "confirm": True, "why": "连接外部 MCP 服务"},
+    "vision_models": {"level": RISK_READ, "confirm": False, "why": "只读模型清单"},
+    "vision_run": {"level": RISK_COMPUTE, "confirm": True, "why": "批量/GPU 推理占用算力并写执行记录"},
+    "vision_overlay": {"level": RISK_READ, "confirm": False, "why": "生成派生叠加图"},
+    "vision_metrics": {"level": RISK_READ, "confirm": False, "why": "只读指标"},
+    "solution_create": {"level": RISK_PARAM, "confirm": True, "why": "创建方案"},
+    "solution_list": {"level": RISK_READ, "confirm": False, "why": "只读方案列表"},
+    "solution_get": {"level": RISK_READ, "confirm": False, "why": "只读方案详情"},
+    "solution_compare": {"level": RISK_READ, "confirm": False, "why": "只读候选方案对比"},
+    "solution_apply": {"level": RISK_PRODUCTION, "confirm": True, "why": "修改检测参数/判定口径会影响生产"},
+    "solution_diff": {"level": RISK_READ, "confirm": False, "why": "只读版本差异"},
+    "solution_rollback": {"level": RISK_PRODUCTION, "confirm": True, "why": "回滚方案参数"},
+    "solution_preview": {"level": RISK_READ, "confirm": False, "why": "只读预览"},
+    "solution_export": {"level": RISK_DELIVERABLE, "confirm": True, "why": "生成交付制品"},
+    "run_list": {"level": RISK_READ, "confirm": False, "why": "只读执行记录"},
+    "run_get": {"level": RISK_READ, "confirm": False, "why": "只读执行记录"},
+    "job_status": {"level": RISK_READ, "confirm": False, "why": "只读任务状态"},
+    "job_list": {"level": RISK_READ, "confirm": False, "why": "只读任务列表"},
+    "job_cancel": {"level": RISK_COMPUTE, "confirm": True, "why": "取消正在运行的任务"},
+    "device_probe": {"level": RISK_READ, "confirm": False, "why": "只读本机环境探测"},
+    "camera_list": {"level": RISK_READ, "confirm": False, "why": "只读相机列表"},
+    "camera_status": {"level": RISK_READ, "confirm": False, "why": "只读相机状态"},
+    "camera_capture": {"level": RISK_COMPUTE, "confirm": True, "why": "触发相机采集并保存帧"},
+    "signal_read": {"level": RISK_READ, "confirm": False, "why": "只读设备 IO 信号"},
+    "signal_write": {"level": RISK_PRODUCTION, "confirm": True, "why": "写入设备/PLC 信号影响生产"},
+    "device_snapshot": {"level": RISK_READ, "confirm": False, "why": "采集设备状态快照"},
+    "device_restore": {"level": RISK_PRODUCTION, "confirm": True, "why": "恢复设备参数/IO 状态"},
+    "plc_list": {"level": RISK_READ, "confirm": False, "why": "只读 PLC 列表"},
+    "plc_status": {"level": RISK_READ, "confirm": False, "why": "只读 PLC 状态与信号"},
+    "plc_cycle_run": {"level": RISK_PRODUCTION, "confirm": True, "why": "运行触发周期并回写结果/剔除信号"},
+    "plc_cycles": {"level": RISK_READ, "confirm": False, "why": "只读触发周期记录"},
+    "plc_signal_write": {"level": RISK_PRODUCTION, "confirm": True, "why": "写入 PLC 生产信号"},
+    "knowledge_search": {"level": RISK_READ, "confirm": False, "why": "只读知识库检索"},
+    "knowledge_list": {"level": RISK_READ, "confirm": False, "why": "只读知识库文档列表"},
+    "knowledge_add": {"level": RISK_PARAM, "confirm": True, "why": "写入/覆盖知识库文档"},
+    "knowledge_delete": {"level": RISK_PARAM, "confirm": True, "why": "删除知识库文档"},
+    "requirements_assess": {"level": RISK_READ, "confirm": False, "why": "只读需求完整性评估"},
+    "ask_user": {"level": RISK_READ, "confirm": False, "why": "向用户提问澄清需求"},
+    "step_confirm": {"level": RISK_READ, "confirm": False, "why": "请求人工确认后继续下一步"},
+    "feedback_create": {"level": RISK_PARAM, "confirm": True, "why": "创建效果反馈工单"},
+    "feedback_list": {"level": RISK_READ, "confirm": False, "why": "只读反馈工单列表"},
+    "feedback_compare": {"level": RISK_READ, "confirm": False, "why": "只读基线/当前版本对比"},
+    "regression_add": {"level": RISK_PARAM, "confirm": True, "why": "写入回归集真值条目"},
+    "regression_list": {"level": RISK_READ, "confirm": False, "why": "只读回归集"},
+    "regression_eval": {"level": RISK_READ, "confirm": False, "why": "只读回归评测"},
+    "diagnostics_collect": {"level": RISK_READ, "confirm": False, "why": "只读采集诊断证据包"},
+    "diagnostics_list": {"level": RISK_READ, "confirm": False, "why": "只读诊断证据包列表"},
+    "deployment_check": {"level": RISK_READ, "confirm": False, "why": "只读部署环境/交付前检查"},
+    "deployment_package": {"level": RISK_DELIVERABLE, "confirm": True, "why": "生成部署交付包（模型/配置/脚本）"},
+    "deployment_verify": {"level": RISK_COMPUTE, "confirm": True, "why": "运行目标环境自检脚本"},
+    "deployment_accept": {"level": RISK_DELIVERABLE, "confirm": True, "why": "记录交付验收结果"},
+    "deployment_list": {"level": RISK_READ, "confirm": False, "why": "只读部署包列表"},
+}
+
+SENSITIVE_SPEC_FIELDS = frozenset({
+    "params",
+    "judgement",
+    "model",
+    "postprocess",
+    "export",
+    "threshold",
+    "thresholds",
+    "rule",
+    "cycle_time_ms",
+})
+
+
+def risk_for(name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
+    tool_name = str(name or "")
+    if tool_name.startswith("mcp__"):
+        info = {"level": RISK_EXTERNAL, "confirm": True, "why": "调用外部 MCP 工具"}
+    else:
+        info = dict(_RISK_MATRIX.get(tool_name, {"level": RISK_PARAM, "confirm": True, "why": "未知工具默认要求确认"}))
+    sensitive: list[str] = []
+    if isinstance(args, dict):
+        patch = args.get("patch") if isinstance(args.get("patch"), dict) else None
+        if patch is not None:
+            sensitive = sensitive_patch_fields(patch)
+            if sensitive and info["level"] == RISK_PARAM:
+                info["level"] = RISK_PRODUCTION
+                info["why"] = f"修改敏感字段: {', '.join(sensitive)}"
+    info["sensitive_fields"] = sensitive
+    return info
+
+
+def sensitive_patch_fields(patch: Any, prefix: str = "") -> list[str]:
+    found: list[str] = []
+    if isinstance(patch, dict):
+        for key, value in patch.items():
+            path = f"{prefix}.{key}" if prefix else str(key)
+            if str(key).lower() in SENSITIVE_SPEC_FIELDS:
+                found.append(path)
+            elif isinstance(value, dict):
+                found.extend(sensitive_patch_fields(value, path))
+    return found
+
+
+def requires_confirmation(name: str, args: dict[str, Any] | None = None) -> bool:
+    return bool(risk_for(name, args).get("confirm"))

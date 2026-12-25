@@ -1,0 +1,28 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+.pytest_cache/
+data/
+logs/
+docs/
+api_key.json
+.env
+.env.*
+.venv/
+node_modules/
+dist/
+frontend/dist/
+
+# 本地草稿与 agent 配置
+.scratch/
+.qoder/
+
+# 前端测试产物
+frontend/test-results/
+frontend/playwright-report/
+
+# 其他本地产物
+*.log
+*.db
+

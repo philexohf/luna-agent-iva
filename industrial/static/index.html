@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>露娜工业智能体</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">露娜工业智能体</div>
+    <div class="topbar-right">
+      <span id="stateBadge" class="badge">idle</span>
+      <span id="projectBadge" class="badge">未打开项目</span>
+      <button id="refreshAll">刷新</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="pane left">
+      <h2>项目</h2>
+      <div class="row">
+        <input id="newProjectName" placeholder="新项目名称" />
+        <button id="createProject">创建</button>
+      </div>
+      <ul id="projectList" class="list"></ul>
+      <h3>当前项目</h3>
+      <div id="projectCard" class="card muted">未打开项目</div>
+      <h3>项目记忆</h3>
+      <pre id="memoryView" class="codebox">—</pre>
+      <h3>工作区文件</h3>
+      <ul id="fileList" class="list small"></ul>
+    </aside>
+
+    <section class="pane center">
+      <h2>对话</h2>
+      <div id="messages" class="messages"></div>
+      <div id="confirmArea" class="confirm hidden">
+        <div class="confirm-title">需要审批</div>
+        <div id="confirmDetail" class="confirm-detail"></div>
+        <div class="row">
+          <button id="approveBtn" class="primary">批准</button>
+          <button id="rejectBtn">拒绝</button>
+        </div>
+      </div>
+      <div class="composer">
+        <textarea id="chatInput" rows="3" placeholder="描述需求，例如：帮我为连接器端子搭建缺陷检测方案"></textarea>
+        <button id="sendBtn" class="primary">发送</button>
+      </div>
+    </section>
+
+    <aside class="pane right">
+      <h2>工作台</h2>
+      <div class="row">
+        <h3>方案</h3>
+        <button id="newSolutionBtn">新建方案</button>
+      </div>
+      <ul id="solutionList" class="list"></ul>
+      <div id="solutionDetail" class="card muted">选择方案查看详情</div>
+      <div class="row wrap">
+        <button id="previewBtn">预览</button>
+        <button id="exportBtn">导出脚本包</button>
+        <button id="applyPatchBtn">改参数</button>
+        <button id="rollbackBtn">回滚</button>
+        <button id="diffBtn">Diff</button>
+      </div>
+      <div id="previewView" class="codebox small">—</div>
+
+      <h3>执行记录</h3>
+      <ul id="runList" class="list small"></ul>
+
+      <h3>后台任务</h3>
+      <ul id="jobList" class="list small"></ul>
+
+      <h3>工业相机</h3>
+      <ul id="cameraList" class="list small"></ul>
+
+      <h3>PLC / 触发闭环</h3>
+      <ul id="plcList" class="list small"></ul>
+
+      <h3>MCP 服务器</h3>
+      <ul id="mcpList" class="list small"></ul>
+      <details>
+        <summary>添加 / 更新 MCP</summary>
+        <div class="form">
+          <input id="mcpId" placeholder="server id" />
+          <input id="mcpName" placeholder="名称" />
+          <input id="mcpUrl" placeholder="url（http://.../mcp）" />
+          <input id="mcpTokenRef" placeholder="token_ref（如 env:MCP_TOKEN）" />
+          <button id="saveMcp">保存</button>
+        </div>
+      </details>
+
+      <h3>审计 / 用量</h3>
+      <div class="row">
+        <button id="loadAudit">刷新审计</button>
+        <button id="loadUsage">刷新用量</button>
+      </div>
+      <pre id="opsView" class="codebox small">—</pre>
+    </aside>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

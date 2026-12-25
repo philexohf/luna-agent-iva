@@ -1,0 +1,445 @@
+"""工业装配层：IndustrialAgent(AgentCore) + 工业工具 + 项目/方案/执行记录接缝。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Callable
+
+from ..engine.agent import AgentCore
+from ..engine.jobs import JobManager
+from ..engine.orchestration import load_chain_yaml
+from ..engine.state import AgentState, TaskStateMachine
+from .acquisition import AcquisitionService
+from .compressor import IndustrialCompressor
+from .deployment import DeploymentService
+from .diagnostics import DiagnosticsService
+from .feedback import FeedbackStore
+from .knowledge import KnowledgeService
+from .trigger import TriggerService
+from .mcp.client import MCPManager
+from .project import ProjectStore
+from .runs import RunStore
+from .session import SessionStore
+from .solution import SolutionStore
+from .tools import make_tools
+from .vision.models import VisionModelRegistry
+from .vision.runner import VisionRunner
+
+_PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "system.md"
+_MEMORY_INJECT_LIMIT = 8000
+
+# 规划（plan）只读阶段额外允许的工具（其余只读工具由 Tool.readonly 自动放行）
+PLAN_ALLOWED_EXTRA = {
+    "project_list",
+    "project_open",
+    "project_memory_read",
+    "requirements_assess",
+    "ask_user",
+    "step_confirm",
+    "todo_write",
+    "solution_create",  # 允许创建候选方案草稿，不改执行配置
+    "solution_list",
+    "solution_get",
+    "solution_diff",
+    "solution_preview",
+    "solution_compare",
+    "run_list",
+    "run_get",
+    "job_list",
+    "job_status",
+    "camera_list",
+    "camera_status",
+    "plc_list",
+    "plc_status",
+    "plc_cycles",
+    "mcp_servers",
+    "knowledge_search",
+    "knowledge_list",
+    "feedback_list",
+    "feedback_compare",
+    "regression_eval",
+    "diagnostics_collect",
+    "diagnostics_list",
+    "deployment_check",
+    "deployment_list",
+    "device_probe",
+    "device_snapshot",
+}
+
+
+class IndustrialAgent(AgentCore):
+    """工业应用层：复用 engine 主循环，领域语义全部在本层。"""
+
+    def __init__(
+        self,
+        *,
+        llm,
+        data_dir: str | Path = "data",
+        agent_root: str | Path | None = None,
+        user_id: str = "default",
+        project_store: ProjectStore | None = None,
+        solution_store: SolutionStore | None = None,
+        run_store: RunStore | None = None,
+        session_store: SessionStore | None = None,
+        mcp_manager: MCPManager | None = None,
+        vision_registry: VisionModelRegistry | None = None,
+        vision_runner: VisionRunner | None = None,
+        job_manager: JobManager | None = None,
+        acquisition_service: AcquisitionService | None = None,
+        trigger_service: TriggerService | None = None,
+        knowledge_service: KnowledgeService | None = None,
+        feedback_store: FeedbackStore | None = None,
+        diagnostics_service: DiagnosticsService | None = None,
+        deployment_service: DeploymentService | None = None,
+        confirm: Callable[[str, dict[str, Any]], bool] | None = None,
+        ask_callback: Callable[..., Any] | None = None,
+        phase: str = "execute",
+        current_project_id: str | None = None,
+        max_turns: int = 12,
+        max_history_chars: int = 400_000,
+        compression_enabled: bool = True,
+        compression_keep_recent: int = 6,
+        tools_enabled: bool = True,
+        log_enabled: bool = False,
+        **core_kwargs: Any,
+    ):
+        self.base_dir = Path(data_dir).resolve()
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        self.projects = project_store or ProjectStore(self.base_dir)
+        self.solutions = solution_store or SolutionStore(self.projects)
+        self.runs = run_store or RunStore(self.projects)
+        self.sessions = session_store or SessionStore(self.projects)
+        self.mcp = mcp_manager or MCPManager(self.base_dir / "mcp" / "servers.json")
+        self.vision_registry = vision_registry or VisionModelRegistry(self.base_dir)
+        self.vision = vision_runner or VisionRunner(self.projects, self.runs, self.vision_registry)
+        self.jobs = job_manager or JobManager(max_workers=2, state_dir=self.base_dir / "jobs")
+        self.acquisition = acquisition_service or AcquisitionService(
+            self.projects, data_dir=self.base_dir, job_manager=self.jobs
+        )
+        self.trigger = trigger_service or TriggerService(
+            self.projects, self.acquisition, self.vision, data_dir=self.base_dir
+        )
+        self.knowledge = knowledge_service or KnowledgeService(
+            self.projects, data_dir=self.base_dir
+        )
+        self.feedback = feedback_store or FeedbackStore(self.projects, self.runs)
+        self.diagnostics = diagnostics_service or DiagnosticsService(
+            self.projects,
+            data_dir=self.base_dir,
+            runs=self.runs,
+            solutions=self.solutions,
+            sessions=self.sessions,
+            acquisition=self.acquisition,
+            trigger=self.trigger,
+            knowledge=self.knowledge,
+            feedback=self.feedback,
+            jobs=self.jobs,
+        )
+        self.deployment = deployment_service or DeploymentService(
+            self.projects,
+            self.runs,
+            self.solutions,
+            self.vision_registry,
+            data_dir=self.base_dir,
+        )
+        self._confirm_callback = confirm or (lambda _name, _args: False)
+        self.confirm_configured = confirm is not None
+        self._ask_callback = ask_callback
+        if phase not in ("plan", "execute"):
+            raise ValueError("phase 只支持 plan / execute")
+        self.phase = phase
+        self.current_project_id: str | None = None
+        self._saw_tool_this_turn = False
+        self._tools_cache = None
+        self._tools_sig: tuple[Any, ...] | None = None
+
+        root = Path(agent_root).resolve() if agent_root else self.base_dir / "agent"
+        super().__init__(
+            llm=llm,
+            agent_root=str(root),
+            user_id=user_id,
+            max_turns=max_turns,
+            max_history_chars=max_history_chars,
+            compression_enabled=compression_enabled,
+            compression_keep_recent=compression_keep_recent,
+            tools_enabled=tools_enabled,
+            audit_db="meter.db",
+            meter_db="meter.db",
+            log_file="luna_industrial.log",
+            log_enabled=log_enabled,
+            **core_kwargs,
+        )
+        self.approval_callback = self._confirm_with_risk
+        self._ask_callback = ask_callback
+        self.state_machine = TaskStateMachine()
+        if compression_enabled:
+            self._compressor = IndustrialCompressor(self.llm)
+        self.refresh_tools()
+        self.system_prompt = self._build_system_prompt()
+        self.add_tool_hook("pre", self._hook_state_execute, name="state_execute")
+        if current_project_id:
+            self.set_current_project(current_project_id)
+
+    # ---------- 工具装配 ----------
+
+    def _build_tools(self):
+        workspace = str(self.base_dir)
+        if self.current_project_id:
+            try:
+                workspace = str(self.projects.workspace(self.current_project_id, owner=self.user_id))
+            except KeyError:
+                workspace = str(self.base_dir)
+        return make_tools(
+            projects=self.projects,
+            solutions=self.solutions,
+            runs=self.runs,
+            vision_runner=self.vision,
+            mcp_manager=self.mcp,
+            job_manager=self.jobs,
+            acquisition_service=self.acquisition,
+            trigger_service=self.trigger,
+            knowledge_service=self.knowledge,
+            feedback_store=self.feedback,
+            diagnostics_service=self.diagnostics,
+            deployment_service=self.deployment,
+            ask_user=lambda question, options: self.request_clarification(question, options),
+            todo_list=self.todo_list,
+            user_id=self.user_id,
+            confirm=self._confirm_with_risk,
+            get_current_project=lambda: self.current_project_id,
+            set_current_project=self.set_current_project,
+            project_root=workspace,
+            include_engine=True,
+        )
+
+    def _confirm_with_risk(self, name: str, args: dict[str, Any]) -> bool:
+        from .policy import risk_for
+
+        payload = dict(args) if isinstance(args, dict) else {}
+        if "_risk" not in payload:
+            payload["_risk"] = risk_for(name, args if isinstance(args, dict) else {})
+        try:
+            return bool(self._confirm_callback(name, payload))
+        except Exception:  # noqa: BLE001 - 审批异常一律拒绝
+            return False
+
+    def _tool_signature(self) -> tuple[Any, ...]:
+        return (
+            self.current_project_id,
+            getattr(self.mcp, "version", 0),
+            self.user_id,
+            self._confirm_callback is not None,
+            self.phase,
+        )
+
+    def set_phase(self, phase: str) -> str:
+        if phase not in ("plan", "execute"):
+            raise ValueError("phase 只支持 plan / execute")
+        self.phase = phase
+        self._tools_cache = None
+        self._tools_sig = None
+        self.refresh_tools()
+        if self.current_project_id:
+            self._trace_event("phase.change", phase, {"phase": phase})
+        return self.phase
+
+    @property
+    def tools(self):
+        sig = self._tool_signature()
+        if self._tools_cache is None or sig != self._tools_sig:
+            tools = self._build_tools()
+            if self.phase == "plan":
+                tools = [
+                    t for t in tools
+                    if getattr(t, "readonly", False) or t.name in PLAN_ALLOWED_EXTRA
+                ]
+            self._tools_cache = tools
+            self._tools_sig = sig
+            self._all_tools = tools
+            self.tool_map = {t.name: t for t in tools}
+        return self._tools_cache
+
+    def refresh_tools(self) -> None:
+        self._tools_cache = None
+        self._tools_sig = None
+        return self.tools
+
+    def set_current_project(self, project_id: str) -> None:
+        project = self.projects.get(project_id, owner=self.user_id)
+        self.current_project_id = project.id
+        self._tools_cache = None
+        self._tools_sig = None
+        self.messages.clear()
+        self._compaction_summary = ""
+        self._compaction_boundary = 0
+        restored = self.sessions.load_autosave(project.id, user_id=self.user_id)
+        if restored:
+            self.messages.extend(restored)
+        self.system_prompt = self._build_system_prompt()
+        self.refresh_tools()
+        self._trace_event("project.switch", project.id, {"name": project.name})
+
+    # ---------- 系统提示 ----------
+
+    def _build_system_prompt(self) -> str:
+        try:
+            base = _PROMPT_PATH.read_text(encoding="utf-8").strip()
+        except OSError:
+            base = "你是工业视觉检测智能体，依据执行记录工作，不编造结果。"
+        parts = [base, "", "## 当前项目"]
+        if self.current_project_id:
+            try:
+                project = self.projects.get(self.current_project_id, owner=self.user_id)
+                parts.append(project.card())
+                memory = self.projects.read_memory(project.id, owner=self.user_id)
+                if len(memory) > _MEMORY_INJECT_LIMIT:
+                    memory = memory[:_MEMORY_INJECT_LIMIT] + "\n…（已截断）"
+                parts.extend(["", "## 项目记忆", memory])
+            except KeyError:
+                parts.append("- 当前项目不存在（可能已被归档或删除）")
+        else:
+            parts.append("- 未打开项目。请先 project_list / project_open，或 project_create。")
+        try:
+            pid_for_rag = self.current_project_id
+            ks = self.knowledge.summary(project_id=pid_for_rag, user_id=self.user_id)
+            names = [d["name"] for d in ks.get("documents", [])][:8]
+            parts.extend([
+                "",
+                "## 知识库",
+                f"- 文档：全局 {ks.get('global_docs', 0)} 篇 / 项目 {ks.get('project_docs', 0)} 篇；"
+                f"检索模式：{ks.get('model')}。标准/手册/判定依据问题优先调用 knowledge_search 并引用 section。",
+            ])
+            if names:
+                parts.append("- 可用文档：" + "、".join(names) + (" …" if len(ks.get("documents", [])) > len(names) else ""))
+        except Exception:  # noqa: BLE001
+            pass
+        parts.extend([
+            "",
+            "## 关键规则提醒",
+            f"- 当前阶段：{self.phase}（plan=只读规划，只给方案不改状态；execute=可执行修改）。",
+            "- 结果、分数、召回率只能来自 RunRecord（run_id）；不得编造。",
+            "- 未验证推测必须标注 [未验证]。",
+            "- 高风险操作需确认；被拒绝时说明原因并给出下一步。",
+        ])
+        return "\n".join(parts)
+
+    # ---------- AgentCore 接缝 ----------
+
+    def _persist_turn(self) -> None:
+        if self.current_project_id:
+            try:
+                self.sessions.autosave(self.current_project_id, self.messages, user_id=self.user_id)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _safe_transit(self, target: AgentState, reason: str = "") -> None:
+        try:
+            if self.state_machine.state != target and self.state_machine.can_transit(target):
+                self.state_machine.transit(target, reason)
+        except ValueError:
+            pass
+
+    def _hook_state_execute(self, name: str, args: dict[str, Any]) -> str | None:
+        self._saw_tool_this_turn = True
+        if self.state_machine.state in (AgentState.IDLE, AgentState.PLANNING):
+            self._safe_transit(AgentState.EXECUTING, f"tool:{name}")
+        return None
+
+    def _on_turn_start(self) -> None:
+        self._saw_tool_this_turn = False
+        self._safe_transit(AgentState.PLANNING, "turn_start")
+
+    def _on_turn_end(self) -> None:
+        self._safe_transit(AgentState.IDLE, "turn_end")
+
+    def _on_context_reset(self) -> None:
+        self._safe_transit(AgentState.IDLE, "context_reset")
+
+    def _on_confirm_enter(self, name: str) -> None:
+        self._safe_transit(AgentState.PENDING_CONFIRM, f"confirm:{name}")
+        if self.current_project_id:
+            self._trace_event("confirm.request", name, {"tool": name})
+
+    def _on_confirm_exit(self, name: str) -> None:
+        self._safe_transit(AgentState.EXECUTING, f"confirmed:{name}")
+
+    def _on_chain_end(self, log: list[dict[str, Any]]) -> None:
+        if not self.current_project_id:
+            return
+        try:
+            summary = json.dumps(log[-5:], ensure_ascii=False, default=str)[:1000]
+        except Exception:  # noqa: BLE001
+            summary = "流程结束"
+        self.projects.trace(self.current_project_id, "chain.end", summary[:200], {"log_tail": summary}, owner=self.user_id)
+        try:
+            self.projects.update_memory(
+                self.current_project_id,
+                "未决项",
+                f"{self._now()} 流程结束，请人工复核执行记录与结论：{summary[:300]}",
+                owner=self.user_id,
+                mode="append",
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _trace_event(
+        self,
+        event_type: str,
+        summary: str,
+        detail: dict[str, Any] | None = None,
+        surface: str = "",
+    ) -> None:
+        if not self.current_project_id:
+            return
+        payload = dict(detail or {})
+        if surface:
+            payload["surface"] = surface
+        trace_id = getattr(self, "turn_trace_id", "")
+        if trace_id and "trace_id" not in payload:
+            payload["trace_id"] = trace_id
+        try:
+            self.projects.trace(
+                self.current_project_id,
+                event_type,
+                summary,
+                payload or detail,
+                owner=self.user_id,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _tool_surface(self, name: str) -> str:
+        if name.startswith("mcp__"):
+            return "mcp"
+        if name.startswith("project_"):
+            return "project"
+        if name.startswith("vision_") or name == "device_probe":
+            return "vision"
+        if name.startswith("solution_"):
+            return "solution"
+        if name.startswith("run_"):
+            return "run"
+        return super()._tool_surface(name)
+
+    def _phase_denied_message(self, name: str) -> str:
+        if self.phase == "plan":
+            return (
+                f"安全拒绝: 当前处于规划（plan）只读阶段，禁止调用会修改状态的工具 {name}。"
+                "请先输出 2-3 个候选方案、代价与验证方式，等待用户确认并切换到 execute 阶段后再修改/执行。"
+            )
+        return f"安全拒绝: 工具 {name} 在当前阶段或流程步骤不可用，请使用当前允许的工具或推进步骤。"
+
+    @staticmethod
+    def _now() -> str:
+        import time
+
+        return time.strftime("%Y-%m-%d %H:%M:%S")
+
+    # ---------- 流程 ----------
+
+    def set_chain_yaml(self, path: str | Path):
+        chain = load_chain_yaml(str(path))
+        self.tools
+        self.set_chain(chain)
+        return chain

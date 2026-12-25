@@ -1,0 +1,2056 @@
+"""工业领域工具定义与组合工厂。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import platform
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+from ..engine.jobs import JobManager
+from ..engine.tools import ApprovalTier, CostHint, CostTier, Tool, is_tool_approved, make_engine_tools
+from .acquisition import AcquisitionService
+from .deployment import DeploymentService
+from .diagnostics import DiagnosticsService
+from .export_scripts import ULTRALYTICS_STANDALONE_SCRIPT
+from .feedback import FeedbackStore
+from .knowledge import KnowledgeService
+from .mcp.client import MCPManager
+from .requirements import assess_requirements
+from .trigger import TriggerService
+from .project import ProjectStore
+from .runs import RunStore
+from .solution import SolutionStore
+from .util import (
+    FAILED_DENY,
+    FAILED_EXEC,
+    FAILED_PREFIX,
+    atomic_write_json,
+    atomic_write_text,
+    deep_merge,
+    file_sha256,
+    now_iso,
+    resolve_within,
+    stable_hash,
+)
+from .vision.runner import PARAM_DEFAULTS, ULTRALYTICS_FRAMEWORKS, VisionRunner, normalize_params
+
+_FREE = CostHint(CostTier.FREE, note="本地只读或纯计算")
+_CHEAP = CostHint(CostTier.CHEAP, note="短时本地操作")
+_GPU = CostHint(CostTier.GPU, note="批量推理占用加速设备")
+
+
+def _fail(message: str) -> str:
+    text = str(message)
+    if text.startswith(FAILED_PREFIX) or text.startswith(FAILED_EXEC) or text.startswith(FAILED_DENY):
+        return text
+    return f"{FAILED_PREFIX}{text}"
+
+
+class ToolContext:
+    def __init__(
+        self,
+        *,
+        projects: ProjectStore,
+        solutions: SolutionStore,
+        runs: RunStore,
+        vision_runner: VisionRunner,
+        mcp_manager: MCPManager | None,
+        job_manager: JobManager | None,
+        acquisition_service: AcquisitionService | None,
+        trigger_service: TriggerService | None,
+        knowledge_service: KnowledgeService | None,
+        feedback_store: FeedbackStore | None,
+        diagnostics_service: DiagnosticsService | None,
+        deployment_service: DeploymentService | None,
+        ask_user: Callable[[str, list[str]], str] | None,
+        user_id: str,
+        confirm: Callable[[str, dict[str, Any]], bool] | None,
+        get_current_project: Callable[[], str | None],
+        set_current_project: Callable[[str], None] | None,
+        project_root: str,
+        emit_trace: Callable[[str, str, dict[str, Any] | None], None] | None = None,
+    ):
+        self.projects = projects
+        self.solutions = solutions
+        self.runs = runs
+        self.vision = vision_runner
+        self.mcp = mcp_manager
+        self.jobs = job_manager
+        self.acquisition = acquisition_service
+        self.trigger = trigger_service
+        self.knowledge = knowledge_service
+        self.feedback = feedback_store
+        self.diagnostics = diagnostics_service
+        self.deployment = deployment_service
+        self.ask_user = ask_user
+        self.user_id = user_id
+        self.confirm = confirm
+        self.get_current_project = get_current_project
+        self.set_current_project = set_current_project
+        self.project_root = project_root
+        self.emit_trace = emit_trace
+
+    def pid(self, args: dict[str, Any], *, required: bool = True) -> str | None:
+        pid = str(args.get("project_id") or self.get_current_project() or "").strip()
+        if not pid and required:
+            raise ValueError("当前未打开项目，请先调用 project_open 或传入 project_id")
+        return pid or None
+
+    def approve(self, name: str, args: dict[str, Any]) -> str | None:
+        if is_tool_approved(name, args):
+            return None
+        if self.confirm is None:
+            return f"{FAILED_DENY} 未配置审批回调，默认拒绝"
+        try:
+            ok = self.confirm(name, args)
+        except Exception as exc:  # noqa: BLE001
+            return f"{FAILED_DENY} 审批回调异常，默认拒绝: {exc}"
+        if not ok:
+            return f"{FAILED_DENY} 用户拒绝了操作: {name}"
+        return None
+
+    def trace(self, event_type: str, summary: str, detail: dict[str, Any] | None = None) -> None:
+        if self.emit_trace is not None:
+            try:
+                self.emit_trace(event_type, summary, detail)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _safe(fn: Callable[[dict[str, Any]], str]) -> Callable[[dict[str, Any]], str]:
+    def wrapper(args: dict[str, Any]) -> str:
+        try:
+            return fn(args)
+        except ValueError as exc:
+            return _fail(str(exc))
+        except KeyError as exc:
+            return _fail(f"不存在: {exc.args[0] if exc.args else exc}")
+        except FileNotFoundError as exc:
+            return _fail(f"文件不存在: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            return f"{FAILED_EXEC} {type(exc).__name__}: {exc}"
+
+    return wrapper
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def make_tools(
+    *,
+    projects: ProjectStore,
+    solutions: SolutionStore,
+    runs: RunStore,
+    vision_runner: VisionRunner,
+    mcp_manager: MCPManager | None = None,
+    job_manager: JobManager | None = None,
+    acquisition_service: AcquisitionService | None = None,
+    trigger_service: TriggerService | None = None,
+    knowledge_service: KnowledgeService | None = None,
+    feedback_store: FeedbackStore | None = None,
+    diagnostics_service: DiagnosticsService | None = None,
+    deployment_service: DeploymentService | None = None,
+    ask_user: Callable[[str, list[str]], str] | None = None,
+    todo_list: Any = None,
+    user_id: str = "default",
+    confirm: Callable[[str, dict[str, Any]], bool] | None = None,
+    get_current_project: Callable[[], str | None] | None = None,
+    set_current_project: Callable[[str], None] | None = None,
+    project_root: str | None = None,
+    include_engine: bool = True,
+) -> list[Tool]:
+    ctx = ToolContext(
+        projects=projects,
+        solutions=solutions,
+        runs=runs,
+        vision_runner=vision_runner,
+        mcp_manager=mcp_manager,
+        job_manager=job_manager,
+        acquisition_service=acquisition_service,
+        trigger_service=trigger_service,
+        knowledge_service=knowledge_service,
+        feedback_store=feedback_store,
+        diagnostics_service=diagnostics_service,
+        deployment_service=deployment_service,
+        ask_user=ask_user,
+        user_id=user_id,
+        confirm=confirm,
+        get_current_project=get_current_project or (lambda: None),
+        set_current_project=set_current_project,
+        project_root=project_root or str(projects.base_dir),
+    )
+
+    def project_list(args: dict[str, Any]) -> str:
+        items = [p.to_dict() for p in projects.list(owner=user_id)]
+        return _json({"projects": items, "current_project_id": ctx.get_current_project()})
+
+    def project_create(args: dict[str, Any]) -> str:
+        denied = ctx.approve("project_create", args)
+        if denied:
+            return denied
+        project = projects.create(
+            args["name"],
+            args.get("spec") if isinstance(args.get("spec"), dict) else {},
+            owner=user_id,
+        )
+        return _json({"ok": True, "project": project.to_dict()})
+
+    def project_open(args: dict[str, Any]) -> str:
+        pid = str(args.get("project_id") or "").strip()
+        if not pid:
+            return _fail("缺少 project_id")
+        project = projects.get(pid, owner=user_id)
+        denied = ctx.approve("project_open", args)
+        if denied:
+            return denied
+        if set_current_project is None:
+            return f"{FAILED_EXEC} 装配层未提供项目切换接缝"
+        set_current_project(pid)
+        memory = projects.read_memory(pid, owner=user_id)
+        ctx.trace("project.open", pid, {"project_id": pid})
+        return _json({
+            "ok": True,
+            "project": project.to_dict(),
+            "card": project.card(),
+            "memory": memory,
+        })
+
+    def project_update(args: dict[str, Any]) -> str:
+        pid = ctx.pid(args)
+        patch = args.get("patch")
+        if not isinstance(patch, dict):
+            return _fail("patch 应为对象")
+        denied = ctx.approve("project_update", args)
+        if denied:
+            return denied
+        project = projects.update_spec(pid, patch, owner=user_id)
+        return _json({"ok": True, "project": project.to_dict()})
+
+    def project_memory_read(args: dict[str, Any]) -> str:
+        pid = ctx.pid(args)
+        text = projects.read_memory(pid, owner=user_id)
+        return _json({"project_id": pid, "memory": text})
+
+    def project_memory_append(args: dict[str, Any]) -> str:
+        pid = ctx.pid(args)
+        section = str(args.get("section") or "").strip()
+        text = str(args.get("text") or "").strip()
+        if not text:
+            return _fail("text 不能为空")
+        denied = ctx.approve("project_memory_append", args)
+        if denied:
+            return denied
+        content = projects.update_memory(pid, section, text, owner=user_id, mode="append")
+        return _json({"ok": True, "project_id": pid, "section": section, "memory": content})
+
+    def mcp_servers(args: dict[str, Any]) -> str:
+        if mcp_manager is None:
+            return _json({"servers": []})
+        servers = []
+        for server in mcp_manager.servers():
+            servers.append({
+                "id": server.id,
+                "name": server.name,
+                "url": server.url,
+                "transport": server.transport,
+                "enabled": server.enabled,
+                "allow": server.allow,
+                "available": mcp_manager.is_available(server.id) if server.enabled else False,
+            })
+        return _json({"servers": servers})
+
+    def mcp_test(args: dict[str, Any]) -> str:
+        sid = str(args.get("server_id") or "").strip()
+        if not sid:
+            return _fail("缺少 server_id")
+        if mcp_manager is None:
+            return f"{FAILED_EXEC} MCP 管理器未装配"
+        denied = ctx.approve("mcp_test", args)
+        if denied:
+            return denied
+        return _json(mcp_manager.test_connection(sid))
+
+    def vision_models(args: dict[str, Any]) -> str:
+        return _json({"models": vision_runner.models()})
+
+    def vision_run(args: dict[str, Any]) -> str:
+        pid = ctx.pid(args)
+        model_id = str(args.get("model_id") or "").strip()
+        images = args.get("images")
+        if not model_id:
+            return _fail("缺少 model_id")
+        if not isinstance(images, list) or not images:
+            return _fail("images 必须是非空数组")
+        params = args.get("params") if isinstance(args.get("params"), dict) else None
+        device = str(args.get("device") or "auto")
+        denied = ctx.approve("vision_run", args)
+        if denied:
+            return denied
+        if args.get("background"):
+            if job_manager is None:
+                return f"{FAILED_EXEC} 任务管理器未装配，无法后台执行"
+            image_list = [str(x) for x in images]
+            _sid = args.get("solution_id") or None
+            _sver = args.get("solution_version")
+            _seed = args.get("seed")
+
+            def _task(job_ctx: Any) -> dict[str, Any]:
+                run_id = vision_runner.run(
+                    model_id=model_id,
+                    images=image_list,
+                    params=params,
+                    project_id=pid,
+                    user_id=user_id,
+                    solution_id=_sid,
+                    solution_version=_sver,
+                    seed=_seed,
+                    device=device,
+                    cancel_event=job_ctx.cancel_event,
+                )
+                job_ctx.update(progress=1.0, message=f"run_id={run_id}")
+                return {"run_id": run_id}
+
+            job = job_manager.submit(
+                _task,
+                owner=user_id,
+                kind="vision_run",
+                metadata={"project_id": pid, "model_id": model_id, "images": len(image_list)},
+            )
+            return _json({"ok": True, "job_id": job.id, "status": job.status, "run_id": None})
+        run_id = vision_runner.run(
+            model_id=model_id,
+            images=[str(x) for x in images],
+            params=params,
+            project_id=pid,
+            user_id=user_id,
+            solution_id=args.get("solution_id") or None,
+            solution_version=args.get("solution_version"),
+            device=device,
+            seed=args.get("seed"),
+        )
+        record = vision_runner.get_run(run_id, user_id=user_id)
+        return _json({
+            "ok": True,
+            "run_id": record.id,
+            "status": record.status,
+            "model_id": record.model_id,
+            "model_hash": record.model_hash,
+            "input_hash": record.input_hash,
+            "spec_hash": record.spec_hash,
+            "metrics": record.metrics,
+            "results": [
+                {
+                    "file": item.get("file"),
+                    "score": item.get("score"),
+                    "verdict": item.get("verdict"),
+                    "defect_count": len(item.get("defects") or []),
+                }
+                for item in record.results
+            ],
+        })
+
+    def vision_overlay(args: dict[str, Any]) -> str:
+        run_id = str(args.get("run_id") or "").strip()
+        if not run_id:
+            return _fail("缺少 run_id")
+        paths = vision_runner.overlay(run_id, user_id=user_id)
+        return _json({"ok": True, "run_id": run_id, "overlays": paths})
+
+    def vision_metrics(args: dict[str, Any]) -> str:
+        run_id = str(args.get("run_id") or "").strip()
+        if not run_id:
+            return _fail("缺少 run_id")
+        return _json(vision_runner.metrics(run_id, truth_path=args.get("truth_path"), user_id=user_id))
+
+    def solution_create(args: dict[str, Any]) -> str:
+        pid = ctx.pid(args)
+        name = str(args.get("name") or "").strip()
+        if not name:
+            return _fail("方案名称不能为空")
+        spec = args.get("spec") if isinstance(args.get("spec"), dict) else {}
+        denied = ctx.approve("solution_create", args)
+        if denied:
+            return denied
+        solution = solutions.create(pid, name, spec, user_id=user_id)
+        return _json({"ok": True, "solution": solution.to_dict()})
+
+    def solution_list(args: dict[str, Any]) -> str:
+        pid = ctx.pid(args)
+        items = [item.to_dict() for item in solutions.list(pid, user_id=user_id)]
+        return _json({"project_id": pid, "solutions": items})
+
+    def solution_get(args: dict[str, Any]) -> str:
+        sid = str(args.get("solution_id") or "").strip()
+        if not sid:
+            return _fail("缺少 solution_id")
+        solution = solutions.get(sid, user_id=user_id)
+        version = solution.version
+        spec, spec_hash = {}, ""
+        if version > 0:
+            ver = solutions.get_version(sid, version, user_id=user_id)
+            spec, spec_hash = ver.spec, ver.spec_hash
+        return _json({
+            "solution": solution.to_dict(),
+            "spec": spec,
+            "spec_hash": spec_hash,
+            "versions": [v.version for v in solutions.list_versions(sid, user_id=user_id)],
+            "artifacts": [a.to_dict() for a in solutions.list_artifacts(sid, user_id=user_id)],
+        })
+
+    def solution_compare(args: dict[str, Any]) -> str:
+        pid = ctx.pid(args)
+        items = solutions.list(pid, user_id=user_id)
+        rows: list[dict[str, Any]] = []
+        for s in items:
+            spec: dict[str, Any] = {}
+            if s.version > 0:
+                try:
+                    spec = solutions.get_version(s.id, s.version, user_id=user_id).spec
+                except KeyError:
+                    spec = {}
+            comp = spec.get("comparison") if isinstance(spec.get("comparison"), dict) else {}
+            rows.append({
+                "solution_id": s.id,
+                "name": s.name,
+                "version": s.version,
+                "status": s.status,
+                "title": str(comp.get("title") or s.name),
+                "cost": str(comp.get("cost") or spec.get("cost") or "未说明"),
+                "risk": str(comp.get("risk") or spec.get("risk") or "未说明"),
+                "validation": str(comp.get("validation") or spec.get("validation") or "未说明"),
+                "recommended": bool(comp.get("recommended", False)),
+                "summary": str(comp.get("summary") or ""),
+            })
+        lines = ["| 方案 | 代价 | 风险 | 验证方式 | 推荐 |", "|---|---|---|---|---|"]
+        for r in rows:
+            lines.append(
+                f"| {r['title']} ({r['solution_id']} v{r['version']}) | {r['cost']} | {r['risk']} | "
+                f"{r['validation']} | {'★ 推荐' if r['recommended'] else ''} |"
+            )
+        return _json({"project_id": pid, "proposals": rows, "table": "\n".join(lines)})
+
+    def solution_apply(args: dict[str, Any]) -> str:
+        sid = str(args.get("solution_id") or "").strip()
+        patch = args.get("patch")
+        if not sid:
+            return _fail("缺少 solution_id")
+        if not isinstance(patch, dict):
+            return _fail("patch 应为对象")
+        denied = ctx.approve("solution_apply", args)
+        if denied:
+            return denied
+        record = solutions.apply(sid, patch, reason=str(args.get("reason") or ""), user_id=user_id)
+        return _json({"ok": True, "version": record.to_dict()})
+
+    def solution_diff(args: dict[str, Any]) -> str:
+        sid = str(args.get("solution_id") or "").strip()
+        if not sid:
+            return _fail("缺少 solution_id")
+        try:
+            v1 = int(args["v1"])
+            v2 = int(args["v2"])
+        except (KeyError, TypeError, ValueError):
+            return _fail("v1/v2 应为整数")
+        return _json({"solution_id": sid, "v1": v1, "v2": v2, "changes": solutions.diff(sid, v1, v2, user_id=user_id)})
+
+    def solution_rollback(args: dict[str, Any]) -> str:
+        sid = str(args.get("solution_id") or "").strip()
+        if not sid:
+            return _fail("缺少 solution_id")
+        try:
+            version = int(args["version"])
+        except (KeyError, TypeError, ValueError):
+            return _fail("version 应为整数")
+        denied = ctx.approve("solution_rollback", args)
+        if denied:
+            return denied
+        record = solutions.rollback(sid, version, user_id=user_id, reason=str(args.get("reason") or ""))
+        return _json({"ok": True, "version": record.to_dict()})
+
+    def solution_preview(args: dict[str, Any]) -> str:
+        sid = str(args.get("solution_id") or "").strip()
+        if not sid:
+            return _fail("缺少 solution_id")
+        solution = solutions.get(sid, user_id=user_id)
+        version_num = int(args.get("version") or solution.version)
+        ver = solutions.get_version(sid, version_num, user_id=user_id)
+        related_runs = runs.by_solution(solution.project_id, sid, user_id=user_id)
+        latest = related_runs[0] if related_runs else None
+        overlays: list[str] = []
+        if latest is not None and latest.results:
+            try:
+                overlays = vision_runner.overlay(latest.id, user_id=user_id)
+            except Exception:  # noqa: BLE001
+                overlays = []
+        return _json({
+            "ok": True,
+            "solution": solution.to_dict(),
+            "version": version_num,
+            "spec": ver.spec,
+            "spec_hash": ver.spec_hash,
+            "recent_runs": [
+                {
+                    "run_id": r.id,
+                    "status": r.status,
+                    "model_id": r.model_id,
+                    "input_hash": r.input_hash,
+                    "metrics": r.metrics,
+                    "finished_at": r.finished_at,
+                }
+                for r in related_runs[:10]
+            ],
+            "latest_run": latest.to_dict() if latest else None,
+            "overlays": overlays,
+            "artifacts": [a.to_dict() for a in solutions.list_artifacts(sid, user_id=user_id)],
+            "verified": bool(latest and latest.status == "succeeded"),
+            "checklist": [
+                "确认模型与参数来自已执行的 RunRecord",
+                "确认判定口径与业务一致",
+                "确认导出产物包含模型哈希与输入哈希",
+            ],
+        })
+
+    def _standalone_script_text() -> str:
+        return _STANDALONE_SCRIPT
+
+    def solution_export(args: dict[str, Any]) -> str:
+        sid = str(args.get("solution_id") or "").strip()
+        if not sid:
+            return _fail("缺少 solution_id")
+        solution = solutions.get(sid, user_id=user_id)
+        version_num = int(args.get("version") or solution.version)
+        ver = solutions.get_version(sid, version_num, user_id=user_id)
+        options = args.get("options") if isinstance(args.get("options"), dict) else {}
+        denied = ctx.approve("solution_export", args)
+        if denied:
+            return denied
+        spec = ver.spec
+        model_cfg = spec.get("model") if isinstance(spec.get("model"), dict) else {}
+        model_id = str(model_cfg.get("id") or options.get("model_id") or "builtin-anomaly-v1")
+        model = vision_runner.registry.get(model_id)
+        if not model.available():
+            return _fail(f"模型不可用，无法导出: {model_id}")
+        is_ultra = model.framework in ULTRALYTICS_FRAMEWORKS
+        if model.framework != "builtin" and not is_ultra:
+            return f"{FAILED_EXEC} 当前仅支持导出 builtin / ultralytics 模型的独立脚本包（{model.framework} 暂未支持）"
+        raw_params = spec.get("params") if isinstance(spec.get("params"), dict) else {}
+        params = normalize_params(raw_params, model.framework)
+        related = runs.by_solution(solution.project_id, sid, user_id=user_id)
+        latest = related[0] if related else None
+        images = []
+        if latest is not None:
+            images = [item["file"] for item in latest.input_manifest]
+        if isinstance(options.get("images"), list):
+            images = [str(x) for x in options["images"]]
+        export_id = f"exp_{uuid.uuid4().hex[:10]}"
+        sdir = solutions.solution_dir(sid, user_id=user_id)
+        package_dir = sdir / "artifacts" / f"v{version_num}" / export_id
+        package_dir.mkdir(parents=True, exist_ok=True)
+        weights_meta: list[dict[str, Any]] = []
+        model_meta: dict[str, Any] = {"id": model.id, "model_hash": model.model_hash(), "framework": model.framework}
+        if is_ultra:
+            src = Path(model.path)
+            if not src.is_file():
+                return _fail(f"模型权重文件不存在: {model.path}")
+            (package_dir / "model").mkdir(parents=True, exist_ok=True)
+            dst = package_dir / "model" / src.name
+            import shutil
+
+            shutil.copy2(src, dst)
+            digest = file_sha256(dst)
+            model_meta["weights_path"] = f"model/{src.name}"
+            weights_meta.append({"file": f"model/{src.name}", "sha256": digest, "source": str(src)})
+        config = {
+            "solution_id": sid,
+            "version": version_num,
+            "spec_hash": ver.spec_hash,
+            "model": model_meta,
+            "params": params,
+            "images": images,
+            "device": (latest.device if latest is not None else "cpu"),
+            "created_at": now_iso(),
+        }
+        atomic_write_json(package_dir / "config.json", config)
+        script_path = package_dir / "run_inspect.py"
+        atomic_write_text(script_path, ULTRALYTICS_STANDALONE_SCRIPT if is_ultra else _standalone_script_text())
+        req_lines = ["Pillow>=9.0", "numpy>=1.21"]
+        if is_ultra:
+            req_lines = ["torch>=2.2", "torchvision>=0.17", "ultralytics>=8.2", "Pillow>=9.0", "numpy>=1.21"]
+        atomic_write_text(package_dir / "requirements.txt", "\n".join(req_lines) + "\n")
+        manifest = {
+            "solution": solution.to_dict(),
+            "version": version_num,
+            "spec_hash": ver.spec_hash,
+            "model": model_meta,
+            "model_hash": model.model_hash(),
+            "weights": weights_meta,
+            "source_run_id": latest.id if latest else None,
+            "source_input_hash": latest.input_hash if latest else None,
+            "verified_by_run": bool(latest and latest.status == "succeeded"),
+            "artifacts": [],
+        }
+        truth_metrics: dict[str, Any] | None = None
+        truth_path = spec.get("truth_path")
+        if latest is not None and isinstance(truth_path, str) and truth_path.strip():
+            try:
+                truth_metrics = vision_runner.metrics(latest.id, truth_path=truth_path.strip(), user_id=user_id)
+            except Exception:  # noqa: BLE001
+                truth_metrics = None
+        report_lines = [
+            f"# 方案导出报告：{solution.name}",
+            "",
+            f"- 方案：{sid}",
+            f"- 版本：v{version_num}",
+            f"- spec_hash：{ver.spec_hash}",
+            f"- 模型：{model.id}（{model.model_hash()}）",
+            f"- 参数：{json.dumps(params, ensure_ascii=False, sort_keys=True)}",
+            f"- 来源执行记录：{latest.id if latest else '无（未经验证）'}",
+            f"- 输入哈希：{latest.input_hash if latest else '无'}",
+            "",
+            "## 执行记录摘要",
+        ]
+        if latest is None:
+            report_lines.append("- 尚无执行记录：方案未经验证。")
+        else:
+            report_lines.append(f"- 状态：{latest.status}")
+            report_lines.append(f"- 指标：{json.dumps(latest.metrics, ensure_ascii=False, sort_keys=True)}")
+            if truth_metrics is not None:
+                report_lines.append(
+                    f"- 真值评估：matched={truth_metrics.get('matched')} "
+                    f"precision={truth_metrics.get('precision')} recall={truth_metrics.get('recall')} "
+                    f"accuracy={truth_metrics.get('accuracy')}"
+                )
+            report_lines.extend(["", "## 逐图结果", "| 文件 | 判定 | 分数 | 缺陷数 |", "|---|---|---|---|"])
+            for item in latest.results:
+                report_lines.append(
+                    f"| {item.get('file')} | {item.get('verdict')} | {item.get('score')} | "
+                    f"{len(item.get('defects') or [])} |"
+                )
+        report_lines.extend([
+            "",
+            "## 导出前检查",
+            "- 判定与参数必须来自 RunRecord；未验证方案不得直接用于生产。",
+            "- 图片清单与工作区路径需随包提供。",
+        ])
+        report_path = package_dir / "report.md"
+        atomic_write_text(report_path, "\n".join(report_lines) + "\n")
+        artifact_script = solutions.record_artifact(sid, version_num, "script", str(script_path), user_id=user_id)
+        artifact_report = solutions.record_artifact(sid, version_num, "report", str(report_path), user_id=user_id)
+        manifest["artifacts"] = [artifact_script.to_dict(), artifact_report.to_dict()]
+        manifest["metrics"] = latest.metrics if latest else {}
+        manifest["truth_metrics"] = truth_metrics
+        atomic_write_json(package_dir / "manifest.json", manifest)
+        if version_num == solution.version:
+            solutions.set_status(sid, "exported", user_id=user_id)
+        ctx.trace("solution.export", f"{sid} v{version_num}", {"package": str(package_dir)})
+        return _json({
+            "ok": True,
+            "solution_id": sid,
+            "version": version_num,
+            "package_dir": str(package_dir),
+            "artifacts": [artifact_script.to_dict(), artifact_report.to_dict()],
+            "verified_by_run": latest.id if latest else None,
+        })
+
+    def run_list(args: dict[str, Any]) -> str:
+        pid = ctx.pid(args)
+        limit = args.get("limit") if isinstance(args.get("limit"), int) else 20
+        items = runs.list(pid, user_id=user_id, limit=limit)
+        return _json({
+            "project_id": pid,
+            "runs": [
+                {
+                    "run_id": r.id,
+                    "status": r.status,
+                    "solution_id": r.solution_id,
+                    "solution_version": r.solution_version,
+                    "model_id": r.model_id,
+                    "metrics": r.metrics,
+                    "started_at": r.started_at,
+                    "finished_at": r.finished_at,
+                }
+                for r in items
+            ],
+        })
+
+    def run_get(args: dict[str, Any]) -> str:
+        run_id = str(args.get("run_id") or "").strip()
+        if not run_id:
+            return _fail("缺少 run_id")
+        record = runs.get(run_id, user_id=user_id)
+        return _json({"run": record.to_dict()})
+
+    def job_status(args: dict[str, Any]) -> str:
+        if job_manager is None:
+            return f"{FAILED_EXEC} 任务管理器未装配"
+        job_id = str(args.get("job_id") or "").strip()
+        if not job_id:
+            return _fail("缺少 job_id")
+        try:
+            job = job_manager.get(job_id, owner=user_id)
+        except KeyError:
+            return _fail(f"任务不存在: {job_id}")
+        return _json({"job": job.to_dict()})
+
+    def job_list(args: dict[str, Any]) -> str:
+        if job_manager is None:
+            return _json({"jobs": []})
+        limit = args.get("limit") if isinstance(args.get("limit"), int) else 20
+        items = job_manager.list(owner=user_id, limit=limit)
+        return _json({"jobs": [job.to_dict() for job in items]})
+
+    def job_cancel(args: dict[str, Any]) -> str:
+        if job_manager is None:
+            return f"{FAILED_EXEC} 任务管理器未装配"
+        job_id = str(args.get("job_id") or "").strip()
+        if not job_id:
+            return _fail("缺少 job_id")
+        denied = ctx.approve("job_cancel", args)
+        if denied:
+            return denied
+        try:
+            cancelled = job_manager.cancel(job_id, owner=user_id)
+            job = job_manager.get(job_id, owner=user_id).to_dict()
+        except KeyError:
+            return _fail(f"任务不存在: {job_id}")
+        return _json({"ok": True, "cancelled": cancelled, "job": job})
+
+    def camera_list(args: dict[str, Any]) -> str:
+        if acquisition_service is None:
+            return _json({"cameras": []})
+        return _json({"cameras": acquisition_service.list_cameras()})
+
+    def camera_status(args: dict[str, Any]) -> str:
+        if acquisition_service is None:
+            return f"{FAILED_EXEC} 采集服务未装配"
+        camera_id = str(args.get("camera_id") or "").strip()
+        if not camera_id:
+            return _fail("缺少 camera_id")
+        return _json(acquisition_service.status(camera_id))
+
+    def camera_capture(args: dict[str, Any]) -> str:
+        if acquisition_service is None:
+            return f"{FAILED_EXEC} 采集服务未装配"
+        pid = ctx.pid(args)
+        camera_id = str(args.get("camera_id") or "").strip()
+        if not camera_id:
+            return _fail("缺少 camera_id")
+        count = args.get("count", 1)
+        if isinstance(count, bool) or not isinstance(count, int):
+            return _fail("count 应为整数")
+        params = args.get("params") if isinstance(args.get("params"), dict) else None
+        save_subdir = args.get("save_subdir") or None
+        model_id = str(args.get("model_id") or "").strip() or None
+        denied = ctx.approve("camera_capture", args)
+        if denied:
+            return denied
+
+        def _do(job_ctx: Any = None) -> dict[str, Any]:
+            acq = acquisition_service.capture(
+                project_id=pid,
+                camera_id=camera_id,
+                user_id=user_id,
+                count=count,
+                params=params,
+                save_subdir=str(save_subdir) if save_subdir else None,
+                cancel_event=job_ctx.cancel_event if job_ctx is not None else None,
+                progress=(lambda p, m: job_ctx.update(progress=p, message=m)) if job_ctx is not None else None,
+            )
+            files = [item["file"] for item in acq["frames"]]
+            run_id = None
+            if model_id:
+                vparams = args.get("vision_params") if isinstance(args.get("vision_params"), dict) else None
+                run_id = vision_runner.run(
+                    model_id=model_id,
+                    images=files,
+                    params=vparams,
+                    project_id=pid,
+                    user_id=user_id,
+                    solution_id=args.get("solution_id") or None,
+                    solution_version=args.get("solution_version"),
+                    seed=args.get("seed"),
+                    cancel_event=job_ctx.cancel_event if job_ctx is not None else None,
+                )
+                if job_ctx is not None:
+                    job_ctx.update(progress=1.0, message=f"run_id={run_id}")
+            return {
+                "ok": True,
+                "acquisition_id": acq["acquisition_id"],
+                "camera_id": camera_id,
+                "count": len(files),
+                "files": files,
+                "run_id": run_id,
+                "status": acq["status"],
+            }
+
+        if args.get("background"):
+            if job_manager is None:
+                return f"{FAILED_EXEC} 任务管理器未装配，无法后台采集"
+            job = job_manager.submit(
+                _do,
+                owner=user_id,
+                kind="camera_capture",
+                metadata={"project_id": pid, "camera_id": camera_id, "count": count},
+            )
+            return _json({"ok": True, "job_id": job.id, "status": job.status})
+        return _json(_do(None))
+
+    def signal_read(args: dict[str, Any]) -> str:
+        if acquisition_service is None:
+            return f"{FAILED_EXEC} 采集服务未装配"
+        camera_id = str(args.get("camera_id") or "").strip()
+        if not camera_id:
+            return _fail("缺少 camera_id")
+        return _json({"camera_id": camera_id, "io": acquisition_service.read_signals(camera_id)})
+
+    def signal_write(args: dict[str, Any]) -> str:
+        if acquisition_service is None:
+            return f"{FAILED_EXEC} 采集服务未装配"
+        pid = ctx.pid(args)
+        camera_id = str(args.get("camera_id") or "").strip()
+        signal = str(args.get("signal") or "").strip()
+        if not camera_id or not signal:
+            return _fail("缺少 camera_id 或 signal")
+        if "value" not in args:
+            return _fail("缺少 value")
+        denied = ctx.approve("signal_write", args)
+        if denied:
+            return denied
+        return _json(acquisition_service.write_signal(
+            project_id=pid,
+            camera_id=camera_id,
+            signal=signal,
+            value=args.get("value"),
+            user_id=user_id,
+        ))
+
+    def device_snapshot(args: dict[str, Any]) -> str:
+        if acquisition_service is None:
+            return f"{FAILED_EXEC} 采集服务未装配"
+        pid = ctx.pid(args, required=False)
+        return _json(acquisition_service.snapshot(project_id=pid, user_id=user_id))
+
+    def device_restore(args: dict[str, Any]) -> str:
+        if acquisition_service is None:
+            return f"{FAILED_EXEC} 采集服务未装配"
+        pid = ctx.pid(args, required=False)
+        snapshot_id = str(args.get("snapshot_id") or "").strip()
+        if not snapshot_id:
+            return _fail("缺少 snapshot_id")
+        denied = ctx.approve("device_restore", args)
+        if denied:
+            return denied
+        return _json(acquisition_service.restore(snapshot_id, project_id=pid, user_id=user_id))
+
+    def plc_list(args: dict[str, Any]) -> str:
+        if trigger_service is None:
+            return _json({"plcs": []})
+        return _json({"plcs": trigger_service.list_plcs()})
+
+    def plc_status(args: dict[str, Any]) -> str:
+        if trigger_service is None:
+            return f"{FAILED_EXEC} PLC 服务未装配"
+        plc_id = str(args.get("plc_id") or "").strip()
+        if not plc_id:
+            return _fail("缺少 plc_id")
+        return _json(trigger_service.status(plc_id))
+
+    def plc_signal_write(args: dict[str, Any]) -> str:
+        if trigger_service is None:
+            return f"{FAILED_EXEC} PLC 服务未装配"
+        pid = ctx.pid(args)
+        plc_id = str(args.get("plc_id") or "").strip()
+        signal = str(args.get("signal") or "").strip()
+        if not plc_id or not signal:
+            return _fail("缺少 plc_id 或 signal")
+        if "value" not in args:
+            return _fail("缺少 value")
+        denied = ctx.approve("plc_signal_write", args)
+        if denied:
+            return denied
+        return _json(trigger_service.write_signal(
+            project_id=pid, plc_id=plc_id, signal=signal, value=args.get("value"), user_id=user_id
+        ))
+
+    def plc_cycle_run(args: dict[str, Any]) -> str:
+        if trigger_service is None:
+            return f"{FAILED_EXEC} PLC 服务未装配"
+        pid = ctx.pid(args)
+        plc_id = str(args.get("plc_id") or "").strip()
+        camera_id = str(args.get("camera_id") or "").strip()
+        model_id = str(args.get("model_id") or "").strip()
+        if not plc_id or not camera_id or not model_id:
+            return _fail("缺少 plc_id / camera_id / model_id")
+        cycles = args.get("cycles", 1)
+        frames = args.get("frames_per_trigger", 1)
+        if isinstance(cycles, bool) or not isinstance(cycles, int):
+            return _fail("cycles 应为整数")
+        if isinstance(frames, bool) or not isinstance(frames, int):
+            return _fail("frames_per_trigger 应为整数")
+        denied = ctx.approve("plc_cycle_run", args)
+        if denied:
+            return denied
+        kwargs = dict(
+            project_id=pid,
+            camera_id=camera_id,
+            plc_id=plc_id,
+            model_id=model_id,
+            user_id=user_id,
+            solution_id=args.get("solution_id") or None,
+            cycles=cycles,
+            frames_per_trigger=frames,
+            timeout=float(args.get("timeout", 5.0)),
+            auto_reject=bool(args.get("auto_reject", True)),
+            params=args.get("params") if isinstance(args.get("params"), dict) else None,
+            vision_params=args.get("vision_params") if isinstance(args.get("vision_params"), dict) else None,
+            seed=args.get("seed"),
+        )
+
+        def _do(job_ctx: Any = None) -> dict[str, Any]:
+            return trigger_service.run_cycle(
+                **kwargs,
+                cancel_event=job_ctx.cancel_event if job_ctx is not None else None,
+                progress=(lambda p, m: job_ctx.update(progress=p, message=m)) if job_ctx is not None else None,
+            )
+
+        if args.get("background"):
+            if job_manager is None:
+                return f"{FAILED_EXEC} 任务管理器未装配，无法后台运行触发周期"
+            job = job_manager.submit(
+                _do,
+                owner=user_id,
+                kind="plc_cycle",
+                metadata={"project_id": pid, "plc_id": plc_id, "camera_id": camera_id, "cycles": cycles},
+            )
+            return _json({"ok": True, "job_id": job.id, "status": job.status})
+        return _json(_do(None))
+
+    def plc_cycles(args: dict[str, Any]) -> str:
+        if trigger_service is None:
+            return _json({"cycles": []})
+        pid = ctx.pid(args)
+        limit = args.get("limit") if isinstance(args.get("limit"), int) else 20
+        return _json({"project_id": pid, "cycles": trigger_service.list_cycles(pid, user_id=user_id, limit=limit)})
+
+    def knowledge_search(args: dict[str, Any]) -> str:
+        if knowledge_service is None:
+            return _json({"hits": []})
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return _fail("缺少 query")
+        pid = ctx.pid(args, required=False)
+        top_k = args.get("top_k") if isinstance(args.get("top_k"), int) else None
+        hits = knowledge_service.search(query, project_id=pid, user_id=user_id, top_k=top_k)
+        return _json({"query": query, "hits": hits})
+
+    def knowledge_list(args: dict[str, Any]) -> str:
+        if knowledge_service is None:
+            return _json({"documents": []})
+        pid = ctx.pid(args, required=False)
+        return _json(knowledge_service.summary(project_id=pid, user_id=user_id))
+
+    def knowledge_add(args: dict[str, Any]) -> str:
+        if knowledge_service is None:
+            return f"{FAILED_EXEC} 知识库服务未装配"
+        name = str(args.get("name") or "").strip()
+        content = str(args.get("content") or "")
+        if not name or not content.strip():
+            return _fail("缺少 name 或 content")
+        scope = str(args.get("scope") or "project")
+        if scope not in ("project", "global"):
+            return _fail("scope 只支持 project / global")
+        pid = ctx.pid(args) if scope == "project" else None
+        denied = ctx.approve("knowledge_add", args)
+        if denied:
+            return denied
+        return _json(knowledge_service.add_document(
+            name,
+            content,
+            scope=scope,
+            project_id=pid,
+            user_id=user_id,
+            overwrite=bool(args.get("overwrite", False)),
+        ))
+
+    def knowledge_delete(args: dict[str, Any]) -> str:
+        if knowledge_service is None:
+            return f"{FAILED_EXEC} 知识库服务未装配"
+        name = str(args.get("name") or "").strip()
+        if not name:
+            return _fail("缺少 name")
+        scope = str(args.get("scope") or "project")
+        if scope not in ("project", "global"):
+            return _fail("scope 只支持 project / global")
+        pid = ctx.pid(args) if scope == "project" else None
+        denied = ctx.approve("knowledge_delete", args)
+        if denied:
+            return denied
+        return _json(knowledge_service.delete_document(
+            name, scope=scope, project_id=pid, user_id=user_id
+        ))
+
+    def requirements_assess(args: dict[str, Any]) -> str:
+        pid = ctx.pid(args)
+        project = projects.get(pid, owner=user_id)
+        result = assess_requirements(project.spec)
+        result["project_id"] = pid
+        return _json(result)
+
+    def ask_user_tool(args: dict[str, Any]) -> str:
+        question = str(args.get("question") or "").strip()
+        if not question:
+            return _fail("缺少 question")
+        options = [str(x) for x in args.get("options", [])] if isinstance(args.get("options"), list) else []
+        if ctx.ask_user is None:
+            return _json({"question": question, "answer": "", "skipped": True, "note": "未配置问答通道（CLI/服务端未接入 ask 回调）"})
+        answer = str(ctx.ask_user(question, options) or "").strip()
+        return _json({"question": question, "answer": answer, "skipped": not bool(answer)})
+
+    def step_confirm(args: dict[str, Any]) -> str:
+        summary = str(args.get("summary") or "当前步骤已完成，请确认是否继续下一步").strip()
+        if ctx.ask_user is None:
+            return _json({"approved": False, "answer": "", "summary": summary, "note": "未配置问答通道，默认不继续"})
+        answer = str(ctx.ask_user(summary, ["确认继续", "暂不继续"]) or "").strip()
+        approved = answer.lower() in {"确认继续", "确认", "继续", "同意", "ok", "yes", "y", "approve", "approved"}
+        return _json({"approved": approved, "answer": answer, "summary": summary})
+
+    def feedback_create(args: dict[str, Any]) -> str:
+        if feedback_store is None:
+            return f"{FAILED_EXEC} 反馈工单服务未装配"
+        pid = ctx.pid(args)
+        kind = str(args.get("kind") or "").strip()
+        if not kind:
+            return _fail("缺少 kind（false_positive / false_negative / other）")
+        denied = ctx.approve("feedback_create", args)
+        if denied:
+            return denied
+        record = feedback_store.create(
+            pid,
+            kind=kind,
+            sample=str(args.get("sample") or ""),
+            expected_verdict=str(args.get("expected_verdict") or ""),
+            actual_verdict=str(args.get("actual_verdict") or ""),
+            priority=str(args.get("priority") or "medium"),
+            expected=str(args.get("expected") or ""),
+            note=str(args.get("note") or ""),
+            solution_id=args.get("solution_id") or None,
+            solution_version=args.get("solution_version"),
+            baseline_run_id=args.get("baseline_run_id") or None,
+            current_run_id=args.get("current_run_id") or None,
+            user_id=user_id,
+        )
+        return _json({"ok": True, "feedback": record})
+
+    def feedback_list(args: dict[str, Any]) -> str:
+        if feedback_store is None:
+            return _json({"feedback": []})
+        pid = ctx.pid(args)
+        status = str(args.get("status") or "") or None
+        return _json({"project_id": pid, "feedback": feedback_store.list(pid, user_id=user_id, status=status)})
+
+    def feedback_compare(args: dict[str, Any]) -> str:
+        if feedback_store is None:
+            return f"{FAILED_EXEC} 反馈工单服务未装配"
+        fid = str(args.get("feedback_id") or "").strip()
+        if not fid:
+            return _fail("缺少 feedback_id")
+        return _json(feedback_store.compare(
+            fid,
+            baseline_run_id=args.get("baseline_run_id") or None,
+            current_run_id=args.get("current_run_id") or None,
+            user_id=user_id,
+        ))
+
+    def regression_add(args: dict[str, Any]) -> str:
+        if feedback_store is None:
+            return f"{FAILED_EXEC} 反馈工单服务未装配"
+        pid = ctx.pid(args)
+        sample = str(args.get("sample") or "").strip()
+        expected = str(args.get("expected_verdict") or "").strip()
+        if not sample or not expected:
+            return _fail("缺少 sample 或 expected_verdict")
+        denied = ctx.approve("regression_add", args)
+        if denied:
+            return denied
+        entry = feedback_store.add_regression(
+            pid,
+            sample=sample,
+            expected_verdict=expected,
+            user_id=user_id,
+            feedback_id=args.get("feedback_id") or None,
+            note=str(args.get("note") or ""),
+        )
+        return _json({"ok": True, "entry": entry})
+
+    def regression_list(args: dict[str, Any]) -> str:
+        if feedback_store is None:
+            return _json({"entries": []})
+        pid = ctx.pid(args)
+        return _json({"project_id": pid, "entries": feedback_store.list_regression(pid, user_id=user_id)})
+
+    def regression_eval(args: dict[str, Any]) -> str:
+        if feedback_store is None:
+            return f"{FAILED_EXEC} 反馈工单服务未装配"
+        run_id = str(args.get("run_id") or "").strip()
+        if not run_id:
+            return _fail("缺少 run_id")
+        return _json(feedback_store.evaluate_regression(run_id, user_id=user_id))
+
+    def diagnostics_collect(args: dict[str, Any]) -> str:
+        if diagnostics_service is None:
+            return f"{FAILED_EXEC} 诊断服务未装配"
+        pid = ctx.pid(args)
+        return _json(diagnostics_service.collect(pid, user_id=user_id, note=str(args.get("note") or "")))
+
+    def diagnostics_list(args: dict[str, Any]) -> str:
+        if diagnostics_service is None:
+            return _json({"diagnostics": []})
+        pid = ctx.pid(args)
+        return _json({"project_id": pid, "diagnostics": diagnostics_service.list(pid, user_id=user_id)})
+
+    def deployment_check(args: dict[str, Any]) -> str:
+        if deployment_service is None:
+            return f"{FAILED_EXEC} 部署服务未装配"
+        pid = ctx.pid(args)
+        target = args.get("target_env") if isinstance(args.get("target_env"), dict) else None
+        return _json(deployment_service.check(
+            pid,
+            solution_id=args.get("solution_id") or None,
+            target_env=target,
+            user_id=user_id,
+        ))
+
+    def deployment_package(args: dict[str, Any]) -> str:
+        if deployment_service is None:
+            return f"{FAILED_EXEC} 部署服务未装配"
+        pid = ctx.pid(args)
+        denied = ctx.approve("deployment_package", args)
+        if denied:
+            return denied
+        target = args.get("target_env") if isinstance(args.get("target_env"), dict) else None
+        images = [str(x) for x in args["images"]] if isinstance(args.get("images"), list) else None
+        return _json(deployment_service.package(
+            pid,
+            solution_id=args.get("solution_id") or None,
+            target_env=target,
+            include_weights=bool(args.get("include_weights", True)),
+            images=images,
+            user_id=user_id,
+        ))
+
+    def deployment_verify(args: dict[str, Any]) -> str:
+        if deployment_service is None:
+            return f"{FAILED_EXEC} 部署服务未装配"
+        deployment_id = str(args.get("deployment_id") or "").strip()
+        if not deployment_id:
+            return _fail("缺少 deployment_id")
+        denied = ctx.approve("deployment_verify", args)
+        if denied:
+            return denied
+        return _json(deployment_service.verify(deployment_id, user_id=user_id))
+
+    def deployment_accept(args: dict[str, Any]) -> str:
+        if deployment_service is None:
+            return f"{FAILED_EXEC} 部署服务未装配"
+        deployment_id = str(args.get("deployment_id") or "").strip()
+        expected_display = str(args.get("expected_display") or "").strip()
+        if not deployment_id or not expected_display:
+            return _fail("缺少 deployment_id 或 expected_display")
+        denied = ctx.approve("deployment_accept", args)
+        if denied:
+            return denied
+        return _json(deployment_service.accept(
+            deployment_id,
+            expected_display=expected_display,
+            verifier=str(args.get("verifier") or ""),
+            user_id=user_id,
+            auto_verify=bool(args.get("auto_verify", True)),
+        ))
+
+    def deployment_list(args: dict[str, Any]) -> str:
+        if deployment_service is None:
+            return _json({"deployments": []})
+        pid = ctx.pid(args)
+        return _json({"project_id": pid, "deployments": deployment_service.list(pid, user_id=user_id)})
+
+    def device_probe(args: dict[str, Any]) -> str:
+        info: dict[str, Any] = {
+            "host": platform.node(),
+            "platform": platform.platform(),
+            "python": platform.python_version(),
+            "cpu_count": __import__("os").cpu_count(),
+            "gpu": "unknown",
+        }
+        try:
+            import torch  # type: ignore
+
+            if torch.cuda.is_available():
+                info["gpu"] = torch.cuda.get_device_name(0)
+                info["gpu_count"] = torch.cuda.device_count()
+            else:
+                info["gpu"] = "none"
+        except Exception:  # noqa: BLE001
+            info["gpu"] = "unavailable"
+        return _json(info)
+
+    industrial_tools: list[Tool] = [
+        Tool(
+            name="project_list",
+            description="列出当前用户的项目及当前打开的项目。",
+            parameters={},
+            handler=_safe(project_list),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="project_create",
+            description="创建一个新的工业视觉检测项目。spec 可包含工件、缺陷类型、节拍、判定口径等。",
+            parameters={
+                "name": {"type": "string", "description": "项目名称"},
+                "spec": {"type": "object", "description": "项目需求 spec（可选）", "optional": True},
+            },
+            handler=_safe(project_create),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="project_open",
+            description="打开并切换到指定项目；切换会重建会话上下文并加载项目记忆。",
+            parameters={"project_id": {"type": "string", "description": "项目 ID"}},
+            handler=_safe(project_open),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="project_update",
+            description="更新当前或指定项目的需求 spec（深合并，生成 trace）。",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选，默认当前项目）", "optional": True},
+                "patch": {"type": "object", "description": "要合并的字段"},
+            },
+            handler=_safe(project_update),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="project_memory_read",
+            description="读取项目记忆（需求、已验证结论、未验证推测、失败尝试等）。",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(project_memory_read),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="project_memory_append",
+            description="向项目记忆的指定分节追加内容（会修改项目状态，需确认）。",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+                "section": {"type": "string", "description": "分节名称：项目目标 / 关键参数（已验证） / 已验证结论 / 未验证推测 / 失败尝试与原因 / 未决项"},
+                "text": {"type": "string", "description": "要追加的记录"},
+            },
+            handler=_safe(project_memory_append),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="mcp_servers",
+            description="列出已配置的 MCP 服务器及可用状态。",
+            parameters={},
+            handler=_safe(mcp_servers),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="mcp_test",
+            description="测试 MCP 服务器连接并刷新其工具清单。",
+            parameters={"server_id": {"type": "string", "description": "MCP 服务器 ID"}},
+            handler=_safe(mcp_test),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="vision_models",
+            description="列出可用视觉模型、框架、权重哈希与可用性。",
+            parameters={},
+            handler=_safe(vision_models),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="vision_run",
+            description="对项目工作区内的样图执行确定性推理，写 RunRecord 并返回 run_id、逐图摘要与指标。",
+            parameters={
+                "model_id": {"type": "string", "description": "视觉模型 ID"},
+                "images": {"type": "array", "description": "图片路径列表（相对项目工作区）"},
+                "params": {"type": "object", "description": "推理参数（可选）", "optional": True},
+                "solution_id": {"type": "string", "description": "绑定方案 ID（可选）", "optional": True},
+                "solution_version": {"type": "integer", "description": "绑定方案版本（可选）", "optional": True},
+                "seed": {"type": "integer", "description": "随机种子（可选）", "optional": True},
+                "device": {"type": "string", "description": "推理设备 cpu / cuda:0 / auto（可选，默认 auto）", "optional": True},
+                "background": {"type": "boolean", "description": "true 时后台执行并返回 job_id（可选，默认 false）", "optional": True},
+            },
+            handler=_safe(vision_run),
+            cost_hint=_GPU,
+            approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="vision_overlay",
+            description="为指定 run_id 生成叠加图（bbox/判定），返回文件路径。",
+            parameters={"run_id": {"type": "string", "description": "执行记录 ID"}},
+            handler=_safe(vision_overlay),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="vision_metrics",
+            description="读取执行记录指标；提供工作区内的真值文件时计算召回/精确率混淆矩阵。",
+            parameters={
+                "run_id": {"type": "string", "description": "执行记录 ID"},
+                "truth_path": {"type": "string", "description": "真值 JSON 路径（可选）", "optional": True},
+            },
+            handler=_safe(vision_metrics),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="solution_create",
+            description="在当前项目创建 draft 方案。",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+                "name": {"type": "string", "description": "方案名称"},
+                "spec": {"type": "object", "description": "方案配置（模型/参数/判定规则/导出选项）", "optional": True},
+            },
+            handler=_safe(solution_create),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="solution_list",
+            description="列出当前项目的方案。",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(solution_list),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="solution_get",
+            description="读取方案详情、当前 spec、版本列表与制品记录。",
+            parameters={"solution_id": {"type": "string", "description": "方案 ID"}},
+            handler=_safe(solution_get),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="solution_compare",
+            description="对比当前项目的候选方案（spec.comparison 中的代价/风险/验证方式/推荐标记），输出对比表；方案确认阶段只读使用。",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选，默认当前项目）", "optional": True},
+            },
+            handler=_safe(solution_compare),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="solution_apply",
+            description="把参数补丁写入方案，生成新版本快照（可 diff/回滚）。",
+            parameters={
+                "solution_id": {"type": "string", "description": "方案 ID"},
+                "patch": {"type": "object", "description": "要合并的 spec 补丁"},
+                "reason": {"type": "string", "description": "变更原因（可选）", "optional": True},
+            },
+            handler=_safe(solution_apply),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="solution_diff",
+            description="比较方案两个版本的结构化差异。",
+            parameters={
+                "solution_id": {"type": "string", "description": "方案 ID"},
+                "v1": {"type": "integer", "description": "旧版本号"},
+                "v2": {"type": "integer", "description": "新版本号"},
+            },
+            handler=_safe(solution_diff),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="solution_rollback",
+            description="回滚方案到指定版本（生成新版本，不删除历史）。",
+            parameters={
+                "solution_id": {"type": "string", "description": "方案 ID"},
+                "version": {"type": "integer", "description": "目标版本号"},
+                "reason": {"type": "string", "description": "回滚原因（可选）", "optional": True},
+            },
+            handler=_safe(solution_rollback),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="solution_preview",
+            description="渲染方案预览数据：当前 spec、最近执行记录、叠加图与导出前检查清单。",
+            parameters={
+                "solution_id": {"type": "string", "description": "方案 ID"},
+                "version": {"type": "integer", "description": "版本号（可选，默认当前版本）", "optional": True},
+            },
+            handler=_safe(solution_preview),
+            readonly=True,
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="solution_export",
+            description="导出可运行脚本包与报告，记录制品 sha256，并将方案标记为 exported。",
+            parameters={
+                "solution_id": {"type": "string", "description": "方案 ID"},
+                "version": {"type": "integer", "description": "版本号（可选）", "optional": True},
+                "options": {"type": "object", "description": "导出选项（可选）", "optional": True},
+            },
+            handler=_safe(solution_export),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="run_list",
+            description="列出项目的执行记录（RunRecord）。",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+                "limit": {"type": "integer", "description": "最多返回条数（可选）", "optional": True},
+            },
+            handler=_safe(run_list),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="run_get",
+            description="读取单条执行记录详情（证据来源）。",
+            parameters={"run_id": {"type": "string", "description": "执行记录 ID"}},
+            handler=_safe(run_get),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="job_status",
+            description="查询后台任务状态、进度、结果或错误。",
+            parameters={"job_id": {"type": "string", "description": "任务 ID"}},
+            handler=_safe(job_status),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: job_manager is not None,
+        ),
+        Tool(
+            name="job_list",
+            description="列出当前用户的后台任务。",
+            parameters={
+                "limit": {"type": "integer", "description": "最多返回条数（可选）", "optional": True},
+            },
+            handler=_safe(job_list),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: job_manager is not None,
+        ),
+        Tool(
+            name="job_cancel",
+            description="取消正在排队或运行的后台任务。",
+            parameters={"job_id": {"type": "string", "description": "任务 ID"}},
+            handler=_safe(job_cancel),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+            check_fn=lambda: job_manager is not None,
+        ),
+        Tool(
+            name="camera_list",
+            description="列出已配置的工业相机/模拟相机及在线状态。",
+            parameters={},
+            handler=_safe(camera_list),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: acquisition_service is not None,
+        ),
+        Tool(
+            name="camera_status",
+            description="读取指定相机的连接状态、采集参数与 IO 信号。",
+            parameters={"camera_id": {"type": "string", "description": "相机 ID"}},
+            handler=_safe(camera_status),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: acquisition_service is not None,
+        ),
+        Tool(
+            name="camera_capture",
+            description="触发工业相机采集若干帧到项目工作区；可选直接执行确定性推理（model_id）。支持 background 后台任务。",
+            parameters={
+                "camera_id": {"type": "string", "description": "相机 ID"},
+                "project_id": {"type": "string", "description": "项目 ID（可选，默认当前项目）", "optional": True},
+                "count": {"type": "integer", "description": "采集帧数 1..50（可选，默认 1）", "optional": True},
+                "params": {"type": "object", "description": "相机采集参数（曝光/增益等，可选）", "optional": True},
+                "save_subdir": {"type": "string", "description": "工作区内保存子目录（可选，默认 captures）", "optional": True},
+                "model_id": {"type": "string", "description": "采集后立即推理的模型 ID（可选）", "optional": True},
+                "vision_params": {"type": "object", "description": "视觉推理参数（可选）", "optional": True},
+                "solution_id": {"type": "string", "description": "绑定方案 ID（可选）", "optional": True},
+                "solution_version": {"type": "integer", "description": "绑定方案版本（可选）", "optional": True},
+                "seed": {"type": "integer", "description": "随机种子（可选）", "optional": True},
+                "background": {"type": "boolean", "description": "true 时后台采集并返回 job_id（可选）", "optional": True},
+            },
+            handler=_safe(camera_capture),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+            check_fn=lambda: acquisition_service is not None,
+        ),
+        Tool(
+            name="signal_read",
+            description="读取相机/设备数字 IO 与握手信号（PLC 请求、触发、剔除等）。",
+            parameters={"camera_id": {"type": "string", "description": "相机/设备 ID"}},
+            handler=_safe(signal_read),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: acquisition_service is not None,
+        ),
+        Tool(
+            name="signal_write",
+            description="写入设备/PLC 信号（生产写操作，需确认并自动产生设备状态快照）。",
+            parameters={
+                "camera_id": {"type": "string", "description": "相机/设备 ID"},
+                "signal": {"type": "string", "description": "信号名（如 trigger/reject/plc_ok）"},
+                "value": {"description": "信号值（bool/int/float/string）"},
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(signal_write),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+            check_fn=lambda: acquisition_service is not None,
+        ),
+        Tool(
+            name="device_snapshot",
+            description="采集所有已配置设备的状态快照（参数/IO），返回 snapshot_id。",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(device_snapshot),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: acquisition_service is not None,
+        ),
+        Tool(
+            name="device_restore",
+            description="按 snapshot_id 恢复设备参数/IO 状态（生产写操作，需确认）。",
+            parameters={
+                "snapshot_id": {"type": "string", "description": "快照 ID"},
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(device_restore),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+            check_fn=lambda: acquisition_service is not None,
+        ),
+        Tool(
+            name="plc_list",
+            description="列出已配置的 PLC/触发信号适配器及状态。",
+            parameters={},
+            handler=_safe(plc_list),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: trigger_service is not None,
+        ),
+        Tool(
+            name="plc_status",
+            description="读取指定 PLC 的连接状态与信号（trigger/camera_busy/result_ready/reject 等）。",
+            parameters={"plc_id": {"type": "string", "description": "PLC ID"}},
+            handler=_safe(plc_status),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: trigger_service is not None,
+        ),
+        Tool(
+            name="plc_signal_write",
+            description="写入 PLC 生产信号（触发/复位/剔除等），需确认并自动产生设备快照。",
+            parameters={
+                "plc_id": {"type": "string", "description": "PLC ID"},
+                "signal": {"type": "string", "description": "信号名"},
+                "value": {"description": "信号值（bool/int/float/string）"},
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(plc_signal_write),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+            check_fn=lambda: trigger_service is not None,
+        ),
+        Tool(
+            name="plc_cycle_run",
+            description="运行 PLC 触发闭环：等待触发→相机采集→确定性推理→回写 result_ready/reject 信号→保存周期记录。支持 background 后台任务。",
+            parameters={
+                "plc_id": {"type": "string", "description": "PLC ID"},
+                "camera_id": {"type": "string", "description": "相机 ID"},
+                "model_id": {"type": "string", "description": "视觉模型 ID"},
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+                "solution_id": {"type": "string", "description": "绑定方案 ID（可选）", "optional": True},
+                "cycles": {"type": "integer", "description": "触发周期数 1..20（可选，默认 1）", "optional": True},
+                "frames_per_trigger": {"type": "integer", "description": "每次触发采集帧数（可选，默认 1）", "optional": True},
+                "timeout": {"type": "number", "description": "等待触发超时秒数（可选，默认 5）", "optional": True},
+                "auto_reject": {"type": "boolean", "description": "NG 时是否置位 reject 信号（可选，默认 true）", "optional": True},
+                "params": {"type": "object", "description": "相机采集参数（可选）", "optional": True},
+                "vision_params": {"type": "object", "description": "视觉推理参数（可选）", "optional": True},
+                "seed": {"type": "integer", "description": "随机种子（可选）", "optional": True},
+                "background": {"type": "boolean", "description": "true 时后台执行（可选）", "optional": True},
+            },
+            handler=_safe(plc_cycle_run),
+            cost_hint=_GPU,
+            approval_tier=ApprovalTier.ASK,
+            check_fn=lambda: trigger_service is not None,
+        ),
+        Tool(
+            name="plc_cycles",
+            description="列出项目的 PLC 触发周期记录（含 verdict/run_id/信号）。",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+                "limit": {"type": "integer", "description": "最多返回条数（可选）", "optional": True},
+            },
+            handler=_safe(plc_cycles),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: trigger_service is not None,
+        ),
+        Tool(
+            name="knowledge_search",
+            description="检索工业知识库（全局规范 + 当前项目文档）：返回命中的章节与原文片段，回答标准/手册问题时优先调用。",
+            parameters={
+                "query": {"type": "string", "description": "检索问题/关键词"},
+                "project_id": {"type": "string", "description": "项目 ID（可选，默认当前项目）", "optional": True},
+                "top_k": {"type": "integer", "description": "返回条数（可选，默认 4）", "optional": True},
+            },
+            handler=_safe(knowledge_search),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: knowledge_service is not None,
+        ),
+        Tool(
+            name="knowledge_list",
+            description="列出知识库文档清单（全局 + 项目）。",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(knowledge_list),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: knowledge_service is not None,
+        ),
+        Tool(
+            name="knowledge_add",
+            description="新增/覆盖知识库文档（Markdown/文本，写入后自动重建索引，需确认）。",
+            parameters={
+                "name": {"type": "string", "description": "文档名称（.md/.txt，可含子目录）"},
+                "content": {"type": "string", "description": "文档内容"},
+                "scope": {"type": "string", "description": "project=当前项目 / global=全局（可选，默认 project）", "optional": True},
+                "overwrite": {"type": "boolean", "description": "是否覆盖同名文档（可选）", "optional": True},
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(knowledge_add),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+            check_fn=lambda: knowledge_service is not None,
+        ),
+        Tool(
+            name="knowledge_delete",
+            description="删除知识库文档（需确认）。",
+            parameters={
+                "name": {"type": "string", "description": "文档名称"},
+                "scope": {"type": "string", "description": "project / global（可选，默认 project）", "optional": True},
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(knowledge_delete),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+            check_fn=lambda: knowledge_service is not None,
+        ),
+        Tool(
+            name="requirements_assess",
+            description="按需求采集模板评估当前项目 spec：列出已提供/缺失关键项、最晚决定时间与 Markdown 需求采集表。",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选，默认当前项目）", "optional": True},
+            },
+            handler=_safe(requirements_assess),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="ask_user",
+            description="向用户发起澄清提问并等待回答（SSE ask 事件；CLI 终端输入）。用于需求采集缺失项、效果反馈细节等。",
+            parameters={
+                "question": {"type": "string", "description": "要询问用户的问题"},
+                "options": {"type": "array", "description": "可选选项列表（可选）", "optional": True},
+            },
+            handler=_safe(ask_user_tool),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="step_confirm",
+            description="分步执行闸门：向用户展示本步自测摘要并等待确认；仅当用户选择“确认继续”才返回 approved=true。",
+            parameters={
+                "summary": {"type": "string", "description": "本步完成情况与自测摘要"},
+            },
+            handler=_safe(step_confirm),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="feedback_create",
+            description="创建效果反馈工单（误判/漏判），关联样本、期望/实际判定、优先级与基线/当前 run。",
+            parameters={
+                "kind": {"type": "string", "description": "false_positive（误判）/ false_negative（漏判）/ other"},
+                "sample": {"type": "string", "description": "样本相对工作区路径"},
+                "expected_verdict": {"type": "string", "description": "期望判定 OK/NG（可选）", "optional": True},
+                "actual_verdict": {"type": "string", "description": "实际判定 OK/NG（可选，自动从最近 run 推断）", "optional": True},
+                "priority": {"type": "string", "description": "high / medium / low（可选）", "optional": True},
+                "expected": {"type": "string", "description": "期望结果说明（可选）", "optional": True},
+                "note": {"type": "string", "description": "备注（可选）", "optional": True},
+                "solution_id": {"type": "string", "description": "方案 ID（可选）", "optional": True},
+                "solution_version": {"type": "integer", "description": "方案版本（可选）", "optional": True},
+                "baseline_run_id": {"type": "string", "description": "基线 run_id（可选）", "optional": True},
+                "current_run_id": {"type": "string", "description": "当前 run_id（可选）", "optional": True},
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(feedback_create),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+            check_fn=lambda: feedback_store is not None,
+        ),
+        Tool(
+            name="feedback_list",
+            description="列出项目效果反馈工单。",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+                "status": {"type": "string", "description": "open/verified/closed（可选）", "optional": True},
+            },
+            handler=_safe(feedback_list),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: feedback_store is not None,
+        ),
+        Tool(
+            name="feedback_compare",
+            description="对比反馈样本在基线 run 与当前 run 的判定/分数/缺陷数变化。",
+            parameters={
+                "feedback_id": {"type": "string", "description": "反馈工单 ID"},
+                "baseline_run_id": {"type": "string", "description": "基线 run_id（可选）", "optional": True},
+                "current_run_id": {"type": "string", "description": "当前 run_id（可选）", "optional": True},
+            },
+            handler=_safe(feedback_compare),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: feedback_store is not None,
+        ),
+        Tool(
+            name="regression_add",
+            description="将样本加入回归集（真值集），用于后续 run 回归评测。",
+            parameters={
+                "sample": {"type": "string", "description": "样本相对工作区路径"},
+                "expected_verdict": {"type": "string", "description": "期望判定 OK/NG"},
+                "feedback_id": {"type": "string", "description": "关联反馈工单（可选）", "optional": True},
+                "note": {"type": "string", "description": "备注（可选）", "optional": True},
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(regression_add),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+            check_fn=lambda: feedback_store is not None,
+        ),
+        Tool(
+            name="regression_list",
+            description="列出项目回归集条目。",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(regression_list),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: feedback_store is not None,
+        ),
+        Tool(
+            name="regression_eval",
+            description="用回归集评估指定 run：输出 precision/recall/accuracy 与误判/漏判样本列表。",
+            parameters={
+                "run_id": {"type": "string", "description": "执行记录 ID"},
+            },
+            handler=_safe(regression_eval),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: feedback_store is not None,
+        ),
+        Tool(
+            name="diagnostics_collect",
+            description="采集只读诊断证据包（项目/需求/执行记录/反馈/设备状态/日志 trace），生成 bundle.json + report.md + zip。",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+                "note": {"type": "string", "description": "问题现象备注（可选）", "optional": True},
+            },
+            handler=_safe(diagnostics_collect),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: diagnostics_service is not None,
+        ),
+        Tool(
+            name="diagnostics_list",
+            description="列出项目已采集的诊断证据包。",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(diagnostics_list),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: diagnostics_service is not None,
+        ),
+        Tool(
+            name="deployment_check",
+            description="部署前检查：目标机环境（CUDA/Python/依赖）、方案版本、模型/权重与已验证 run，输出 pass/warn/fail 检查项。",
+            parameters={
+                "solution_id": {"type": "string", "description": "方案 ID（可选，默认最新方案）", "optional": True},
+                "target_env": {"type": "object", "description": "目标机画像（可选，如 {cuda: true, python: '3.12'}）", "optional": True},
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(deployment_check),
+            readonly=True,
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: deployment_service is not None,
+        ),
+        Tool(
+            name="deployment_package",
+            description="生成部署交付包：模型元数据/权重 + 配置 + run_inspect.py + verify_install.py + manifest（sha256）+ zip。",
+            parameters={
+                "solution_id": {"type": "string", "description": "方案 ID（可选）", "optional": True},
+                "target_env": {"type": "object", "description": "目标机画像（可选）", "optional": True},
+                "include_weights": {"type": "boolean", "description": "是否携带外部模型权重（默认 true）", "optional": True},
+                "images": {"type": "array", "description": "验证用样图路径列表（可选，默认取最新 run）", "optional": True},
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(deployment_package),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+            check_fn=lambda: deployment_service is not None,
+        ),
+        Tool(
+            name="deployment_verify",
+            description="在目标/当前环境运行部署包 verify_install.py 自检并记录结果。",
+            parameters={
+                "deployment_id": {"type": "string", "description": "部署包 ID"},
+            },
+            handler=_safe(deployment_verify),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+            check_fn=lambda: deployment_service is not None,
+        ),
+        Tool(
+            name="deployment_accept",
+            description="交付验收：校验包完整性/模型权重/自检结果/预期显示结果，记录验收清单与通过状态。",
+            parameters={
+                "deployment_id": {"type": "string", "description": "部署包 ID"},
+                "expected_display": {"type": "string", "description": "安装后预期显示/行为"},
+                "verifier": {"type": "string", "description": "验收人（可选）", "optional": True},
+                "auto_verify": {"type": "boolean", "description": "未验证时自动运行自检（可选，默认 true）", "optional": True},
+            },
+            handler=_safe(deployment_accept),
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ASK,
+            check_fn=lambda: deployment_service is not None,
+        ),
+        Tool(
+            name="deployment_list",
+            description="列出项目部署包与验收状态。",
+            parameters={
+                "project_id": {"type": "string", "description": "项目 ID（可选）", "optional": True},
+            },
+            handler=_safe(deployment_list),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+            check_fn=lambda: deployment_service is not None,
+        ),
+        Tool(
+            name="device_probe",
+            description="探测本机环境（平台、CPU、GPU 可用性）。",
+            parameters={},
+            handler=_safe(device_probe),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+    ]
+
+    tools: list[Tool] = []
+    if include_engine:
+        tools.extend(make_engine_tools(
+            project_root=ctx.project_root,
+            interactive_confirm=True,
+            confirm=confirm or (lambda *_: False),
+            approve_commands=True,
+            todo_list=todo_list,
+        ))
+    tools.extend(industrial_tools)
+    if mcp_manager is not None:
+        try:
+            tools.extend(mcp_manager.to_tools())
+        except Exception:  # noqa: BLE001
+            pass
+    return tools
+
+
+_STANDALONE_SCRIPT = '''#!/usr/bin/env python
+"""导出的确定性视觉检测脚本（仅依赖 Pillow 与 numpy）。"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+from PIL import Image
+import numpy as np
+
+DEFAULTS = {
+    "score_threshold": 0.5,
+    "min_area": 16,
+    "dark_threshold": 40.0,
+    "bright_threshold": 215.0,
+    "area_ratio_threshold": 0.02,
+    "pixel_ratio_threshold": 0.02,
+}
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def detect(image_path: Path, params: dict) -> dict:
+    with Image.open(image_path) as img:
+        rgb = img.convert("RGB")
+        orig_w, orig_h = rgb.size
+        scale = 1.0
+        if max(orig_w, orig_h) > 512:
+            scale = 512.0 / max(orig_w, orig_h)
+            rgb = rgb.resize((max(1, int(orig_w * scale)), max(1, int(orig_h * scale))), Image.BILINEAR)
+        gray = np.asarray(rgb.convert("L"), dtype=np.float32)
+    h, w = gray.shape
+    mask = (gray < params["dark_threshold"]) | (gray > params["bright_threshold"])
+    visited = np.zeros_like(mask, dtype=bool)
+    comps = []
+    ys, xs = np.nonzero(mask)
+    for y0, x0 in zip(ys.tolist(), xs.tolist()):
+        if visited[y0, x0]:
+            continue
+        visited[y0, x0] = True
+        stack = [(y0, x0)]
+        pixels = []
+        minx = maxx = x0
+        miny = maxy = y0
+        while stack:
+            y, x = stack.pop()
+            pixels.append((y, x))
+            minx = min(minx, x); maxx = max(maxx, x)
+            miny = min(miny, y); maxy = max(maxy, y)
+            for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                ny, nx = y + dy, x + dx
+                if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not visited[ny, nx]:
+                    visited[ny, nx] = True
+                    stack.append((ny, nx))
+        comps.append((len(pixels), miny, minx, maxx - minx + 1, maxy - miny + 1, pixels))
+    kept = [c for c in comps if c[0] >= params["min_area"]]
+    kept.sort(key=lambda c: (c[1], c[2], -c[0]))
+    total = float(w * h) or 1.0
+    anomaly_ratio = float(np.count_nonzero(mask)) / total
+    inv = (1.0 / scale) if scale else 1.0
+    defects = []
+    max_area_ratio = 0.0
+    image_mean = float(gray.mean())
+    for area, y, x, bw, bh, pixels in kept:
+        vals = [float(gray[py, px]) for py, px in pixels]
+        mean_val = sum(vals) / len(vals) if vals else image_mean
+        defect_type = "dark" if mean_val < image_mean else "bright"
+        area_ratio = float(area) / total
+        max_area_ratio = max(max_area_ratio, area_ratio)
+        defects.append({
+            "type": defect_type,
+            "bbox": [int(round(x * inv)), int(round(y * inv)), max(1, int(round(bw * inv))), max(1, int(round(bh * inv)))],
+            "score": round(min(1.0, area_ratio / params["area_ratio_threshold"]), 4),
+            "area_ratio": round(area_ratio, 6),
+        })
+    score = 0.5 * min(1.0, max_area_ratio / params["area_ratio_threshold"]) + 0.5 * min(1.0, anomaly_ratio / params["pixel_ratio_threshold"])
+    score = round(min(1.0, score), 4)
+    verdict = "NG" if (score >= params["score_threshold"] or bool(defects)) else "OK"
+    return {"score": score, "verdict": verdict, "defects": defects, "width": orig_w, "height": orig_h, "anomaly_ratio": round(anomaly_ratio, 6)}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default=str(Path(__file__).with_name("config.json")))
+    parser.add_argument("--workspace", default=".")
+    parser.add_argument("--images", nargs="*", default=None)
+    parser.add_argument("--output", default=str(Path(__file__).with_name("results.json")))
+    args = parser.parse_args()
+    cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    params = {**DEFAULTS, **(cfg.get("params") or {})}
+    images = args.images if args.images is not None else list(cfg.get("images") or [])
+    workspace = Path(args.workspace)
+    results = []
+    for rel in sorted(images):
+        path = Path(rel)
+        if not path.is_absolute():
+            path = workspace / rel
+        outcome = detect(path, params)
+        results.append({"file": rel, "sha256": sha256(path), **outcome})
+    ng = sum(1 for item in results if item.get("verdict") == "NG")
+    payload = {
+        "results": results,
+        "metrics": {"labeled": False, "total": len(results), "ng": ng, "ok": len(results) - ng, "ng_ratio": round(ng / len(results), 6) if results else 0.0},
+    }
+    Path(args.output).write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+    print(json.dumps(payload["metrics"], ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''

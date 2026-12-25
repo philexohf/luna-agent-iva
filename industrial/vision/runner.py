@@ -1,0 +1,553 @@
+"""确定性视觉推理执行器：写 RunRecord、生成叠加图、计算指标。"""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from typing import Any
+
+from ..project import ProjectStore
+from ..runs import RunRecord, RunStore
+from ..util import (
+    atomic_write_json,
+    canonical_json,
+    file_sha256,
+    resolve_within,
+    safe_segment,
+    stable_hash,
+)
+from .models import VisionModel, VisionModelRegistry
+from .overlay import draw_overlay, overlay_filename
+
+PARAM_DEFAULTS: dict[str, Any] = {
+    "score_threshold": 0.5,
+    "min_area": 16,
+    "dark_threshold": 40.0,
+    "bright_threshold": 215.0,
+    "area_ratio_threshold": 0.02,
+    "pixel_ratio_threshold": 0.02,
+}
+
+ULTRALYTICS_PARAM_DEFAULTS: dict[str, Any] = {
+    "conf": 0.25,
+    "iou": 0.45,
+    "imgsz": 640,
+    "max_det": 300,
+}
+
+ULTRALYTICS_FRAMEWORKS = {"ultralytics", "yolo", "yolov8", "yolov11", "yolov12"}
+
+ALLOWED_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
+MAX_IMAGES_PER_RUN = 500
+
+
+class VisionError(ValueError):
+    pass
+
+
+def _is_ultralytics(framework: str | None) -> bool:
+    return str(framework or "").strip().lower() in ULTRALYTICS_FRAMEWORKS
+
+
+def normalize_params(params: dict[str, Any] | None, framework: str | None = None) -> dict[str, Any]:
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        raise VisionError("参数错误: params 应为对象")
+    if _is_ultralytics(framework):
+        unknown = set(params) - set(ULTRALYTICS_PARAM_DEFAULTS)
+        if unknown:
+            raise VisionError(f"参数错误: 未知 YOLO 参数 {sorted(unknown)}，支持: {sorted(ULTRALYTICS_PARAM_DEFAULTS)}")
+        merged = {**ULTRALYTICS_PARAM_DEFAULTS, **params}
+        for key in ("conf", "iou"):
+            value = merged[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not (0 < float(value) <= 1):
+                raise VisionError(f"参数错误: {key} 应在 (0, 1] 内")
+            merged[key] = float(value)
+        for key, low, high in (("imgsz", 32, 4096), ("max_det", 1, 3000)):
+            value = merged[key]
+            if isinstance(value, bool) or not isinstance(value, int) or not (low <= value <= high):
+                raise VisionError(f"参数错误: {key} 应为 {low}..{high} 的整数")
+        return merged
+    unknown = set(params) - set(PARAM_DEFAULTS)
+    if unknown:
+        raise VisionError(f"参数错误: 未知视觉参数 {sorted(unknown)}，支持: {sorted(PARAM_DEFAULTS)}")
+    merged = {**PARAM_DEFAULTS, **params}
+    for key in ("score_threshold", "area_ratio_threshold", "pixel_ratio_threshold"):
+        value = merged[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not (0 < float(value) <= 1):
+            raise VisionError(f"参数错误: {key} 应在 (0, 1] 内")
+    if isinstance(merged["min_area"], bool) or not isinstance(merged["min_area"], int) or merged["min_area"] < 1:
+        raise VisionError("参数错误: min_area 应为 >=1 的整数")
+    for key in ("dark_threshold", "bright_threshold"):
+        value = merged[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not (0 <= float(value) <= 255):
+            raise VisionError(f"参数错误: {key} 应在 [0, 255] 内")
+    if float(merged["dark_threshold"]) >= float(merged["bright_threshold"]):
+        raise VisionError("参数错误: dark_threshold 必须小于 bright_threshold")
+    merged["score_threshold"] = float(merged["score_threshold"])
+    merged["min_area"] = int(merged["min_area"])
+    merged["dark_threshold"] = float(merged["dark_threshold"])
+    merged["bright_threshold"] = float(merged["bright_threshold"])
+    merged["area_ratio_threshold"] = float(merged["area_ratio_threshold"])
+    merged["pixel_ratio_threshold"] = float(merged["pixel_ratio_threshold"])
+    return merged
+
+
+def _patch_aattn_forward() -> None:
+    """兼容 YOLOv12 源码版权重的 AAttn(qk+v) 与 ultralytics 发行版(qkv) 两种实现。"""
+    try:
+        from ultralytics.nn.modules.block import AAttn  # type: ignore
+    except Exception:  # noqa: BLE001
+        return
+    if getattr(AAttn, "_luna_aattn_patched", False):
+        return
+    original = AAttn.forward
+
+    def compatible(self, x):
+        if hasattr(self, "qkv"):
+            return original(self, x)
+        B, C, H, W = x.shape
+        N = H * W
+        qk = self.qk(x).flatten(2).transpose(1, 2)
+        v = self.v(x).flatten(2).transpose(1, 2)
+        if self.area > 1:
+            qk = qk.reshape(B * self.area, N // self.area, C * 2)
+            v = v.reshape(B * self.area, N // self.area, C)
+            B, N, _ = qk.shape
+        q, k = (
+            qk.view(B, N, self.num_heads, self.head_dim * 2)
+            .permute(0, 2, 3, 1)
+            .split([self.head_dim, self.head_dim], dim=2)
+        )
+        v = v.view(B, N, self.num_heads, self.head_dim).permute(0, 2, 3, 1)
+        attn = (q.transpose(-2, -1) @ k) * (self.head_dim ** -0.5)
+        attn = attn.softmax(dim=-1)
+        x = v @ attn.transpose(-2, -1)
+        x = x.permute(0, 3, 1, 2)
+        v = v.permute(0, 3, 1, 2)
+        if self.area > 1:
+            x = x.reshape(B // self.area, N * self.area, C)
+            v = v.reshape(B // self.area, N * self.area, C)
+            B, N, _ = x.shape
+        x = x.reshape(B, H, W, C).permute(0, 3, 1, 2).contiguous()
+        v = v.reshape(B, H, W, C).permute(0, 3, 1, 2).contiguous()
+        x = x + self.pe(v)
+        return self.proj(x)
+
+    AAttn.forward = compatible
+    AAttn._luna_aattn_patched = True
+
+
+
+def _detect_builtin(image_path: Path, params: dict[str, Any]) -> dict[str, Any]:
+    from PIL import Image
+    import numpy as np
+
+    with Image.open(image_path) as img:
+        rgb = img.convert("RGB")
+        orig_w, orig_h = rgb.size
+        scale = 1.0
+        if max(orig_w, orig_h) > 512:
+            scale = 512.0 / max(orig_w, orig_h)
+            rgb = rgb.resize((max(1, int(orig_w * scale)), max(1, int(orig_h * scale))), Image.BILINEAR)
+        gray = np.asarray(rgb.convert("L"), dtype=np.float32)
+
+    h, w = gray.shape
+    mask = (gray < params["dark_threshold"]) | (gray > params["bright_threshold"])
+    visited = np.zeros_like(mask, dtype=bool)
+    components: list[tuple[int, int, int, int, int, list[tuple[int, int]]]] = []
+    ys, xs = np.nonzero(mask)
+    for y0, x0 in zip(ys.tolist(), xs.tolist()):
+        if visited[y0, x0]:
+            continue
+        visited[y0, x0] = True
+        stack = [(y0, x0)]
+        pixels: list[tuple[int, int]] = []
+        minx = maxx = x0
+        miny = maxy = y0
+        while stack:
+            y, x = stack.pop()
+            pixels.append((y, x))
+            if x < minx:
+                minx = x
+            if x > maxx:
+                maxx = x
+            if y < miny:
+                miny = y
+            if y > maxy:
+                maxy = y
+            for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                ny, nx = y + dy, x + dx
+                if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not visited[ny, nx]:
+                    visited[ny, nx] = True
+                    stack.append((ny, nx))
+        components.append((len(pixels), miny, minx, maxx - minx + 1, maxy - miny + 1, pixels))
+
+    min_area = params["min_area"]
+    kept = [c for c in components if c[0] >= min_area]
+    kept.sort(key=lambda c: (c[1], c[2], -c[0]))
+    total = float(w * h) or 1.0
+    anomaly_ratio = float(np.count_nonzero(mask)) / total
+    inv = (1.0 / scale) if scale else 1.0
+    defects: list[dict[str, Any]] = []
+    max_area_ratio = 0.0
+    image_mean = float(gray.mean())
+    for area, y, x, bw, bh, pixels in kept:
+        vals = [float(gray[py, px]) for py, px in pixels]
+        mean_val = sum(vals) / len(vals) if vals else image_mean
+        defect_type = "dark" if mean_val < image_mean else "bright"
+        area_ratio = float(area) / total
+        max_area_ratio = max(max_area_ratio, area_ratio)
+        defects.append({
+            "type": defect_type,
+            "bbox": [
+                int(round(x * inv)),
+                int(round(y * inv)),
+                max(1, int(round(bw * inv))),
+                max(1, int(round(bh * inv))),
+            ],
+            "score": round(min(1.0, area_ratio / params["area_ratio_threshold"]), 4),
+            "area_ratio": round(area_ratio, 6),
+        })
+    score = 0.5 * min(1.0, max_area_ratio / params["area_ratio_threshold"]) + 0.5 * min(
+        1.0, anomaly_ratio / params["pixel_ratio_threshold"]
+    )
+    score = round(min(1.0, score), 4)
+    verdict = "NG" if (score >= params["score_threshold"] or bool(defects)) else "OK"
+    return {
+        "score": score,
+        "verdict": verdict,
+        "defects": defects,
+        "width": orig_w,
+        "height": orig_h,
+        "anomaly_ratio": round(anomaly_ratio, 6),
+    }
+
+
+class VisionRunner:
+    def __init__(self, projects: ProjectStore, runs: RunStore, registry: VisionModelRegistry):
+        self.projects = projects
+        self.runs = runs
+        self.registry = registry
+        self._yolo_cache: dict[str, Any] = {}
+        self._yolo_lock = threading.Lock()
+
+    def models(self) -> list[dict[str, Any]]:
+        return self.registry.list_models()
+
+    def _resolve_images(self, project_id: str, images: list[str], user_id: str) -> tuple[Path, list[dict[str, Any]]]:
+        if not isinstance(images, list) or not images:
+            raise VisionError("参数错误: images 必须是非空数组")
+        if len(images) > MAX_IMAGES_PER_RUN:
+            raise VisionError(f"参数错误: 单次最多 {MAX_IMAGES_PER_RUN} 张图")
+        workspace = self.projects.workspace(project_id, owner=user_id)
+        manifest: dict[str, dict[str, Any]] = {}
+        for raw in images:
+            if not isinstance(raw, str) or not raw.strip():
+                raise VisionError("参数错误: images 元素应为非空字符串")
+            raw_path = Path(raw)
+            try:
+                if raw_path.is_absolute():
+                    resolved = raw_path.resolve()
+                    resolved.relative_to(workspace.resolve())
+                else:
+                    resolved = resolve_within(workspace, raw)
+            except ValueError as exc:
+                raise VisionError(f"安全拒绝: 图片路径越出项目工作区: {raw}") from exc
+            if resolved.suffix.lower() not in ALLOWED_IMAGE_SUFFIXES:
+                raise VisionError(f"参数错误: 不支持的图片格式: {resolved.suffix}")
+            if not resolved.is_file():
+                raise VisionError(f"参数错误: 图片不存在: {raw}")
+            rel = resolved.relative_to(workspace.resolve()).as_posix()
+            manifest[rel] = {
+                "file": rel,
+                "size": resolved.stat().st_size,
+                "sha256": file_sha256(resolved),
+            }
+        ordered = [manifest[key] for key in sorted(manifest)]
+        return workspace, ordered
+
+    def _load_yolo(self, model: VisionModel) -> Any:
+        try:
+            import ultralytics  # type: ignore  # noqa: F401
+        except ImportError as exc:
+            raise VisionError("参数错误: 未安装 ultralytics，请执行 pip install ultralytics") from exc
+        path = str(Path(model.path).resolve())
+        key = f"{path}:{model.model_hash()}"
+        with self._yolo_lock:
+            cached = self._yolo_cache.get(key)
+            if cached is not None:
+                return cached
+            _patch_aattn_forward()
+            from ultralytics import YOLO  # type: ignore
+
+            yolo = YOLO(path)
+            self._yolo_cache[key] = yolo
+            return yolo
+
+    def _run_ultralytics(
+        self,
+        model: VisionModel,
+        image_path: Path,
+        params: dict[str, Any],
+        device: str = "cpu",
+    ) -> dict[str, Any]:
+        from PIL import Image
+
+        yolo = self._load_yolo(model)
+        with Image.open(image_path) as img:
+            orig_w, orig_h = img.size
+        pred_kwargs: dict[str, Any] = {
+            "source": str(image_path),
+            "conf": float(params["conf"]),
+            "iou": float(params["iou"]),
+            "imgsz": int(params["imgsz"]),
+            "max_det": int(params["max_det"]),
+            "verbose": False,
+        }
+        dev = str(device or "cpu").strip()
+        if dev and dev.lower() not in ("auto", "none"):
+            pred_kwargs["device"] = dev
+        results = yolo.predict(**pred_kwargs)
+        result = results[0] if results else None
+        boxes = getattr(result, "boxes", None) if result is not None else None
+        names = getattr(yolo, "names", {}) or {}
+        defects: list[dict[str, Any]] = []
+        if boxes is not None and len(boxes) > 0:
+            for i in range(len(boxes)):
+                cls_id = int(boxes.cls[i].item())
+                conf = float(boxes.conf[i].item())
+                x1, y1, x2, y2 = [float(v) for v in boxes.xyxy[i].tolist()]
+                w = max(1.0, x2 - x1)
+                h = max(1.0, y2 - y1)
+                label = names.get(cls_id, str(cls_id)) if isinstance(names, dict) else str(cls_id)
+                area_ratio = (w * h) / max(1.0, float(orig_w) * float(orig_h))
+                defects.append({
+                    "type": str(label),
+                    "bbox": [round(x1, 1), round(y1, 1), round(w, 1), round(h, 1)],
+                    "score": round(conf, 4),
+                    "area_ratio": round(min(1.0, area_ratio), 6),
+                })
+        defects.sort(key=lambda d: (-float(d["score"]), d["bbox"][1], d["bbox"][0]))
+        score = max((float(d["score"]) for d in defects), default=0.0)
+        return {
+            "score": round(score, 4),
+            "verdict": "NG" if defects else "OK",
+            "defects": defects,
+            "width": int(orig_w),
+            "height": int(orig_h),
+            "anomaly_ratio": round(min(1.0, sum(float(d["area_ratio"]) for d in defects)), 6),
+        }
+
+    def _execute(
+        self,
+        model: VisionModel,
+        image_path: Path,
+        params: dict[str, Any],
+        device: str = "cpu",
+    ) -> dict[str, Any]:
+        if model.framework == "builtin":
+            return _detect_builtin(image_path, params)
+        if _is_ultralytics(model.framework):
+            return self._run_ultralytics(model, image_path, params, device=device)
+        raise VisionError(f"参数错误: 模型框架暂不支持本地执行: {model.framework}")
+
+    def run(
+        self,
+        *,
+        model_id: str,
+        images: list[str],
+        params: dict[str, Any] | None = None,
+        project_id: str,
+        user_id: str = "default",
+        solution_id: str | None = None,
+        solution_version: int | None = None,
+        spec_hash: str | None = None,
+        device: str = "cpu",
+        seed: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        self.projects.get(project_id, owner=user_id)
+        try:
+            model = self.registry.get(model_id)
+        except KeyError as exc:
+            raise VisionError(f"参数错误: 视觉模型不存在: {model_id}") from exc
+        if not model.available():
+            raise VisionError(f"参数错误: 视觉模型不可用: {model_id}")
+        normalized = normalize_params(params, model.framework)
+        resolved_device = str(device or "cpu").strip()
+        if resolved_device.lower() in ("", "auto"):
+            if _is_ultralytics(model.framework):
+                try:
+                    import torch  # type: ignore
+
+                    resolved_device = "cuda:0" if torch.cuda.is_available() else "cpu"
+                except Exception:  # noqa: BLE001
+                    resolved_device = "cpu"
+            else:
+                resolved_device = "cpu"
+        workspace, manifest = self._resolve_images(project_id, images, user_id)
+        resolved_spec_hash = spec_hash or ""
+        if solution_id is not None:
+            from ..solution import SolutionStore
+
+            solutions = SolutionStore(self.projects)
+            solution = solutions.get(solution_id, user_id=user_id)
+            if solution.project_id != project_id:
+                raise VisionError("参数错误: 方案不属于当前项目")
+            version_num = int(solution_version or solution.version)
+            ver = solutions.get_version(solution_id, version_num, user_id=user_id)
+            resolved_spec_hash = ver.spec_hash
+            solution_version = version_num
+        if not resolved_spec_hash:
+            resolved_spec_hash = stable_hash({"model_id": model_id, "params": normalized})
+        meta = {
+            "solution_id": solution_id,
+            "solution_version": solution_version,
+            "spec_hash": resolved_spec_hash,
+            "model_id": model.id,
+            "model_hash": model.model_hash(),
+            "input_hash": stable_hash(manifest),
+            "input_manifest": manifest,
+            "params": normalized,
+            "device": resolved_device,
+            "seed": seed,
+        }
+        run_id = self.runs.create_pending(project_id, meta, user_id=user_id)
+        self.runs.set_running(project_id, run_id, user_id=user_id)
+        results: list[dict[str, Any]] = []
+        try:
+            for item in manifest:
+                if cancel_event is not None and cancel_event.is_set():
+                    self.runs.fail(project_id, run_id, "用户取消", status="cancelled", user_id=user_id)
+                    return run_id
+                image_path = workspace / item["file"]
+                outcome = self._execute(model, image_path, normalized, device=resolved_device)
+                results.append({
+                    "file": item["file"],
+                    "sha256": item["sha256"],
+                    **outcome,
+                })
+            ng = sum(1 for item in results if item.get("verdict") == "NG")
+            metrics = {
+                "labeled": False,
+                "total": len(results),
+                "ng": ng,
+                "ok": len(results) - ng,
+                "ng_ratio": round(ng / len(results), 6) if results else 0.0,
+            }
+            self.runs.finish(project_id, run_id, results, metrics, user_id=user_id)
+        except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, VisionError):
+                message = str(exc)
+            else:
+                message = f"{type(exc).__name__}: {exc}"
+            self.runs.fail(project_id, run_id, message, user_id=user_id)
+            raise VisionError(f"执行失败: {message}") from exc
+        return run_id
+
+    def get_run(self, run_id: str, *, user_id: str = "default") -> RunRecord:
+        return self.runs.get(run_id, user_id=user_id)
+
+    def overlay(self, run_id: str, *, user_id: str = "default") -> list[str]:
+        record = self.runs.get(run_id, user_id=user_id)
+        workspace = self.projects.workspace(record.project_id, owner=user_id)
+        out_dir = self.projects.base_dir / "projects" / safe_segment(record.project_id, "project_id") / "runs" / "overlays" / safe_segment(run_id, "run_id")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        paths: list[str] = []
+        for index, result in enumerate(record.results):
+            rel = result.get("file")
+            if not rel:
+                continue
+            image_path = workspace / str(rel)
+            if not image_path.is_file():
+                continue
+            target = out_dir / overlay_filename(index, Path(str(rel)).name)
+            draw_overlay(image_path, result, target)
+            paths.append(str(target))
+        atomic_write_json(out_dir / "index.json", {"run_id": run_id, "overlays": paths})
+        return paths
+
+    def metrics(
+        self,
+        run_id: str,
+        *,
+        truth_path: str | None = None,
+        user_id: str = "default",
+    ) -> dict[str, Any]:
+        record = self.runs.get(run_id, user_id=user_id)
+        total = len(record.results)
+        ng = sum(1 for item in record.results if item.get("verdict") == "NG")
+        base = {
+            "run_id": run_id,
+            "labeled": False,
+            "total": total,
+            "ng": ng,
+            "ok": total - ng,
+            "ng_ratio": round(ng / total, 6) if total else 0.0,
+        }
+        if truth_path is None:
+            return base
+        workspace = self.projects.workspace(record.project_id, owner=user_id)
+        try:
+            path = resolve_within(workspace, truth_path)
+        except ValueError as exc:
+            raise VisionError(f"安全拒绝: 真值路径越出工作区: {truth_path}") from exc
+        if not path.is_file():
+            raise VisionError(f"参数错误: 真值文件不存在: {truth_path}")
+        import json
+
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        labels: dict[str, str] = {}
+        if isinstance(raw, dict) and isinstance(raw.get("labels"), dict):
+            raw = raw["labels"]
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                labels[str(key)] = _norm_verdict(value)
+        elif isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, dict) and item.get("file"):
+                    labels[str(item["file"])] = _norm_verdict(item.get("verdict"))
+        else:
+            raise VisionError("参数错误: 真值文件应为 {文件名: OK/NG}、{labels: {...}} 或 [{file, verdict}]")
+        tp = fp = tn = fn = matched = 0
+        for result in record.results:
+            rel = str(result.get("file", ""))
+            truth = labels.get(rel) or labels.get(Path(rel).name)
+            if truth is None:
+                continue
+            matched += 1
+            pred = str(result.get("verdict", "OK"))
+            if truth == "NG" and pred == "NG":
+                tp += 1
+            elif truth == "NG" and pred == "OK":
+                fn += 1
+            elif truth == "OK" and pred == "NG":
+                fp += 1
+            else:
+                tn += 1
+        precision = round(tp / (tp + fp), 6) if (tp + fp) else None
+        recall = round(tp / (tp + fn), 6) if (tp + fn) else None
+        accuracy = round((tp + tn) / matched, 6) if matched else None
+        return {
+            **base,
+            "labeled": True,
+            "truth_path": truth_path,
+            "matched": matched,
+            "unmatched_truth": max(0, len(labels) - matched),
+            "tp": tp,
+            "fp": fp,
+            "tn": tn,
+            "fn": fn,
+            "precision": precision,
+            "recall": recall,
+            "accuracy": accuracy,
+        }
+
+
+def _norm_verdict(value: Any) -> str:
+    text = str(value or "").strip().upper()
+    if text in ("NG", "BAD", "DEFECT", "不良", "缺陷"):
+        return "NG"
+    return "OK"
