@@ -15,17 +15,18 @@ export default function App() {
         theme={{
           algorithm: antdTheme.darkAlgorithm,
           token: {
-            colorPrimary: '#5b8cff',
-            colorBgBase: '#11151f',
+            colorPrimary: '#d9a441',
+            colorInfo: '#d9a441',
+            colorBgBase: '#111214',
             colorTextBase: '#e6e9f0',
-            colorBorder: '#2a3142',
-            borderRadius: 8,
+            colorBorder: '#2c3037',
+            borderRadius: 7,
             fontSize: 13,
           },
           components: {
-            Layout: { bodyBg: '#0c0f16', headerBg: '#141925' },
-            Modal: { contentBg: '#161b28' },
-            Table: { headerBg: '#141925' },
+            Layout: { bodyBg: '#0c0d0f', headerBg: '#141619' },
+            Modal: { contentBg: '#14161a' },
+            Table: { headerBg: '#15171b' },
           },
         }}
       >

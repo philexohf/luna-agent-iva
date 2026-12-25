@@ -128,7 +128,6 @@ export function FeedbackTab({ projectId, refreshTick, onRefresh, onUnauthorized 
       <div className="panel-head">
         <h2 style={{ margin: 0 }}>反馈回归</h2>
         <div style={{ display: 'flex', gap: 6 }}>
-          <Button size="small" onClick={() => void load()}>刷新</Button>
           <Button size="small" type="primary" onClick={() => setCreateOpen(true)} disabled={!projectId}>新建反馈</Button>
         </div>
       </div>

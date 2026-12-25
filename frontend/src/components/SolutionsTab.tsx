@@ -278,9 +278,6 @@ export function SolutionsTab({ projectId, models, refreshTick, onRefresh, onUnau
           <Button type="primary" size="small" onClick={() => setCreateOpen(true)} disabled={!projectId}>
             新建方案
           </Button>
-          <Button size="small" onClick={() => void loadSolutions()}>
-            刷新
-          </Button>
           <Button size="small" onClick={() => void doCompare()} disabled={!projectId || solutions.length === 0}>
             候选对比
           </Button>

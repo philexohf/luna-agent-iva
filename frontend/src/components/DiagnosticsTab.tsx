@@ -67,7 +67,6 @@ export function DiagnosticsTab({ projectId, refreshTick, onRefresh, onUnauthoriz
     <div>
       <div className="panel-head">
         <h2 style={{ margin: 0 }}>诊断证据包</h2>
-        <Button size="small" onClick={() => void load()}>刷新</Button>
       </div>
       <div className="muted" style={{ marginBottom: 6 }}>只读采集证据并打包 zip</div>
       <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>

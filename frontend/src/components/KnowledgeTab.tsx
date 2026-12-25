@@ -119,7 +119,6 @@ export function KnowledgeTab({ projectId, refreshTick, onRefresh, onUnauthorized
       <div className="panel-head">
         <h2 style={{ margin: 0 }}>知识库</h2>
         <div style={{ display: 'flex', gap: 6 }}>
-          <Button size="small" onClick={() => void load()}>刷新</Button>
           <Button size="small" type="primary" onClick={() => setAddOpen(true)}>添加文档</Button>
         </div>
       </div>

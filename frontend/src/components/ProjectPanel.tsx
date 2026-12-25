@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
-import { Button, Input, Modal, Popconfirm, Tag, message } from 'antd'
+import { Input, Modal, Popconfirm, Tag, message } from 'antd'
 import { endpoints } from '../api/endpoints'
-import type { Project, SessionSummary } from '../api/types'
+import type { Project } from '../api/types'
 import { useChatStore } from '../store/chat'
 
 interface Props {
@@ -40,9 +40,6 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
   const [memOpen, setMemOpen] = useState(false)
   const [memSection, setMemSection] = useState('已验证结论')
   const [memText, setMemText] = useState('')
-  const [sessionsOpen, setSessionsOpen] = useState(false)
-  const [sessions, setSessions] = useState<SessionSummary[]>([])
-  const [sessionName, setSessionName] = useState('')
   const [filePreview, setFilePreview] = useState<string | null>(null)
 
   const handleErr = (e: unknown) => {
@@ -134,48 +131,12 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
     }
   }
 
-  const openSessions = async () => {
-    if (!currentProjectId) return message.warning('请先打开项目')
-    setSessionsOpen(true)
+  const deleteProject = async (pid: string) => {
     try {
-      const data = await endpoints.sessions(currentProjectId)
-      setSessions(data.sessions)
-    } catch (e) {
-      handleErr(e)
-    }
-  }
-
-  const saveSession = async () => {
-    if (!currentProjectId) return
-    try {
-      await endpoints.saveSession(currentProjectId, sessionName.trim() || '快照')
-      setSessionName('')
-      message.success('会话已保存')
-      const data = await endpoints.sessions(currentProjectId)
-      setSessions(data.sessions)
-    } catch (e) {
-      handleErr(e)
-    }
-  }
-
-  const loadSession = async (sid: string) => {
-    if (!currentProjectId) return
-    try {
-      const data = await endpoints.loadSession(sid, currentProjectId)
-      useChatStore.getState().loadMessages(data.messages as Array<{ role: string; content: unknown }>)
-      message.success('已加载会话')
-      setSessionsOpen(false)
-    } catch (e) {
-      handleErr(e)
-    }
-  }
-
-  const deleteSession = async (sid: string) => {
-    if (!currentProjectId) return
-    try {
-      await endpoints.deleteSession(sid, currentProjectId)
-      const data = await endpoints.sessions(currentProjectId)
-      setSessions(data.sessions)
+      await endpoints.deleteProject(pid)
+      if (pid === currentProjectId) useChatStore.getState().reset()
+      message.success('项目已删除')
+      onRefresh()
     } catch (e) {
       handleErr(e)
     }
@@ -213,9 +174,6 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
         <button type="button" className="side-nav-btn primary" onClick={() => setCreateOpen(true)}>
           <span className="nav-plus">+</span> 新建项目
         </button>
-        <button type="button" className="side-nav-btn" onClick={() => void openSessions()} disabled={!currentProjectId}>
-          <span className="nav-dot" /> 会话记录
-        </button>
       </div>
 
       <div className="side-section">
@@ -223,17 +181,27 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
         <div className="side-list">
           {projects.length === 0 && <div className="side-empty">暂无项目</div>}
           {projects.map((p) => (
-            <button
-              type="button"
+            <div
               key={p.id}
               className={`side-item ${p.id === currentProjectId ? 'active' : ''}`}
-              onClick={() => void switchProject(p.id)}
               title={p.id}
             >
-              <span className="item-dot" />
-              <span className="item-name">{p.name}</span>
-              {p.id === currentProjectId && <span className="item-badge">当前</span>}
-            </button>
+              <button type="button" className="item-main" onClick={() => void switchProject(p.id)}>
+                <span className="item-dot" />
+                <span className="item-name">{p.name}</span>
+                {p.id === currentProjectId && <span className="item-badge">当前</span>}
+              </button>
+              <Popconfirm
+                title="删除项目？"
+                description={`将永久删除「${p.name}」及其方案、运行记录、会话与工作区文件。`}
+                okText="删除"
+                cancelText="取消"
+                okButtonProps={{ danger: true }}
+                onConfirm={() => void deleteProject(p.id)}
+              >
+                <button type="button" className="item-delete" title="删除项目" aria-label={`删除项目 ${p.name}`}>×</button>
+              </Popconfirm>
+            </div>
           ))}
         </div>
       </div>
@@ -367,28 +335,6 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
             ))}
           </select>
           <Input.TextArea rows={4} value={memText} onChange={(e) => setMemText(e.target.value)} placeholder="内容（未验证请标注 [未验证]）" />
-        </div>
-      </Modal>
-
-      <Modal open={sessionsOpen} title="会话" footer={null} onCancel={() => setSessionsOpen(false)} width={520}>
-        <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
-          <Input placeholder="名称" value={sessionName} onChange={(e) => setSessionName(e.target.value)} />
-          <Button type="primary" onClick={() => void saveSession()}>
-            保存
-          </Button>
-        </div>
-        <div className="sol-list">
-          {sessions.length === 0 && <div className="muted">暂无会话</div>}
-          {sessions.map((s) => (
-            <div key={s.id} className="sol-item">
-              <span onClick={() => void loadSession(s.id)}>
-                {s.name} <span className="muted">({s.message_count} 条)</span>
-              </span>
-              <Button size="small" danger onClick={() => void deleteSession(s.id)}>
-                删除
-              </Button>
-            </div>
-          ))}
         </div>
       </Modal>
 

@@ -414,6 +414,21 @@ def build_app(
             "state": getattr(getattr(ag, "state_machine", None), "value", "idle"),
         }
 
+    @app.get("/api/state")
+    def state_history(request: Request) -> dict[str, Any]:
+        uid = _uid(request)
+        ag = _agent_for(uid)
+        machine = getattr(ag, "state_machine", None)
+        current = getattr(machine, "value", "idle")
+        history = getattr(machine, "history", []) or []
+        return {
+            "current": current,
+            "history": [
+                {"from": f.value if hasattr(f, "value") else str(f), "to": t.value if hasattr(t, "value") else str(t), "reason": r}
+                for f, t, r in history
+            ],
+        }
+
     # ---------- 项目 ----------
 
     @app.get("/api/projects")
@@ -463,6 +478,18 @@ def build_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="项目不存在") from exc
         return {"project": project.to_dict(), "memory": projects.read_memory(pid, owner=uid)}
+
+    @app.delete("/api/projects/{pid}")
+    def delete_project(request: Request, pid: str) -> dict[str, Any]:
+        uid = _uid(request)
+        ag = _agent_for(uid)
+        try:
+            project = projects.delete(pid, owner=uid)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="项目不存在") from exc
+        if getattr(ag, "current_project_id", None) == pid:
+            ag.clear_current_project()
+        return {"ok": True, "project_id": pid, "project": project.to_dict()}
 
     @app.patch("/api/projects/{pid}")
     def patch_project(request: Request, pid: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:

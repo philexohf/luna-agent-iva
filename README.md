@@ -172,7 +172,7 @@ cd frontend && npm run dev
 ## 工作台
 
 - 左侧栏：项目列表、会话记录、当前项目配置、需求采集表、项目记忆和工作区文件。工作区文件按目录分组显示缩略图，可以预览、刷新、删除。
-- 中间对话区：多轮对话、任务清单、思考过程和 Markdown 渲染。输入框左下有 `+` 上传图片，可以切换规划/执行模式和模型、清空对话；右下角 `↑` 发送。
+- 中间对话区：多轮对话、任务清单、思考过程和 Markdown 渲染。输入框左下有 `+` 上传图片、麦克风语音输入，可以切换规划/执行模式和模型；顶部可清空对话，右下角 `↑` 发送。语音输入基于浏览器 Web Speech API（推荐 Chrome / Edge），识别文字自动追加到输入框。
 - 右侧面板（可折叠）：方案预览、采集设备、运行任务、知识库、反馈回归、诊断、模型管理、部署验收、MCP 和审计。
 - 规划 / 执行模式：规划模式只读，写操作会被拒绝；切到执行模式才能采集、推理、改方案和部署，高风险操作仍然要人工审批。
 - 审批与问答：工具调用需要确认或智能体发起澄清时会弹框；超时没响应的话，确认框按拒绝处理，问答按默认选项处理。
@@ -191,7 +191,7 @@ cd frontend && npm run dev
 | 模型与设置 | `GET/POST/DELETE /api/models`、`GET/POST /api/settings` |
 | 知识库 | `GET/POST/DELETE /api/knowledge`、`POST /api/knowledge/search` |
 | 质量与交付 | `/api/projects/{pid}/feedback`、`/api/projects/{pid}/regression`、`/api/runs/{run_id}/regression-eval`、`/api/projects/{pid}/diagnostics`、`/api/diagnostics/{id}`、`/api/projects/{pid}/deployments*`、`/api/deployments/{id}/verify|accept` |
-| 平台与治理 | `/api/mcp*`、`/api/sessions*`、`/api/audit`、`/api/usage`、`/api/health`、`/api/info`、`/api/auth/login`、`/api/auth/logout` |
+| 平台与治理 | `/api/mcp*`、`/api/sessions*`、`/api/audit`、`/api/usage`、`/api/health`、`/api/info`、`/api/state`、`/api/auth/login`、`/api/auth/logout` |
 
 补充说明：
 

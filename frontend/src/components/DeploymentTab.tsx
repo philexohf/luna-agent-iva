@@ -140,7 +140,6 @@ export function DeploymentTab({ projectId, refreshTick, onRefresh, onUnauthorize
     <div>
       <div className="panel-head">
         <h2 style={{ margin: 0 }}>部署与验收</h2>
-        <Button size="small" onClick={() => void load()}>刷新</Button>
       </div>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }}>

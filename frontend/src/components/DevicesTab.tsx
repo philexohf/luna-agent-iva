@@ -192,7 +192,6 @@ export function DevicesTab({ projectId, models, solutions, refreshTick, onRefres
     <div>
       <div className="panel-head">
         <h2 style={{ margin: 0 }}>采集与设备</h2>
-        <Button size="small" onClick={() => void loadDevices()}>刷新</Button>
       </div>
 
       <h3>相机</h3>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Button, Table, Tag, message } from 'antd'
+import { Table, Tag, message } from 'antd'
 import { endpoints } from '../api/endpoints'
 import type { AuditItem } from '../api/types'
 
@@ -42,7 +42,6 @@ export function AuditTab({ onUnauthorized }: { onUnauthorized: () => void }) {
             <option value={7}>7 天</option>
             <option value={30}>30 天</option>
           </select>
-          <Button size="small" onClick={() => void load()}>刷新</Button>
         </div>
       </div>
 

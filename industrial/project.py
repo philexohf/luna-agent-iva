@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -145,6 +146,13 @@ class ProjectStore:
         project = self._load(pid)
         if owner is not None and project.owner != str(owner):
             raise KeyError(f"项目不存在: {pid}")
+        return project
+
+    def delete(self, pid: str, *, owner: str | None = None) -> Project:
+        project = self.get(pid, owner=owner)
+        pdir = self._project_dir(project.id)
+        if pdir.exists():
+            shutil.rmtree(pdir)
         return project
 
     def list(self, *, owner: str | None = None) -> list[Project]:

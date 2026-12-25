@@ -150,7 +150,6 @@ class IndustrialAgent(AgentCore):
             raise ValueError("phase 只支持 plan / execute")
         self.phase = phase
         self.current_project_id: str | None = None
-        self._saw_tool_this_turn = False
         self._tools_cache = None
         self._tools_sig: tuple[Any, ...] | None = None
 
@@ -172,12 +171,11 @@ class IndustrialAgent(AgentCore):
         )
         self.approval_callback = self._confirm_with_risk
         self._ask_callback = ask_callback
-        self.state_machine = TaskStateMachine()
+        self.state_machine = TaskStateMachine(self._phase_to_state())
         if compression_enabled:
             self._compressor = IndustrialCompressor(self.llm)
         self.refresh_tools()
         self.system_prompt = self._build_system_prompt()
-        self.add_tool_hook("pre", self._hook_state_execute, name="state_execute")
         if current_project_id:
             self.set_current_project(current_project_id)
 
@@ -236,10 +234,15 @@ class IndustrialAgent(AgentCore):
     def set_phase(self, phase: str) -> str:
         if phase not in ("plan", "execute"):
             raise ValueError("phase 只支持 plan / execute")
+        old_phase = self.phase
         self.phase = phase
         self._tools_cache = None
         self._tools_sig = None
         self.refresh_tools()
+        if phase != old_phase:
+            target = self._phase_to_state()
+            if self.state_machine.can_transit(target):
+                self.state_machine.transit(target, f"phase:{phase}")
         if self.current_project_id:
             self._trace_event("phase.change", phase, {"phase": phase})
         return self.phase
@@ -279,6 +282,16 @@ class IndustrialAgent(AgentCore):
         self.system_prompt = self._build_system_prompt()
         self.refresh_tools()
         self._trace_event("project.switch", project.id, {"name": project.name})
+
+    def clear_current_project(self) -> None:
+        self.current_project_id = None
+        self._tools_cache = None
+        self._tools_sig = None
+        self.messages.clear()
+        self._compaction_summary = ""
+        self._compaction_boundary = 0
+        self.system_prompt = self._build_system_prompt()
+        self.refresh_tools()
 
     # ---------- 系统提示 ----------
 
@@ -340,21 +353,17 @@ class IndustrialAgent(AgentCore):
         except ValueError:
             pass
 
-    def _hook_state_execute(self, name: str, args: dict[str, Any]) -> str | None:
-        self._saw_tool_this_turn = True
-        if self.state_machine.state in (AgentState.IDLE, AgentState.PLANNING):
-            self._safe_transit(AgentState.EXECUTING, f"tool:{name}")
-        return None
+    def _phase_to_state(self) -> AgentState:
+        return AgentState.PLANNING if self.phase == "plan" else AgentState.EXECUTING
 
     def _on_turn_start(self) -> None:
-        self._saw_tool_this_turn = False
-        self._safe_transit(AgentState.PLANNING, "turn_start")
+        self._safe_transit(self._phase_to_state(), "turn_start")
 
     def _on_turn_end(self) -> None:
         self._safe_transit(AgentState.IDLE, "turn_end")
 
     def _on_context_reset(self) -> None:
-        self._safe_transit(AgentState.IDLE, "context_reset")
+        self.state_machine.reset()
 
     def _on_confirm_enter(self, name: str) -> None:
         self._safe_transit(AgentState.PENDING_CONFIRM, f"confirm:{name}")
@@ -362,7 +371,7 @@ class IndustrialAgent(AgentCore):
             self._trace_event("confirm.request", name, {"tool": name})
 
     def _on_confirm_exit(self, name: str) -> None:
-        self._safe_transit(AgentState.EXECUTING, f"confirmed:{name}")
+        self._safe_transit(self._phase_to_state(), f"confirmed:{name}")
 
     def _on_chain_end(self, log: list[dict[str, Any]]) -> None:
         if not self.current_project_id:

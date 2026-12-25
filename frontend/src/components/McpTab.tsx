@@ -101,7 +101,6 @@ export function McpTab({ onUnauthorized }: { onUnauthorized: () => void }) {
       <div className="panel-head">
         <h2 style={{ margin: 0 }}>MCP 服务器</h2>
         <div style={{ display: 'flex', gap: 6 }}>
-          <Button size="small" onClick={() => void load()}>刷新</Button>
           <Button size="small" type="primary" onClick={() => openEdit()}>添加</Button>
         </div>
       </div>

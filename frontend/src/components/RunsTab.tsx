@@ -6,13 +6,12 @@ import type { Job, RunRecord } from '../api/types'
 interface Props {
   projectId: string | null
   refreshTick: number
-  onRefresh: () => void
   onUnauthorized: () => void
 }
 
 const jobColor: Record<string, string> = { queued: 'default', running: 'blue', succeeded: 'green', failed: 'red', cancelled: 'orange' }
 
-export function RunsTab({ projectId, refreshTick, onRefresh, onUnauthorized }: Props) {
+export function RunsTab({ projectId, refreshTick, onUnauthorized }: Props) {
   const [runs, setRuns] = useState<RunRecord[]>([])
   const [jobs, setJobs] = useState<Job[]>([])
   const [detail, setDetail] = useState<RunRecord | null>(null)
@@ -71,7 +70,6 @@ export function RunsTab({ projectId, refreshTick, onRefresh, onUnauthorized }: P
     <div>
       <div className="panel-head">
         <h2 style={{ margin: 0 }}>运行与任务</h2>
-        <Button size="small" onClick={() => { void loadRuns(); void loadJobs(); onRefresh() }}>刷新</Button>
       </div>
 
       <h3>后台任务（{jobs.length}）</h3>

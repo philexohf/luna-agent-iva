@@ -122,7 +122,6 @@ export function ModelsTab({ refreshTick, onRefresh, onUnauthorized }: Props) {
       <div className="panel-head">
         <h2 style={{ margin: 0 }}>模型管理</h2>
         <div style={{ display: 'flex', gap: 6 }}>
-          <Button size="small" onClick={() => void load()}>刷新</Button>
           <Button size="small" type="primary" onClick={openAdd}>注册模型</Button>
         </div>
       </div>

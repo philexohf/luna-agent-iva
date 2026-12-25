@@ -4,6 +4,7 @@ import { useChatStore } from '../store/chat'
 import { useChatStream } from '../hooks/useChatStream'
 import { renderMarkdownHtml } from '../lib/markdown'
 import { endpoints } from '../api/endpoints'
+import { VoiceInput } from './VoiceInput'
 
 function parseDetail(detail: string): { risk?: Record<string, unknown>; args?: Record<string, unknown> } {
   try {
@@ -96,15 +97,6 @@ export function ChatPanel({
     if (fileRef.current) fileRef.current.value = ''
   }
 
-  const clearHistory = async () => {
-    try {
-      await endpoints.clearHistory()
-      useChatStore.getState().reset()
-    } catch (e) {
-      useChatStore.getState().addNote((e as Error).message, 'error')
-    }
-  }
-
   const openModelMenu = async () => {
     if (modelMenuOpen) {
       setModelMenuOpen(false)
@@ -133,10 +125,11 @@ export function ChatPanel({
   }
 
   const suggestions = [
-    '为连接器端子搭建缺陷检测方案',
+    '梳理检测需求与缺失项',
+    '设计一个缺陷检测方案',
     '采集样图并试跑推理',
-    '对比最近一次误检的基线版本',
-    '生成当前方案的部署验收包',
+    '查看项目状态与下一步建议',
+    '生成部署验收包',
   ]
 
   return (
@@ -165,7 +158,6 @@ export function ChatPanel({
           <div className="chat-hero">
             <img src="/luna-logo.webp" className="hero-mark-img" alt="露娜" />
             <h1>露娜工业智能体</h1>
-            <p>工业视觉缺陷检测工作台</p>
             <div className="hero-suggestions">
               {suggestions.map((s) => (
                 <button type="button" key={s} className="suggestion-chip" onClick={() => void send(s)} disabled={busy}>
@@ -278,6 +270,10 @@ export function ChatPanel({
               >
                 +
               </button>
+              <VoiceInput
+                onText={(t) => setText((v) => (v ? v + t : t))}
+                disabled={busy}
+              />
               <select
                 className="composer-select phase-select"
                 value={phase === 'plan' ? 'plan' : 'execute'}
@@ -285,7 +281,7 @@ export function ChatPanel({
                 title="规划 / 执行模式"
               >
                 <option value="execute">执行</option>
-                <option value="plan">只读规划</option>
+                <option value="plan">规划</option>
               </select>
               <div className="model-picker">
                 <button type="button" className="composer-select model-btn" onClick={() => void openModelMenu()}>
@@ -324,9 +320,6 @@ export function ChatPanel({
                   </div>
                 )}
               </div>
-              <button type="button" className="composer-text-btn" onClick={() => void clearHistory()} disabled={busy || entries.length === 0}>
-                清空对话
-              </button>
               <span className="composer-hint">{projectId || '未打开项目'}</span>
             </div>
             {busy ? (

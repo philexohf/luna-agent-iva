@@ -44,7 +44,7 @@ def test_agent_assembly_and_boundary(tmp_path):
     prompt = agent._build_system_prompt()
     assert "连接器端子" in prompt
     assert "RunRecord" in prompt
-    assert agent.state_machine.value == "idle"
+    assert agent.state_machine.value == "executing"
     assert agent.current_project_id == p.id
 
 

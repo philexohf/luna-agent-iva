@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Button, Input, Modal, Tabs, Tag, message } from 'antd'
+import { ApartmentOutlined } from '@ant-design/icons'
 import { endpoints } from '../api/endpoints'
+import { stateColor } from '../lib/agentState'
 import { ApiError, getToken, setToken } from '../api/client'
 import type { InfoResponse, Project, Solution } from '../api/types'
 import { useChatStore } from '../store/chat'
@@ -16,6 +18,7 @@ import { DiagnosticsTab } from '../components/DiagnosticsTab'
 import { DeploymentTab } from '../components/DeploymentTab'
 import { ModelsTab } from '../components/ModelsTab'
 import { SettingsPanel } from '../components/SettingsPanel'
+import { SessionsModal } from '../components/SessionsModal'
 import { AuditTab } from '../components/AuditTab'
 
 export function WorkbenchPage() {
@@ -32,7 +35,11 @@ export function WorkbenchPage() {
   const [loginPass, setLoginPass] = useState('')
   const [loginBusy, setLoginBusy] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [sessionsOpen, setSessionsOpen] = useState(false)
   const [rightOpen, setRightOpen] = useState(true)
+  const [agentState, setAgentState] = useState('idle')
+  const entries = useChatStore((s) => s.entries)
+  const chatBusy = useChatStore((s) => s.busy)
 
   const handleErr = useCallback((e: unknown) => {
     if (e instanceof ApiError && e.status === 401) {
@@ -69,6 +76,7 @@ export function WorkbenchPage() {
     try {
       const [infoData, projData] = await Promise.all([endpoints.info(), endpoints.projects()])
       setInfo(infoData)
+      setAgentState(infoData.state || 'idle')
       setProjects(projData.projects)
       const pid = projData.current_project_id || infoData.current_project_id || null
       setCurrentProjectId(pid)
@@ -78,6 +86,30 @@ export function WorkbenchPage() {
       handleErr(e)
     }
   }, [handleErr, loadProjectScoped])
+
+  useEffect(() => {
+    let active = true
+    const pollState = async () => {
+      if (document.hidden) return
+      try {
+        const data = await endpoints.state()
+        if (active) setAgentState(data.current || 'idle')
+      } catch {
+        /* 状态轮询失败不打断界面 */
+      }
+    }
+    void pollState()
+    const timer = window.setInterval(() => void pollState(), 3000)
+    const onVisibility = () => {
+      if (!document.hidden) void pollState()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [])
 
   useEffect(() => {
     void refreshAll()
@@ -126,12 +158,22 @@ export function WorkbenchPage() {
     void refreshAll()
   }
 
+  const clearHistory = async () => {
+    try {
+      await endpoints.clearHistory()
+      useChatStore.getState().reset()
+      message.success('对话已清空')
+    } catch (e) {
+      handleErr(e)
+    }
+  }
+
   const switchPhase = async (next?: 'plan' | 'execute') => {
     if (!info) return
     const target = next || (info.phase === 'plan' ? 'execute' : 'plan')
     try {
       await endpoints.setPhase(target)
-      message.success(target === 'plan' ? '已切换到只读规划阶段' : '已切换到执行阶段')
+      message.success(target === 'plan' ? '已切换到规划阶段' : '已切换到执行阶段')
       await refreshAll()
     } catch (e) {
       message.error((e as Error).message || '切换阶段失败')
@@ -178,9 +220,32 @@ export function WorkbenchPage() {
         <header className="topbar">
           <div className="topbar-left">
             <span className="topbar-project">{project ? project.name : (currentProjectId || '未打开项目')}</span>
-            {info?.state && <span className={`status-chip status-${info.state}`}>{info.state}</span>}
+            <span
+              className="state-symbol"
+              style={{ color: stateColor(agentState) }}
+              title={`任务状态机：${agentState}`}
+              aria-label={`任务状态机：${agentState}`}
+            >
+              <ApartmentOutlined />
+            </span>
           </div>
           <div className="topbar-right">
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => setSessionsOpen(true)}
+              disabled={!currentProjectId}
+            >
+              会话记录
+            </button>
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => void clearHistory()}
+              disabled={chatBusy || entries.length === 0}
+            >
+              清空对话
+            </button>
             <button type="button" className="ghost-btn" onClick={() => void refreshAll()}>刷新</button>
             <button
               type="button"
@@ -251,7 +316,6 @@ export function WorkbenchPage() {
                     <RunsTab
                       projectId={currentProjectId}
                       refreshTick={refreshTick}
-                      onRefresh={onProjectRefresh}
                       onUnauthorized={() => setNeedsLogin(true)}
                     />
                   ),
@@ -337,6 +401,13 @@ export function WorkbenchPage() {
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         onSaved={() => void refreshAll()}
+        onUnauthorized={() => setNeedsLogin(true)}
+      />
+
+      <SessionsModal
+        open={sessionsOpen}
+        projectId={currentProjectId}
+        onClose={() => setSessionsOpen(false)}
         onUnauthorized={() => setNeedsLogin(true)}
       />
 
