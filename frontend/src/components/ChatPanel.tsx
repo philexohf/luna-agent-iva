@@ -22,26 +22,28 @@ function parseDetail(detail: string): { risk?: Record<string, unknown>; args?: R
 }
 
 interface ChatPanelProps {
-  projectId: string | null
   model?: string
   multimodal?: boolean
   phase?: string
   onPhaseChange?: (phase: 'plan' | 'execute') => void
   onModelChanged?: () => void
   onOpenSettings?: () => void
+  onOpenSessions?: () => void
+  onClearHistory?: () => void
   onUnauthorized: () => void
 }
 
 type LlmSettings = Awaited<ReturnType<typeof endpoints.settings>>
 
 export function ChatPanel({
-  projectId,
   model,
   multimodal,
   phase,
   onPhaseChange,
   onModelChanged,
   onOpenSettings,
+  onOpenSessions,
+  onClearHistory,
   onUnauthorized,
 }: ChatPanelProps) {
   const entries = useChatStore((s) => s.entries)
@@ -320,22 +322,39 @@ export function ChatPanel({
                   </div>
                 )}
               </div>
-              <span className="composer-hint">{projectId || '未打开项目'}</span>
             </div>
-            {busy ? (
-              <button type="button" className="send-btn stop" onClick={stop}>停止</button>
-            ) : (
+            <div className="composer-right">
               <button
                 type="button"
-                className="send-btn"
-                title="发送 (Enter)"
-                aria-label="发送"
-                onClick={submit}
-                disabled={!text.trim() && images.length === 0}
+                className="composer-text-btn"
+                onClick={onOpenSessions}
+                disabled={!onOpenSessions || busy}
               >
-                ↑
+                会话记录
               </button>
-            )}
+              <button
+                type="button"
+                className="composer-text-btn"
+                onClick={onClearHistory}
+                disabled={!onClearHistory || busy || entries.length === 0}
+              >
+                清空对话
+              </button>
+              {busy ? (
+                <button type="button" className="send-btn stop" onClick={stop}>停止</button>
+              ) : (
+                <button
+                  type="button"
+                  className="send-btn"
+                  title="发送 (Enter)"
+                  aria-label="发送"
+                  onClick={submit}
+                  disabled={!text.trim() && images.length === 0}
+                >
+                  ↑
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>

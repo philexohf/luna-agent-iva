@@ -123,6 +123,8 @@ export const endpoints = {
     `/api/projects/${pid}/files/${rel.split('/').map(encodeURIComponent).join('/')}`,
   deleteFile: (pid: string, rel: string) =>
     apiDelete<{ ok: boolean; path: string }>(`/api/projects/${pid}/files/${rel.split('/').map(encodeURIComponent).join('/')}`),
+  clearFiles: (pid: string) =>
+    apiDelete<{ ok: boolean; removed: number }>(`/api/projects/${pid}/files`),
 
   settings: () =>
     api<{

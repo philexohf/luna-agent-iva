@@ -65,6 +65,10 @@ export function DevicesTab({ projectId, models, solutions, refreshTick, onRefres
   }, [projectId, handleErr])
 
   useEffect(() => {
+    setLastCapture(null)
+  }, [projectId])
+
+  useEffect(() => {
     void loadDevices()
   }, [loadDevices, refreshTick])
 

@@ -545,6 +545,15 @@ def build_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="项目不存在") from exc
 
+    @app.delete("/api/projects/{pid}/files")
+    def clear_project_files(request: Request, pid: str) -> dict[str, Any]:
+        uid = _uid(request)
+        try:
+            removed = projects.clear_workspace(pid, owner=uid)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="项目不存在") from exc
+        return {"ok": True, "removed": removed}
+
     @app.get("/api/projects/{pid}/files/{rel:path}")
     def get_project_file(request: Request, pid: str, rel: str) -> Any:
         uid = _uid(request)

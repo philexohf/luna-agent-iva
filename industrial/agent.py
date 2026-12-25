@@ -182,12 +182,12 @@ class IndustrialAgent(AgentCore):
     # ---------- 工具装配 ----------
 
     def _build_tools(self):
-        workspace = str(self.base_dir)
+        workspace = str(self.base_dir / "projects" / "_unassigned")
         if self.current_project_id:
             try:
                 workspace = str(self.projects.workspace(self.current_project_id, owner=self.user_id))
             except KeyError:
-                workspace = str(self.base_dir)
+                workspace = str(self.base_dir / "projects" / "_unassigned")
         return make_tools(
             projects=self.projects,
             solutions=self.solutions,

@@ -131,6 +131,18 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
     }
   }
 
+  const clearAllFiles = async () => {
+    if (!project) return
+    try {
+      const data = await endpoints.clearFiles(project.id)
+      message.success(`已删除 ${data.removed} 个工作区文件`)
+      setFilePreview(null)
+      onRefresh()
+    } catch (e) {
+      handleErr(e)
+    }
+  }
+
   const deleteProject = async (pid: string) => {
     try {
       await endpoints.deleteProject(pid)
@@ -177,7 +189,12 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
       </div>
 
       <div className="side-section">
-        <div className="side-label">项目 <span>{projects.length}</span></div>
+        <div className="side-label-row">
+          <span className="side-label">项目 <span>{projects.length}</span></span>
+          {project && (
+            <button type="button" className="mini-btn" onClick={() => setEditOpen(true)}>编辑需求</button>
+          )}
+        </div>
         <div className="side-list">
           {projects.length === 0 && <div className="side-empty">暂无项目</div>}
           {projects.map((p) => (
@@ -209,25 +226,14 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
       {project ? (
         <>
           <div className="side-section project-brief">
-            <div className="side-label-row">
-              <span className="side-label">当前项目</span>
-              <button type="button" className="mini-btn" onClick={() => setEditOpen(true)}>编辑需求</button>
-            </div>
-            <div className="project-card-mini">
-              <div className="project-name">{project.name}</div>
-              <div className="project-meta">
-                <span className={`dot ${project.status === 'active' ? 'ok' : 'idle'}`} />
-                {project.status} · <span className="mono">{project.id}</span>
-              </div>
-            </div>
             <details className="side-details">
-              <summary>项目配置</summary>
+              <summary><span>项目配置</span></summary>
               <pre className="code" style={{ maxHeight: 140 }}>{JSON.stringify(project.spec || {}, null, 2)}</pre>
             </details>
             {requirements && (
               <details className="side-details">
                 <summary>
-                  需求采集表{' '}
+                  <span>需求采集</span>
                   <Tag color={requirements.complete ? 'green' : 'orange'}>
                     {requirements.complete ? '齐全' : `缺 ${requirements.missing_required.length} 项`}
                   </Tag>
@@ -248,22 +254,37 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
               </summary>
               <pre className="code" style={{ maxHeight: 200 }}>{memory || '（空）'}</pre>
             </details>
-            <details className="side-details" open>
-              <summary>
-                <span>工作区文件 <span className="muted">{files.length}</span></span>
-                <button
-                  type="button"
-                  className="mini-btn"
-                  onClick={(e) => {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    onRefresh()
-                  }}
-                >
-                  刷新
-                </button>
-              </summary>
-              <div className="side-files">
+            <div className="workspace-scope">
+              <div className="workspace-header">
+                <span className="workspace-title">工作区文件</span>
+              </div>
+              <details className="side-details" open>
+                <summary>
+                  <span className="workspace-project-name" title={project.name}>{project.name}</span>
+                  <span
+                    className="workspace-project-actions"
+                    onClick={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                    }}
+                  >
+                    <span className="file-meta">{files.length}</span>
+                    <Popconfirm
+                      title="清空工作区文件？"
+                      description={`将永久删除「${project.name}」工作区内的全部 ${files.length} 个文件（含采集图片），且不可恢复。`}
+                      okText="全部删除"
+                      cancelText="取消"
+                      okButtonProps={{ danger: true }}
+                      onConfirm={() => void clearAllFiles()}
+                      disabled={files.length === 0}
+                    >
+                      <button type="button" className="mini-btn danger" disabled={files.length === 0}>
+                        全部删除
+                      </button>
+                    </Popconfirm>
+                  </span>
+                </summary>
+                <div className="side-files">
                 {files.length === 0 && <div className="side-empty">工作区为空</div>}
                 {folders.map(([folder, items]) => (
                   <details key={folder} className="side-folder" open>
@@ -302,8 +323,9 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
                     })}
                   </details>
                 ))}
-              </div>
-            </details>
+                </div>
+              </details>
+            </div>
           </div>
         </>
       ) : (

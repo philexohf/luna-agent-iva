@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button, Input, Modal, Tabs, Tag, message } from 'antd'
 import { ApartmentOutlined } from '@ant-design/icons'
 import { endpoints } from '../api/endpoints'
@@ -36,10 +36,12 @@ export function WorkbenchPage() {
   const [loginBusy, setLoginBusy] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [sessionsOpen, setSessionsOpen] = useState(false)
+  const [knowledgeOpen, setKnowledgeOpen] = useState(false)
+  const [mcpOpen, setMcpOpen] = useState(false)
   const [rightOpen, setRightOpen] = useState(true)
   const [agentState, setAgentState] = useState('idle')
-  const entries = useChatStore((s) => s.entries)
-  const chatBusy = useChatStore((s) => s.busy)
+  const projectLoadSeq = useRef(0)
+  const loadedPidRef = useRef<string | null>(null)
 
   const handleErr = useCallback((e: unknown) => {
     if (e instanceof ApiError && e.status === 401) {
@@ -50,12 +52,21 @@ export function WorkbenchPage() {
   }, [])
 
   const loadProjectScoped = useCallback(async (pid: string | null) => {
+    const seq = ++projectLoadSeq.current
     if (!pid) {
+      loadedPidRef.current = null
       setProject(null)
       setMemory('')
       setFiles([])
       setSolutions([])
       return
+    }
+    if (loadedPidRef.current !== pid) {
+      loadedPidRef.current = pid
+      setProject(null)
+      setMemory('')
+      setFiles([])
+      setSolutions([])
     }
     try {
       const [proj, fileData, solData] = await Promise.all([
@@ -63,12 +74,13 @@ export function WorkbenchPage() {
         endpoints.files(pid),
         endpoints.solutions(pid),
       ])
+      if (seq !== projectLoadSeq.current) return
       setProject(proj.project)
       setMemory(proj.memory)
       setFiles(fileData.files)
       setSolutions(solData.solutions)
     } catch (e) {
-      handleErr(e)
+      if (seq === projectLoadSeq.current) handleErr(e)
     }
   }, [handleErr])
 
@@ -218,8 +230,10 @@ export function WorkbenchPage() {
 
       <section className="main-area">
         <header className="topbar">
-          <div className="topbar-left">
-            <span className="topbar-project">{project ? project.name : (currentProjectId || '未打开项目')}</span>
+          <div className="topbar-left" />
+          <div className="topbar-right">
+            <button type="button" className="ghost-btn" onClick={() => setKnowledgeOpen(true)}>知识库</button>
+            <button type="button" className="ghost-btn" onClick={() => setMcpOpen(true)}>MCP</button>
             <span
               className="state-symbol"
               style={{ color: stateColor(agentState) }}
@@ -228,24 +242,6 @@ export function WorkbenchPage() {
             >
               <ApartmentOutlined />
             </span>
-          </div>
-          <div className="topbar-right">
-            <button
-              type="button"
-              className="ghost-btn"
-              onClick={() => setSessionsOpen(true)}
-              disabled={!currentProjectId}
-            >
-              会话记录
-            </button>
-            <button
-              type="button"
-              className="ghost-btn"
-              onClick={() => void clearHistory()}
-              disabled={chatBusy || entries.length === 0}
-            >
-              清空对话
-            </button>
             <button type="button" className="ghost-btn" onClick={() => void refreshAll()}>刷新</button>
             <button
               type="button"
@@ -260,13 +256,14 @@ export function WorkbenchPage() {
         </header>
         <div className="main-content">
           <ChatPanel
-            projectId={currentProjectId}
             model={info?.model}
             multimodal={info?.multimodal}
             phase={info?.phase}
             onPhaseChange={(p) => void switchPhase(p)}
             onModelChanged={() => void refreshAll()}
             onOpenSettings={() => setSettingsOpen(true)}
+            onOpenSessions={currentProjectId ? () => setSessionsOpen(true) : undefined}
+            onClearHistory={() => void clearHistory()}
             onUnauthorized={() => setNeedsLogin(true)}
           />
         </div>
@@ -321,18 +318,6 @@ export function WorkbenchPage() {
                   ),
                 },
                 {
-                  key: 'knowledge',
-                  label: '知识库',
-                  children: (
-                    <KnowledgeTab
-                      projectId={currentProjectId}
-                      refreshTick={refreshTick}
-                      onRefresh={onProjectRefresh}
-                      onUnauthorized={() => setNeedsLogin(true)}
-                    />
-                  ),
-                },
-                {
                   key: 'feedback',
                   label: '反馈回归',
                   children: (
@@ -380,11 +365,6 @@ export function WorkbenchPage() {
                   ),
                 },
                 {
-                  key: 'mcp',
-                  label: 'MCP',
-                  children: <McpTab onUnauthorized={() => setNeedsLogin(true)} />,
-                },
-                {
                   key: 'audit',
                   label: '审计',
                   children: <AuditTab onUnauthorized={() => setNeedsLogin(true)} />,
@@ -396,6 +376,35 @@ export function WorkbenchPage() {
           )}
       </aside>
       )}
+
+      <Modal
+        open={knowledgeOpen}
+        title="知识库"
+        footer={null}
+        onCancel={() => setKnowledgeOpen(false)}
+        width={820}
+      >
+        <div style={{ maxHeight: '70vh', overflowY: 'auto' }}>
+          <KnowledgeTab
+            projectId={currentProjectId}
+            refreshTick={refreshTick}
+            onRefresh={onProjectRefresh}
+            onUnauthorized={() => setNeedsLogin(true)}
+          />
+        </div>
+      </Modal>
+
+      <Modal
+        open={mcpOpen}
+        title="MCP 服务器"
+        footer={null}
+        onCancel={() => setMcpOpen(false)}
+        width={820}
+      >
+        <div style={{ maxHeight: '70vh', overflowY: 'auto' }}>
+          <McpTab onUnauthorized={() => setNeedsLogin(true)} />
+        </div>
+      </Modal>
 
       <SettingsPanel
         open={settingsOpen}

@@ -274,6 +274,19 @@ class ProjectStore:
             })
         return items
 
+    def clear_workspace(self, pid: str, *, owner: str | None = None) -> int:
+        workspace = self.workspace(pid, owner=owner)
+        removed = 0
+        for child in list(workspace.iterdir()):
+            if child.is_dir() and not child.is_symlink():
+                removed += sum(1 for p in child.rglob("*") if p.is_file())
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+                removed += 1
+        self.trace(pid, "workspace.clear", f"removed {removed} files", owner=owner)
+        return removed
+
     def trace_path(self, pid: str) -> Path:
         return self._project_dir(pid) / "traces" / f"{now_iso()[:10]}.jsonl"
 
