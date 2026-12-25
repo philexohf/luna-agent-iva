@@ -47,7 +47,7 @@ class Route:
 
 
 _PRESET_ROUTES: dict[str, Route] = {
-    "deepseek": Route("deepseek", "https://api.deepseek.com", "deepseek-chat", "DEEPSEEK_API_KEY", usage_in_stream=True, context_tokens=1_000_000),
+    "deepseek": Route("deepseek", "https://api.deepseek.com", "deepseek-v4-pro", "DEEPSEEK_API_KEY", usage_in_stream=True, context_tokens=1_000_000),
     "kimi": Route("kimi", "https://api.moonshot.cn/v1", "moonshot-v1-8k", "MOONSHOT_API_KEY", context_tokens=8_000),  # 预设 8k 模型；换 32k/128k 模型时同步覆盖
     "qwen": Route("qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus", "DASHSCOPE_API_KEY", context_tokens=128_000),
     "glm": Route("glm", "https://open.bigmodel.cn/api/paas/v4", "glm-4-plus", "ZHIPUAI_API_KEY", context_tokens=128_000),
@@ -68,11 +68,8 @@ _PRESET_ROUTES: dict[str, Route] = {
 # 均 1M 上下文、支持工具调用（api-docs.deepseek.com）。
 _PRESET_MODELS: dict[str, tuple[tuple[str, str], ...]] = {
     "deepseek": (
-        ("deepseek-chat", "chat（快·默认）"),
-        ("deepseek-v4-flash", "v4-flash（快·省）"),
-        ("deepseek-v4-pro", "v4-pro（强）"),
-        ("deepseek-v4.1", "V4.1（多模态）"),
-        ("deepseek-v4-flash-vision-exp", "V4-Flash 视觉（预览·可识图）"),
+        ("deepseek-flash", "flash（快·省）"),
+        ("deepseek-v4-pro", "v4-pro（强·默认）"),
     ),
     "volcengine": (
         ("doubao-seed-2-1-pro-260628", "豆包Seed2.1 Pro（思考·256K）"),

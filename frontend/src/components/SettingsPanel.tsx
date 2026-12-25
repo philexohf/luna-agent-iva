@@ -101,7 +101,7 @@ export function SettingsPanel({ open, onClose, onSaved, onUnauthorized }: Props)
         </div>
         <div>
           <label className="muted">模型</label>
-          <Input list="llm-model-options" value={model} onChange={(e) => setModel(e.target.value)} placeholder="deepseek-chat" />
+          <Input list="llm-model-options" value={model} onChange={(e) => setModel(e.target.value)} placeholder="deepseek-v4-pro" />
           <datalist id="llm-model-options">
             {(currentProvider?.models || []).map((m) => (
               <option key={m.id} value={m.id}>{m.label}</option>

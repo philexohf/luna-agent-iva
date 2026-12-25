@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import queue
+import re
 import threading
 import time
 import uuid
@@ -30,6 +31,26 @@ from .vision.runner import ULTRALYTICS_FRAMEWORKS, VisionError
 
 CONFIRM_TIMEOUT_SECONDS = 60.0
 ASK_TIMEOUT_SECONDS = 120.0
+
+
+def _friendly_llm_error(exc: BaseException, ag: Any) -> str:
+    text = str(exc)
+    low = text.lower()
+    if "supported api model names are" in low:
+        match = re.search(r"supported API model names are ([^.]+)", text, re.I)
+        supported = match.group(1).strip() if match else ""
+        model = ""
+        try:
+            model = str(ag._current_model_name() or "")
+        except Exception:  # noqa: BLE001
+            model = ""
+        hint = f"当前 API Key 支持的模型：{supported}。" if supported else ""
+        return f"模型「{model or '当前模型'}」不可用。{hint}请在输入栏的模型下拉中切换后重试。"
+    if "invalid api key" in low or "authentication" in low or "401" in low:
+        return "API Key 无效或无权限，请检查模型设置后重试。"
+    if "does not support image" in low or "image_url" in low or "invalid image" in low:
+        return "当前模型不支持图片输入，请切换到支持视觉的模型或移除图片后重试。"
+    return f"{type(exc).__name__}: {text}"
 
 
 def sse_pack(event: str, data: Any) -> str:
@@ -1584,7 +1605,7 @@ def build_app(
             return JSONResponse({"error": "message 与 images 不能同时为空"}, status_code=400)
         if images and not ag._model_supports_images(ag._current_model_name()):
             return JSONResponse(
-                {"error": f"当前模型 {ag._current_model_name()} 不支持图片输入；请切换到多模态模型（如 deepseek-v4.1）"},
+                {"error": f"当前模型 {ag._current_model_name()} 不支持图片输入；请切换到支持视觉的模型，或在设置中配置多模态模型。"},
                 status_code=400,
             )
         owner = f"chat_{uuid.uuid4().hex[:10]}"
@@ -1605,7 +1626,7 @@ def build_app(
                     ):
                         merged.put((kind, payload))
                 except BaseException as exc:  # noqa: BLE001
-                    merged.put(("error", {"message": f"{type(exc).__name__}: {exc}"}))
+                    merged.put(("error", {"message": _friendly_llm_error(exc, ag)}))
                 finally:
                     merged.put(("__end__", None))
 

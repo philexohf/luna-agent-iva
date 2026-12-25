@@ -95,7 +95,8 @@ def test_settings_api_hot_update(tmp_path):
     s = client.get("/api/settings").json()
     assert s["provider"] == "deepseek" and s["model"] == "deepseek-chat"
     assert any(p["id"] == "deepseek" for p in s["providers"])
-    assert any(m["id"] == "deepseek-v4.1" for m in next(p for p in s["providers"] if p["id"] == "deepseek")["models"])
+    deepseek_models = {m["id"] for m in next(p for p in s["providers"] if p["id"] == "deepseek")["models"]}
+    assert {"deepseek-flash", "deepseek-v4-pro"} <= deepseek_models
 
     r = client.post("/api/settings", json={
         "provider": "deepseek", "model": "deepseek-v4.1", "api_key": "sk-test-secret",
