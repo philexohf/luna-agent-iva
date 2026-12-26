@@ -72,19 +72,20 @@ export function useChatStream(options?: { onUnauthorized?: () => void }) {
   }, [])
 
   const send = useCallback(
-    async (text: string, images?: string[]) => {
+    async (text: string, images?: string[], attachments?: string[]) => {
       const store = useChatStore.getState()
       if (store.busy) {
-        store.addNote('当前对话尚未结束，请稍候或点击停止', 'info')
+        store.addNote('当前对话尚未结束，请稍候发送或先停止', 'info')
         return
       }
-      store.addUser(text, images)
+      const attachmentMeta = (attachments || []).map((file_id) => ({ file_id }))
+      store.addUser(text, images, attachmentMeta)
       store.addAssistant()
       store.setBusy(true)
       const controller = new AbortController()
       abortRef.current = controller
       try {
-        await streamChat(text, { onEvent: handleEvent, signal: controller.signal }, images)
+        await streamChat(text, { onEvent: handleEvent, signal: controller.signal }, images, attachments)
       } catch (e) {
         const err = e as Error & { status?: number }
         if (err.name === 'AbortError') {

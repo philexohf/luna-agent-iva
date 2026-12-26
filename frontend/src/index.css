@@ -252,6 +252,20 @@ body {
   position: absolute; top: -6px; right: -6px; width: 18px; height: 18px; border-radius: 50%;
   border: none; background: #c0392b; color: #fff; cursor: pointer; font-size: 11px; line-height: 18px; padding: 0;
 }
+.composer-attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.msg-attachments { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 5px; }
+.attach-chip {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 260px; padding: 2px 6px;
+  border-radius: 6px; border: 1px solid #343841; background: #1a1d22; color: #b9bec8;
+  font-size: 11px; line-height: 1.6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.attach-chip button {
+  border: none; background: transparent; color: #8a909b; cursor: pointer; padding: 0 1px;
+  font-size: 13px; line-height: 1;
+}
+.attach-chip button:hover { color: #f08a8a; }
+.plus-btn.attach-btn { font-size: 15px; }
+.plus-btn.attach-btn.uploading { color: #d9a441; }
 .composer-input { padding: 0 2px 2px !important; }
 .composer-input textarea { background: transparent !important; color: var(--text) !important; font-size: 14px !important; line-height: 1.65 !important; padding: 2px 4px 8px !important; }
 .composer-input textarea::placeholder { color: #8a8f98 !important; }

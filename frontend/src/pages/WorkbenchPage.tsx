@@ -273,6 +273,7 @@ export function WorkbenchPage() {
         </header>
         <div className="main-content">
           <ChatPanel
+            projectId={currentProjectId}
             model={info?.model}
             multimodal={info?.multimodal}
             phase={info?.phase}

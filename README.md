@@ -85,6 +85,20 @@ with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False)
 
 预设包括 DeepSeek、Kimi、通义千问、智谱 GLM、MiniMax、OpenAI、火山方舟和本地 Ollama。对话看图需要模型本身支持图片输入。一次最多上传 8 张，每张不超过 6 MB。
 
+输入栏回形针可上传 PDF、Word、CSV、TXT、Markdown 和图片附件（单个不超过 20 MB）；上传后自动抽取文本并注入对话，完整内容可由 `read_upload` 读取。需要画流程图/图表时优先使用沙箱工具 `render_plot`，成果保存到项目 `drawings/`；精确计算和数值验算可用 `math_calc`、`run_python_code`。
+
+### 附件、绘图与计算工具
+
+| 工具 / 入口 | 用途 | 说明 |
+| --- | --- | --- |
+| 输入栏回形针 | 上传 PDF / Word / CSV / TXT / Markdown / 图片附件 | 单个不超过 20 MB，单次最多 8 个；自动抽取文本并注入对话 |
+| `read_upload` | 读取已上传附件的完整文本 | 对话中的 `[附件 xxx]` 标记提供 `file_id` |
+| `render_plot` | 生成流程图、架构图、示意图和图表 | matplotlib/cv2 沙箱执行，结果保存到项目 `workspace/drawings/` 并返回图片链接 |
+| `read_project_file` | 读取工作区文本、PDF、Word `.docx` | 自动抽取 PDF/Word 文本，最长返回 50,000 字符；拒绝凭据与数据库文件 |
+| `math_calc` / `run_python_code` | sympy 符号计算与 Python 数值验算 | AST 沙箱执行，禁止文件读写、网络、子进程和动态执行 |
+
+侧栏工作区文件支持图片、PDF（内嵌预览）以及文本 / Word / CSV（抽取文本）预览。附件内容会进入模型上下文，敏感文档请先脱敏；凭据与数据库文件会被拒绝读取。
+
 1. **建立项目。** 在左侧填写工件、缺陷、判定口径和节拍。项目记忆、文件和会话随项目切换。
 2. **规划方案。** 在中间对话区描述需求，让露娜列出影响选型的缺项。规划阶段以查询和建议为主，可经确认保存候选草稿。实际采集、推理和应用方案需切换到执行阶段。
 3. **验证改动。** 在右侧查看设备、方案版本和运行任务。后台任务的 `job_id` 用于查进度，任务成功后再用 `run_id` 核对结果。需要时对比版本差异或回滚。
@@ -101,7 +115,7 @@ with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False)
 
 | 入口 | 用途 |
 | --- | --- |
-| [技能](industrial/prompts/skills/) | 内置需求澄清、方案设计、采集排障、YOLO 评估与阈值、部署验收五类 SOP。支持全局和项目级技能。 |
+| [技能](industrial/prompts/skills/) | 内置需求澄清、方案设计、采集排障、YOLO 评估与阈值、部署验收、绘图与示意图六类 SOP。支持全局和项目级技能。 |
 | 知识库 | 检索工艺标准、设备手册和判定依据。默认使用 BM25，可通过 `LUNA_RAG_MODEL` 指定向量检索模型。 |
 | MCP | 注册外部服务工具。安装客户端后配置服务，外部调用按工具权限审批。 |
 
@@ -149,6 +163,7 @@ python cli.py chat --data-dir data --project-id PROJECT_ID --message "评估需�
 | 状态与对话 | `GET /api/info`、`POST /api/chat`（SSE）、`POST /api/confirm`、`POST /api/answer` |
 | 项目与方案 | `/api/projects`、`/api/projects/{pid}/requirements`、`/api/solutions` |
 | 采集与周期 | `/api/cameras`、`/api/plcs`、`/api/projects/{pid}/cycles` |
+| 附件与工作区文件 | `POST/GET/DELETE /api/projects/{pid}/uploads`、`GET/DELETE /api/projects/{pid}/files/{rel}`、`GET /api/projects/{pid}/files/{rel}?extract=1`；`POST /api/chat` 支持 `attachments` |
 | 推理与追溯 | `POST /api/projects/{pid}/vision/run`、`GET /api/runs/{run_id}` |
 | 反馈与回归 | `/api/projects/{pid}/feedback`、`/api/projects/{pid}/regression`、`/api/runs/{run_id}/regression-eval` |
 | 诊断与交付 | `/api/projects/{pid}/diagnostics`、`/api/projects/{pid}/deployments` |
@@ -159,7 +174,7 @@ python cli.py chat --data-dir data --project-id PROJECT_ID --message "评估需�
 
 | 路径 | 内容 |
 | --- | --- |
-| `projects/<pid>/` | 项目配置、记忆、工作区、会话、方案、运行记录、检测周期和追踪记录 |
+| `projects/<pid>/` | 项目配置、记忆、工作区（含 `drawings/`）、上传附件（`uploads/`）、会话、方案、运行记录、检测周期和追踪记录 |
 | `devices/cameras.json`、`devices/plcs.json` | 相机与 PLC 配置 |
 | `models/models.json`、`models/<model_id>/` | 视觉模型注册表与权重 |
 | `RAG/`、`skills/`、`mcp/` | 全局知识库、技能和外部服务配置 |

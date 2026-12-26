@@ -13,13 +13,26 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from ..engine.auth import Authenticator, hash_password
 from ..engine.llm import available_providers
 from ..engine.messages import is_valid_image_url
+from ..engine.uploads import (
+    DOCX_EXT,
+    IMAGE_EXTS,
+    PDF_EXT,
+    TEXT_EXTS,
+    build_attachment_block,
+    delete_upload,
+    extract_text,
+    image_data_url,
+    list_uploads,
+    save_upload,
+    upload_meta,
+)
 from .chat import build_session
 from .llm_settings import load_settings, resolve_api_key, save_settings
 from .project import ProjectStore
@@ -563,6 +576,48 @@ def build_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "memory": content}
 
+    def _uploads_dir(pid: str, uid: str) -> Path:
+        projects.get(pid, owner=uid)
+        path = projects.workspace(pid, owner=uid).parent / "uploads"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @app.post("/api/projects/{pid}/uploads")
+    async def upload_project_file(request: Request, pid: str, file: UploadFile = File(...)) -> dict[str, Any]:
+        uid = _uid(request)
+        try:
+            uploads_dir = _uploads_dir(pid, uid)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="项目不存在") from exc
+        data = await file.read()
+        name = file.filename or "未命名"
+        ok, result, meta = save_upload(str(uploads_dir), name, data, {"max_size_mb": 20})
+        if not ok:
+            raise HTTPException(status_code=400, detail=result)
+        projects.trace(pid, "upload.add", name, {"file_id": result, "size": len(data)}, owner=uid)
+        return {"ok": True, "file_id": result, **(meta or {})}
+
+    @app.get("/api/projects/{pid}/uploads")
+    def list_project_uploads(request: Request, pid: str) -> dict[str, Any]:
+        uid = _uid(request)
+        try:
+            uploads_dir = _uploads_dir(pid, uid)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="项目不存在") from exc
+        return {"uploads": list_uploads(str(uploads_dir))}
+
+    @app.delete("/api/projects/{pid}/uploads/{file_id}")
+    def delete_project_upload(request: Request, pid: str, file_id: str) -> dict[str, Any]:
+        uid = _uid(request)
+        try:
+            uploads_dir = _uploads_dir(pid, uid)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="项目不存在") from exc
+        if not delete_upload(str(uploads_dir), file_id):
+            raise HTTPException(status_code=404, detail="附件不存在或已删除")
+        projects.trace(pid, "upload.delete", file_id, {"file_id": file_id}, owner=uid)
+        return {"ok": True, "file_id": file_id}
+
     @app.get("/api/projects/{pid}/files")
     def list_files(request: Request, pid: str) -> dict[str, Any]:
         uid = _uid(request)
@@ -581,7 +636,7 @@ def build_app(
         return {"ok": True, "removed": removed}
 
     @app.get("/api/projects/{pid}/files/{rel:path}")
-    def get_project_file(request: Request, pid: str, rel: str) -> Any:
+    def get_project_file(request: Request, pid: str, rel: str, extract: int = Query(0)) -> Any:
         uid = _uid(request)
         try:
             sidecar = projects.get(pid, owner=uid)
@@ -590,10 +645,26 @@ def build_app(
             raise HTTPException(status_code=404, detail="文件不存在") from exc
         low = path.name.lower()
         if any(low.startswith(bad) for bad in ("api_key", ".env")) or low.endswith((".key", ".pem", ".db")):
-            raise HTTPException(status_code=403, detail="不允许访问该文件")
+            raise HTTPException(status_code=403, detail="禁止访问该文件")
         if not path.is_file():
             raise HTTPException(status_code=404, detail="文件不存在")
-        if path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".txt", ".json", ".md", ".py"):
+        suffix = path.suffix.lower()
+        if extract:
+            if suffix not in TEXT_EXTS and suffix not in (PDF_EXT, DOCX_EXT):
+                raise HTTPException(status_code=400, detail="该文件类型不支持文本提取")
+            ok, text = extract_text(path, suffix)
+            if not ok:
+                raise HTTPException(status_code=400, detail=text)
+            limit = 60000
+            return {
+                "ok": True,
+                "path": rel,
+                "kind": "pdf" if suffix == PDF_EXT else ("docx" if suffix == DOCX_EXT else "text"),
+                "chars": len(text),
+                "truncated": len(text) > limit,
+                "content": text[:limit],
+            }
+        if suffix not in (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".txt", ".json", ".md", ".py", ".pdf"):
             raise HTTPException(status_code=400, detail="不支持的文件类型")
         return FileResponse(str(path))
 
@@ -1606,8 +1677,39 @@ def build_app(
             if not isinstance(item, str) or len(item) > 8_000_000 or not is_valid_image_url(item):
                 return JSONResponse({"error": "无效图片（仅支持 png/jpeg/webp/gif 的 data URL，单张不超过约 6MB）"}, status_code=400)
             images.append(item)
+        raw_attachments = (body or {}).get("attachments") or []
+        if not isinstance(raw_attachments, list):
+            return JSONResponse({"error": "attachments 应为附件 file_id 数组"}, status_code=400)
+        if len(raw_attachments) > 8:
+            return JSONResponse({"error": "单次最多发送 8 个附件"}, status_code=400)
+        attachment_ids = [str(x).strip() for x in raw_attachments if str(x).strip()]
+        if attachment_ids:
+            pid = getattr(ag, "current_project_id", None)
+            if not pid:
+                return JSONResponse({"error": "发送附件前请先打开项目"}, status_code=400)
+            try:
+                uploads_dir = _uploads_dir(pid, uid)
+            except KeyError:
+                return JSONResponse({"error": "项目不存在"}, status_code=404)
+            blocks: list[str] = []
+            for fid in attachment_ids:
+                meta = upload_meta(str(uploads_dir), fid)
+                if not meta:
+                    return JSONResponse({"error": f"附件不存在或已删除：{fid}"}, status_code=400)
+                ext = str(meta.get("ext") or "").lower()
+                if ext in IMAGE_EXTS:
+                    url = image_data_url(str(uploads_dir), fid)
+                    if url:
+                        if len(images) >= 8:
+                            return JSONResponse({"error": "图片与图片附件合计最多 8 张"}, status_code=400)
+                        images.append(url)
+                    blocks.append(f"[图片附件 {meta.get('name') or fid}]")
+                else:
+                    blocks.append(build_attachment_block(str(uploads_dir), fid, max_chars=2000))
+            if blocks:
+                message = (message + "\n\n" + "\n\n".join(blocks)).strip()
         if not message and not images:
-            return JSONResponse({"error": "message 与 images 不能同时为空"}, status_code=400)
+            return JSONResponse({"error": "message 和 images 不能同时为空"}, status_code=400)
         if images and not ag._model_supports_images(ag._current_model_name()):
             return JSONResponse(
                 {"error": f"当前模型 {ag._current_model_name()} 不支持图片输入；请切换到支持视觉的模型，或在设置中配置多模态模型。"},

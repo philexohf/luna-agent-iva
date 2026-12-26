@@ -42,7 +42,14 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
   const [memOpen, setMemOpen] = useState(false)
   const [memSection, setMemSection] = useState('已验证结论')
   const [memText, setMemText] = useState('')
-  const [filePreview, setFilePreview] = useState<string | null>(null)
+  const [filePreview, setFilePreview] = useState<{
+    path: string
+    name: string
+    url: string
+    kind: 'image' | 'pdf' | 'text'
+    content?: string
+    truncated?: boolean
+  } | null>(null)
 
   const handleErr = (e: unknown) => {
     const err = e as Error & { status?: number }
@@ -156,6 +163,26 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
       }
       message.success('项目已删除')
       onRefresh()
+    } catch (e) {
+      handleErr(e)
+    }
+  }
+
+  const openFilePreview = async (f: { path: string }) => {
+    if (!project) return
+    const name = f.path.split('/').pop() || f.path
+    const url = endpoints.fileUrl(project.id, f.path)
+    if (/\.(png|jpe?g|bmp|webp|gif)$/i.test(f.path)) {
+      setFilePreview({ path: f.path, name, url, kind: 'image' })
+      return
+    }
+    if (/\.pdf$/i.test(f.path)) {
+      setFilePreview({ path: f.path, name, url, kind: 'pdf' })
+      return
+    }
+    try {
+      const data = await endpoints.extractFileText(project.id, f.path)
+      setFilePreview({ path: f.path, name, url, kind: 'text', content: data.content, truncated: data.truncated })
     } catch (e) {
       handleErr(e)
     }
@@ -318,7 +345,7 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
                       const previewUrl = endpoints.fileUrl(project.id, f.path)
                       const isImage = /\.(png|jpe?g|bmp|webp|gif)$/i.test(f.path)
                       return (
-                        <div key={f.path} className="side-file" onClick={() => setFilePreview(previewUrl)} title={f.path}>
+                        <div key={f.path} className="side-file" onClick={() => void openFilePreview(f)} title={f.path}>
                           {isImage ? (
                             <img className="side-file-thumb" src={previewUrl} alt="" loading="lazy" />
                           ) : (
@@ -381,11 +408,30 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
         </div>
       </Modal>
 
-      <Modal open={!!filePreview} title="预览" footer={null} onCancel={() => setFilePreview(null)} width={720}>
-        {filePreview && /\.(png|jpg|jpeg|bmp|webp)$/i.test(filePreview) ? (
-          <img src={filePreview} alt="preview" style={{ maxWidth: '100%', borderRadius: 6 }} />
-        ) : (
-          <div className="muted">暂不支持预览</div>
+      <Modal
+        open={!!filePreview}
+        title={filePreview ? `预览 · ${filePreview.name}` : '预览'}
+        footer={null}
+        onCancel={() => setFilePreview(null)}
+        width={820}
+      >
+        {filePreview?.kind === 'image' && (
+          <img src={filePreview.url} alt={filePreview.name} style={{ maxWidth: '100%', borderRadius: 6 }} />
+        )}
+        {filePreview?.kind === 'pdf' && (
+          <iframe
+            title={filePreview.name}
+            src={filePreview.url}
+            style={{ width: '100%', height: '68vh', border: 'none', borderRadius: 6, background: '#fff' }}
+          />
+        )}
+        {filePreview?.kind === 'text' && (
+          <>
+            <pre className="code" style={{ maxHeight: '68vh', overflow: 'auto', whiteSpace: 'pre-wrap' }}>
+              {filePreview.content || '（空）'}
+            </pre>
+            {filePreview.truncated && <div className="muted" style={{ marginTop: 6 }}>内容较长，仅显示前 60000 字符。</div>}
+          </>
         )}
       </Modal>
     </div>

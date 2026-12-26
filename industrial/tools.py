@@ -11,7 +11,9 @@ from typing import Any, Callable
 
 from ..engine.jobs import JobManager
 from ..engine.tools import ApprovalTier, CostHint, CostTier, Tool, is_tool_approved, make_engine_tools
+from ..engine.uploads import DOCX_EXT, PDF_EXT, TEXT_EXTS, extract_text, is_binary_head, read_upload_handler
 from .acquisition import AcquisitionService
+from .calc import math_calc as _math_calc, run_python_code as _run_python_code
 from .deployment import DeploymentService
 from .diagnostics import DiagnosticsService
 from .export_scripts import ULTRALYTICS_STANDALONE_SCRIPT
@@ -21,6 +23,7 @@ from .mcp.client import MCPManager
 from .requirements import assess_requirements
 from .trigger import TriggerService
 from .project import ProjectStore
+from .render import render_handler
 from .runs import RunStore
 from .skills import SkillStore
 from .solution import SolutionStore
@@ -1061,6 +1064,94 @@ def make_tools(
             user_id=user_id,
         ))
 
+    def math_calc_tool(args: dict[str, Any]) -> str:
+        expression = str(args.get("expression") or "").strip()
+        if not expression:
+            return _fail("缺少 expression")
+        try:
+            result = _math_calc(
+                expression=expression,
+                operation=str(args.get("operation") or "simplify"),
+                variable=str(args.get("variable") or ""),
+                at=str(args.get("at") if args.get("at") is not None else ""),
+            )
+        except RuntimeError as exc:
+            return _fail(str(exc))
+        return _json(result)
+
+    def run_python_code_tool(args: dict[str, Any]) -> str:
+        code = str(args.get("code") or "")
+        if not code.strip():
+            return _fail("缺少 code")
+        timeout = args.get("timeout") if isinstance(args.get("timeout"), int) else 30
+        ok, output = _run_python_code(
+            code,
+            input_text=str(args.get("input") or ""),
+            timeout=max(1, min(int(timeout), 60)),
+        )
+        return _json({"ok": ok, "output": output})
+
+    def read_project_file_tool(args: dict[str, Any]) -> str:
+        pid = ctx.pid(args)
+        rel = str(args.get("path") or "").strip()
+        if not rel:
+            return _fail("缺少 path")
+        try:
+            target = projects.workspace_file(pid, rel, owner=user_id)
+        except (KeyError, ValueError) as exc:
+            return _fail(f"文件不存在或路径非法: {rel}")
+        low = target.name.lower()
+        if any(low.startswith(bad) for bad in ("api_key", ".env")) or low.endswith((".key", ".pem", ".db")):
+            return _fail("禁止读取凭据或数据库文件")
+        if not target.is_file():
+            return _fail(f"文件不存在: {rel}")
+        suffix = target.suffix.lower()
+        if suffix in (PDF_EXT, DOCX_EXT):
+            ok, text = extract_text(target, suffix)
+            if not ok:
+                return _fail(text)
+            kind = "pdf" if suffix == PDF_EXT else "docx"
+        elif suffix in TEXT_EXTS:
+            raw = target.read_bytes()
+            if is_binary_head(raw):
+                return _fail("二进制文件无法作为文本读取")
+            text = raw.decode("utf-8", errors="replace")
+            kind = "text"
+        else:
+            return _fail(f"不支持读取该文件类型: {suffix or '(无扩展名)'}")
+        limit = 50000
+        return _json({
+            "ok": True,
+            "path": rel,
+            "kind": kind,
+            "chars": len(text),
+            "truncated": len(text) > limit,
+            "content": text[:limit],
+        })
+
+    def read_upload(args: dict[str, Any]) -> str:
+        file_id = str(args.get("file_id") or "").strip()
+        if not file_id:
+            return _fail("缺少 file_id")
+        pid = ctx.pid(args, required=False)
+        if not pid:
+            return _fail("当前未打开项目，无法读取附件")
+        uploads_dir = projects.workspace(pid, owner=user_id).parent / "uploads"
+        return read_upload_handler(str(uploads_dir), args)
+
+    def render_plot(args: dict[str, Any]) -> str:
+        pid = ctx.pid(args)
+        workspace = projects.workspace(pid, owner=user_id)
+        drawings = workspace / "drawings"
+        drawings.mkdir(parents=True, exist_ok=True)
+        return render_handler(
+            args,
+            generated_dir=str(drawings),
+            project_root=str(workspace),
+            max_code_chars=4000,
+            url_prefix=f"/api/projects/{pid}/files/drawings",
+        )
+
     def requirements_assess(args: dict[str, Any]) -> str:
         pid = ctx.pid(args)
         project = projects.get(pid, owner=user_id)
@@ -1815,6 +1906,73 @@ def make_tools(
             cost_hint=_CHEAP,
             approval_tier=ApprovalTier.ASK,
             check_fn=lambda: knowledge_service is not None,
+        ),
+        Tool(
+            name="math_calc",
+            description="符号计算（sympy）：化简/数值/积分/求导/极限/解方程/因式分解/展开/级数。具体数值不要凭记忆手算，先用本工具。",
+            parameters={
+                "expression": {"type": "string", "description": "数学表达式，如 x**2 或 a=b 形式的方程"},
+                "operation": {"type": "string", "description": "simplify / evalf / integrate / diff / limit / solve / factor / expand / series（可选，默认 simplify）", "optional": True},
+                "variable": {"type": "string", "description": "变量名（可选，如 x）", "optional": True},
+                "at": {"type": "string", "description": "代入值或积分区间（可选，如 -4,4 或 x=2）", "optional": True},
+            },
+            handler=_safe(math_calc_tool),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="run_python_code",
+            description="在 AST 沙箱子进程中执行纯计算 Python（numpy/scipy/pandas/sympy 可用），返回文本输出；不能读文件、联网、起子进程或修改系统，适合数值计算/指标核算（不是通用 shell，也不是训练）。",
+            parameters={
+                "code": {"type": "string", "description": "Python 计算代码，用 print 输出结果"},
+                "input": {"type": "string", "description": "标准输入文本（可选）", "optional": True},
+                "timeout": {"type": "integer", "description": "超时秒数（可选，默认 30，最大 60）", "optional": True},
+            },
+            handler=_safe(run_python_code_tool),
+            readonly=True,
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="read_project_file",
+            description="读取当前项目工作区内的文件内容（支持文本、PDF 自动抽取文本、Word .docx 抽取文本）；仅限项目工作区，禁止读凭据/数据库文件。",
+            parameters={
+                "path": {"type": "string", "description": "工作区内的相对文件路径，如 reports/spec.pdf"},
+                "project_id": {"type": "string", "description": "项目 ID（可选，默认当前项目）", "optional": True},
+            },
+            handler=_safe(read_project_file_tool),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="read_upload",
+            description="读取用户上传到当前项目的附件全文（PDF/Word 已抽取为文本；对话中的 [附件 xxx] 标记给出 file_id）。只读，不访问项目外文件。",
+            parameters={
+                "file_id": {"type": "string", "description": "附件 id（对话中的 [附件 xxx] 标记）"},
+            },
+            handler=_safe(read_upload),
+            readonly=True,
+            cost_hint=_FREE,
+            approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="render_plot",
+            description=(
+                "在安全沙箱中用 matplotlib/cv2 生成示意图、流程图、图表或插图，自动保存 PNG 到当前项目工作区 drawings/ 并返回 Markdown 图片链接。"
+                "code 写纯绘图代码（可使用 plt/np/pd/cv2，以及内置 loop_back/layer_stack 绘图助手）；提供 image_path 可读取项目工作区图片并注入变量 img（cv2 BGR）。"
+                "不允许文件读写、网络、子进程、savefig 和危险属性；图像由系统自动保存。复杂手绘插图可改用 write+run(Pillow) 脚本。"
+            ),
+            parameters={
+                "code": {"type": "string", "description": "matplotlib/cv2 绘图代码（Python，≤4000 字符）；image_path 提供时可省略", "optional": True},
+                "image_path": {"type": "string", "description": "项目工作区内的图片相对路径（可选，注入 cv2 变量 img）", "optional": True},
+                "timeout": {"type": "integer", "description": "超时秒数（可选，默认 15，最大 20）", "optional": True},
+            },
+            handler=_safe(render_plot),
+            readonly=True,
+            cost_hint=_CHEAP,
+            approval_tier=ApprovalTier.ALLOW,
         ),
         Tool(
             name="requirements_assess",

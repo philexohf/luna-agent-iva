@@ -44,14 +44,57 @@ export interface StreamHandlers {
   signal: AbortSignal
 }
 
-export async function streamChat(message: string, handlers: StreamHandlers, images?: string[]): Promise<void> {
+export interface UploadItem {
+  file_id: string
+  name: string
+  size: number
+  ext: string
+  chars: number
+  preview: string
+}
+
+export async function uploadAttachment(pid: string, file: File): Promise<UploadItem & { ok: boolean }> {
+  const form = new FormData()
+  form.append('file', file)
+  const headers: Record<string, string> = {}
+  const token = getToken()
+  if (token) headers.Authorization = `Bearer ${token}`
+  const resp = await fetch(`/api/projects/${encodeURIComponent(pid)}/uploads`, {
+    method: 'POST',
+    headers,
+    body: form,
+  })
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`
+    try {
+      const data = await resp.json()
+      detail = data.detail || data.error || detail
+    } catch {
+      /* ignore */
+    }
+    const err = new Error(detail) as Error & { status?: number }
+    err.status = resp.status
+    throw err
+  }
+  return resp.json()
+}
+
+export async function streamChat(
+  message: string,
+  handlers: StreamHandlers,
+  images?: string[],
+  attachments?: string[],
+): Promise<void> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
+  const payload: Record<string, unknown> = { message }
+  if (images && images.length) payload.images = images
+  if (attachments && attachments.length) payload.attachments = attachments
   const resp = await fetch('/api/chat', {
     method: 'POST',
     headers,
-    body: JSON.stringify(images && images.length ? { message, images } : { message }),
+    body: JSON.stringify(payload),
     signal: handlers.signal,
   })
   if (!resp.ok) {
@@ -107,6 +150,11 @@ export const endpoints = {
     api<{ projects: Project[]; current_project_id: string | null }>('/api/projects'),
   deleteProject: (pid: string) =>
     apiDelete<{ ok: boolean; project_id: string }>(`/api/projects/${encodeURIComponent(pid)}`),
+  uploads: (pid: string) => api<{ uploads: UploadItem[] }>(`/api/projects/${encodeURIComponent(pid)}/uploads`),
+  deleteUpload: (pid: string, fileId: string) =>
+    apiDelete<{ ok: boolean; file_id: string }>(
+      `/api/projects/${encodeURIComponent(pid)}/uploads/${encodeURIComponent(fileId)}`,
+    ),
   createProject: (name: string, spec: Record<string, unknown>) =>
     apiPost<{ project: Project }>('/api/projects', { name, spec }),
   switchProject: (project_id: string) =>
@@ -123,6 +171,10 @@ export const endpoints = {
     `/api/projects/${pid}/files/${rel.split('/').map(encodeURIComponent).join('/')}`,
   deleteFile: (pid: string, rel: string) =>
     apiDelete<{ ok: boolean; path: string }>(`/api/projects/${pid}/files/${rel.split('/').map(encodeURIComponent).join('/')}`),
+  extractFileText: (pid: string, rel: string) =>
+    api<{ ok: boolean; path: string; kind: string; chars: number; truncated: boolean; content: string }>(
+      `/api/projects/${pid}/files/${rel.split('/').map(encodeURIComponent).join('/')}?extract=1`,
+    ),
   clearFiles: (pid: string) =>
     apiDelete<{ ok: boolean; removed: number }>(`/api/projects/${pid}/files`),
 

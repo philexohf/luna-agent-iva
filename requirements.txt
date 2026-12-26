@@ -1,1 +1,1 @@
--e .[engine,vision,dev]
+-e .[engine,vision,dev,documents,render,calc]

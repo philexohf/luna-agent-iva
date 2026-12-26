@@ -8,8 +8,21 @@ export interface UiMessage {
 
 export type ToolStatus = 'pending' | 'success' | 'failed' | 'interrupted'
 
+export interface ChatAttachment {
+  file_id: string
+  name?: string
+}
+
 export type ChatEntry =
-  | { kind: 'message'; id: string; role: 'user' | 'assistant'; content: string; reasoning?: string; images?: string[] }
+  | {
+      kind: 'message'
+      id: string
+      role: 'user' | 'assistant'
+      content: string
+      reasoning?: string
+      images?: string[]
+      attachments?: ChatAttachment[]
+    }
   | { kind: 'tool'; id: string; name: string; args: string; status: ToolStatus }
   | { kind: 'note'; id: string; text: string; level: 'info' | 'error' }
 
@@ -25,7 +38,7 @@ interface ChatState {
   todos: TodoItem[]
   busy: boolean
   setTodos: (todos: TodoItem[]) => void
-  addUser: (text: string, images?: string[]) => void
+  addUser: (text: string, images?: string[], attachments?: ChatAttachment[]) => void
   addAssistant: () => void
   appendText: (chunk: string) => void
   appendReasoning: (chunk: string) => void
@@ -55,11 +68,18 @@ export const useChatStore = create<ChatState>((set) => ({
   todos: [],
   busy: false,
   setTodos: (todos) => set({ todos }),
-  addUser: (text, images) =>
+  addUser: (text, images, attachments) =>
     set((s) => ({
       entries: [
         ...s.entries,
-        { kind: 'message', id: nextId('u'), role: 'user', content: text, images: images && images.length ? images : undefined },
+        {
+          kind: 'message',
+          id: nextId('u'),
+          role: 'user',
+          content: text,
+          images: images && images.length ? images : undefined,
+          attachments: attachments && attachments.length ? attachments : undefined,
+        },
       ],
     })),
   addAssistant: () =>

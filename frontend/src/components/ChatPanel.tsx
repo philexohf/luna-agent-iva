@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Button, Input, Modal, Tag, message } from 'antd'
-import { useChatStore } from '../store/chat'
+import { PaperClipOutlined } from '@ant-design/icons'
+import { useChatStore, type ChatAttachment } from '../store/chat'
 import { useChatStream } from '../hooks/useChatStream'
 import { renderMarkdownHtml } from '../lib/markdown'
-import { endpoints } from '../api/endpoints'
+import { endpoints, uploadAttachment } from '../api/endpoints'
 import { VoiceInput } from './VoiceInput'
 
 function parseDetail(detail: string): {
@@ -28,6 +29,7 @@ function parseDetail(detail: string): {
 }
 
 interface ChatPanelProps {
+  projectId?: string | null
   model?: string
   multimodal?: boolean
   phase?: string
@@ -42,6 +44,7 @@ interface ChatPanelProps {
 type LlmSettings = Awaited<ReturnType<typeof endpoints.settings>>
 
 export function ChatPanel({
+  projectId,
   model,
   multimodal,
   phase,
@@ -57,10 +60,13 @@ export function ChatPanel({
   const busy = useChatStore((s) => s.busy)
   const [text, setText] = useState('')
   const [images, setImages] = useState<string[]>([])
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([])
+  const [uploadingAttach, setUploadingAttach] = useState(false)
   const [askAnswer, setAskAnswer] = useState('')
   const [modelMenuOpen, setModelMenuOpen] = useState(false)
   const [llmSettings, setLlmSettings] = useState<LlmSettings | null>(null)
   const fileRef = useRef<HTMLInputElement | null>(null)
+  const attachRef = useRef<HTMLInputElement | null>(null)
   const chatRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const followLatest = useRef(true)
@@ -124,12 +130,52 @@ export function ChatPanel({
 
   const submit = () => {
     const value = text.trim()
-    if ((!value && images.length === 0) || busy) return
+    if ((!value && images.length === 0 && attachments.length === 0) || busy) return
     followLatest.current = true
     const sendingImages = images
+    const sendingAttachments = attachments
     setText('')
     setImages([])
-    void send(value, sendingImages.length ? sendingImages : undefined)
+    setAttachments([])
+    void send(
+      value,
+      sendingImages.length ? sendingImages : undefined,
+      sendingAttachments.length ? sendingAttachments.map((a) => a.file_id) : undefined,
+    )
+  }
+
+  const pickAttachments = async (files: FileList | null) => {
+    if (!files || files.length === 0) return
+    if (!projectId) {
+      message.warning('请先打开项目，再上传附件')
+      return
+    }
+    const remaining = 8 - attachments.length
+    if (remaining <= 0) {
+      message.warning('单次最多添加 8 个附件')
+      return
+    }
+    const picked = Array.from(files).slice(0, remaining)
+    setUploadingAttach(true)
+    let added = 0
+    for (const file of picked) {
+      if (file.size > 20 * 1024 * 1024) {
+        message.warning(`附件过大（>20MB）：${file.name}`)
+        continue
+      }
+      try {
+        const data = await uploadAttachment(projectId, file)
+        setAttachments((prev) =>
+          prev.length >= 8 ? prev : [...prev, { file_id: data.file_id, name: data.name || file.name }],
+        )
+        added += 1
+      } catch (e) {
+        message.error((e as Error).message || `上传失败：${file.name}`)
+      }
+    }
+    if (added > 0) message.success(`已添加 ${added} 个附件`)
+    setUploadingAttach(false)
+    if (attachRef.current) attachRef.current.value = ''
   }
 
   const pickImages = (files: FileList | null) => {
@@ -288,6 +334,15 @@ export function ChatPanel({
                         ))}
                       </div>
                     )}
+                    {entry.attachments && entry.attachments.length > 0 && (
+                      <div className="msg-attachments">
+                        {entry.attachments.map((a) => (
+                          <span key={a.file_id} className="attach-chip">
+                            <PaperClipOutlined /> {a.name || a.file_id}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     {entry.content && <div>{entry.content}</div>}
                   </div>
                 )}
@@ -316,6 +371,22 @@ export function ChatPanel({
               ))}
             </div>
           )}
+          {attachments.length > 0 && (
+            <div className="composer-attachments">
+              {attachments.map((a) => (
+                <span key={a.file_id} className="attach-chip">
+                  <PaperClipOutlined /> {a.name || a.file_id}
+                  <button
+                    type="button"
+                    aria-label="移除附件"
+                    onClick={() => setAttachments((prev) => prev.filter((x) => x.file_id !== a.file_id))}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
           <Input.TextArea
             className="composer-input"
             variant="borderless"
@@ -340,6 +411,14 @@ export function ChatPanel({
                 style={{ display: 'none' }}
                 onChange={(e) => pickImages(e.target.files)}
               />
+              <input
+                ref={attachRef}
+                type="file"
+                accept=".pdf,.docx,.md,.txt,.json,.yaml,.yml,.csv,.log,.xml,.html,.png,.jpg,.jpeg,.webp,.gif"
+                multiple
+                style={{ display: 'none' }}
+                onChange={(e) => void pickAttachments(e.target.files)}
+              />
               <button
                 type="button"
                 className="plus-btn"
@@ -349,6 +428,16 @@ export function ChatPanel({
                 disabled={busy}
               >
                 +
+              </button>
+              <button
+                type="button"
+                className={`plus-btn attach-btn ${uploadingAttach ? 'uploading' : ''}`}
+                title={projectId ? '上传附件（PDF / Word / 文本 / 图片）' : '请先打开项目，再上传附件'}
+                aria-label="上传附件"
+                onClick={() => attachRef.current?.click()}
+                disabled={busy || uploadingAttach || !projectId}
+              >
+                <PaperClipOutlined spin={uploadingAttach} />
               </button>
               <VoiceInput
                 onText={(t) => setText((v) => (v ? v + t : t))}
