@@ -27,7 +27,14 @@ from .tools import make_tools
 from .vision.models import VisionModelRegistry
 from .vision.runner import VisionRunner
 
-_PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "system.md"
+_PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
+
+
+def _prompt_section(filename: str, fallback: str = "") -> str:
+    try:
+        return (_PROMPT_DIR / filename).read_text(encoding="utf-8").strip() or fallback
+    except (OSError, UnicodeError):
+        return fallback
 _MEMORY_INJECT_LIMIT = 8000
 
 # 规划（plan）只读阶段额外允许的工具（其余只读工具由 Tool.readonly 自动放行）
@@ -303,11 +310,15 @@ class IndustrialAgent(AgentCore):
     # ---------- 系统提示 ----------
 
     def _build_system_prompt(self) -> str:
-        try:
-            base = _PROMPT_PATH.read_text(encoding="utf-8").strip()
-        except OSError:
-            base = "你是露娜工业智能体，依据执行记录工作，不编造结果。"
-        parts = [base, "", "## 当前项目"]
+        parts = [
+            _prompt_section("personality.md", "你是露娜，用户的 AI 技术伙伴。"),
+            "",
+            _prompt_section("communication.md"),
+            "",
+            _prompt_section("system.md", "工业视觉检测只依据成功的 RunRecord，不编造结果。"),
+            "",
+            "## 当前项目",
+        ]
         if self.current_project_id:
             try:
                 project = self.projects.get(self.current_project_id, owner=self.user_id)
@@ -319,7 +330,7 @@ class IndustrialAgent(AgentCore):
             except KeyError:
                 parts.append("- 当前项目不存在（可能已被归档或删除）")
         else:
-            parts.append("- 未打开项目。请先 project_list / project_open，或 project_create。")
+            parts.append("- 未打开项目。闲聊和通用咨询直接回答，仅在任务需要项目时定位或创建项目。")
         try:
             pid_for_rag = self.current_project_id
             ks = self.knowledge.summary(project_id=pid_for_rag, user_id=self.user_id)
@@ -341,6 +352,12 @@ class IndustrialAgent(AgentCore):
         except Exception:  # noqa: BLE001
             pass
         parts.extend([
+            "",
+            _prompt_section(
+                "safety.md",
+                "仅访问授权项目，禁止读取凭据或数据库。遵守工具审批，不得绕过拒绝。"
+                "现场状态不明时不得重发控制命令。",
+            ),
             "",
             "## 关键规则提醒",
             f"- 当前阶段：{self.phase}。" + (

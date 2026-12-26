@@ -48,6 +48,29 @@ def test_agent_assembly_and_boundary(tmp_path):
     assert agent.current_project_id == p.id
 
 
+def test_prompt_layers_survive_project_switch(tmp_path):
+    agent, project = _make_agent(tmp_path, [], project=False)
+    assert "闲聊和通用咨询直接回答" in agent.system_prompt
+    agent.set_current_project(project.id)
+    prompt = agent.system_prompt
+    layers = ["## 你是露娜", "## 交流时", "## 工业视觉检测搭档", "连接器端子",
+              "## 执行边界", "## 关键规则提醒"]
+    offsets = [prompt.index(layer) for layer in layers]
+    assert offsets == sorted(offsets)
+    assert prompt.count("## 你是露娜") == 1
+
+
+def test_prompt_fallback_keeps_safety_and_evidence(tmp_path, monkeypatch):
+    from luna_industrial.industrial import agent as agent_module
+
+    monkeypatch.setattr(agent_module, "_PROMPT_DIR", tmp_path)
+    (tmp_path / "safety.md").write_text("  ", encoding="utf-8")
+    agent, _ = _make_agent(tmp_path, [])
+    assert "RunRecord" in agent.system_prompt
+    assert "不得绕过拒绝" in agent.system_prompt
+    assert "当前阶段：execute" in agent.system_prompt
+
+
 def test_prompt_tracks_phase_and_registered_tools(tmp_path):
     agent, _ = _make_agent(tmp_path, [])
     agent.set_phase("plan")
