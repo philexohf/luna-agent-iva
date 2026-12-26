@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Button, Input, Modal, Tabs, Tag, message } from 'antd'
+import { Button, Input, Modal, Tabs, message } from 'antd'
 import { ApartmentOutlined } from '@ant-design/icons'
 import { endpoints } from '../api/endpoints'
 import { stateColor } from '../lib/agentState'

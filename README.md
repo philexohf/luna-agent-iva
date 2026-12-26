@@ -51,7 +51,7 @@ cd ..
 python industrial_server.py --host 127.0.0.1 --port 8000 --data-dir data
 ```
 
-打开 [工作台](http://127.0.0.1:8000/) 或检查 [服务状态](http://127.0.0.1:8000/api/health)。服务优先加载 `frontend/dist/`，未构建时使用 `industrial/static/` 中的备用页面。默认阶段为执行，可在启动命令后加 `--phase plan` 进入规划阶段。
+打开 [工作台](http://127.0.0.1:8000/) 或检查 [服务状态](http://127.0.0.1:8000/api/health)。服务从 `frontend/dist/` 托管前端；如果未构建前端，访问根路径会提示先在 `frontend` 目录执行 `npm install && npm run build`。默认阶段为执行，可在启动命令后加 `--phase plan` 进入规划阶段。
 
 ## 跑通第一次模拟检测
 

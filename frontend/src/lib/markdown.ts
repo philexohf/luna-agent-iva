@@ -32,12 +32,6 @@ export function renderMarkdownHtml(md: string): string {
 
 /** 在已插入 DOM 的容器上渲染 KaTeX（\\( \\)、$$，代码块排除，坏公式不崩）。 */
 export function renderMathInElement(el: HTMLElement) {
-  try {
-    katex.render
-    el.querySelectorAll<HTMLElement>('span.katex').length // noop：确认 katex 可用
-  } catch {
-    return
-  }
   const walker = (node: Node) => {
     const children = Array.from(node.childNodes)
     children.forEach((child) => {

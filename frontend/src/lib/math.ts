@@ -1,4 +1,4 @@
-/** 数学保护管道（移植自老前端 static/index.html，逻辑与 tests/test_math_delims.py 规格一致）。
+/** 数学保护管道：公式占位保护与还原逻辑，与 tests/test_math_delims.py 规格一致。
  *
  * 管线：normalizeBrackets（孤立 [ ] 行 → $$）→ extractMath（抽出公式，内部换行压空格；
  * 围栏代码块整体保护；裸圆括号按 LaTeX 命令白名单容错）→ marked（调用方）→ restore。

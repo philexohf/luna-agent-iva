@@ -219,7 +219,6 @@ def build_app(
     llm: Any = None,
     llm_factory: Callable[[str], Any] | None = None,
     agent_factory: Callable[[], Any] | None = None,
-    static_dir: str | Path | None = None,
     frontend_dist: str | Path | None = None,
     auth_password: str | None = None,
     auth_users: dict[str, str] | None = None,
@@ -372,10 +371,6 @@ def build_app(
     use_dist = (dist_root / "index.html").is_file()
     if (dist_root / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=str(dist_root / "assets")), name="assets")
-    static_root = Path(static_dir).resolve() if static_dir else Path(__file__).resolve().parent / "static"
-    if static_root.is_dir():
-        app.mount("/static", StaticFiles(directory=str(static_root)), name="static")
-
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
         if authenticator is None:
@@ -1860,10 +1855,11 @@ def build_app(
     def index() -> Any:
         if use_dist and (dist_root / "index.html").is_file():
             return FileResponse(str(dist_root / "index.html"))
-        html = static_root / "index.html"
-        if html.is_file():
-            return FileResponse(str(html))
-        return HTMLResponse("<h1>露娜工业智能体</h1><p>前端未构建，API 可用：/api/health</p>")
+        return HTMLResponse(
+            "<h1>露娜工业智能体</h1>"
+            "<p>前端尚未构建。请在 frontend 目录执行 npm install && npm run build 后刷新。</p>"
+            "<p>API 状态检查：<a href='/api/health'>/api/health</a></p>"
+        )
 
     @app.get("/{full_path:path}")
     def spa_fallback(full_path: str) -> Any:

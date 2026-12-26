@@ -54,7 +54,7 @@ packages = [
 luna_industrial = "."
 
 [tool.setuptools.package-data]
-"luna_industrial.industrial" = ["prompts/*.md", "prompts/skills/*.md", "chains/*.yaml", "static/*"]
+"luna_industrial.industrial" = ["prompts/*.md", "prompts/skills/*.md", "chains/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
