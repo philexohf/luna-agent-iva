@@ -182,6 +182,10 @@ def _build_chat_request(
         "max_tokens": config.max_tokens,
         "stream": True,
     }
+    if route.id == "deepseek":
+        # deepseek 推理模型的思考 token 也计入输出上限：8192 会被思考耗尽，
+        # 导致 finish_reason=length 且 content/tool_calls 为空。DeepSeek 支持 32K 输出。
+        kwargs["max_tokens"] = max(int(kwargs.get("max_tokens") or 0), 32768)
     if tools and route.supports_tools:
         kwargs["tools"] = tools
     if route.usage_in_stream:

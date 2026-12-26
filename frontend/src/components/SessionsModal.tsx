@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Button, Input, Modal, message } from 'antd'
-import { endpoints } from '../api/endpoints'
+import { endpoints, exportSessionMarkdown } from '../api/endpoints'
 import type { SessionSummary } from '../api/types'
 import { useChatStore } from '../store/chat'
 
@@ -15,6 +15,7 @@ export function SessionsModal({ open, projectId, onClose, onUnauthorized }: Prop
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
+  const [exportingId, setExportingId] = useState<string | null>(null)
 
   const handleErr = useCallback(
     (e: unknown) => {
@@ -48,7 +49,7 @@ export function SessionsModal({ open, projectId, onClose, onUnauthorized }: Prop
     if (!projectId) return message.warning('请先打开项目')
     setBusy(true)
     try {
-      await endpoints.saveSession(projectId, name.trim() || '快照')
+      await endpoints.saveSession(projectId, name.trim() || '会话')
       setName('')
       message.success('会话已保存')
       await loadList()
@@ -71,6 +72,28 @@ export function SessionsModal({ open, projectId, onClose, onUnauthorized }: Prop
     }
   }
 
+  const exportSession = async (sid: string, sessionName: string) => {
+    if (!projectId) return
+    setExportingId(sid)
+    try {
+      const markdown = await exportSessionMarkdown(sid, projectId)
+      const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `${(sessionName || '会话').replace(/[\\/:*?"<>|]+/g, '_')}.md`
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      message.success('已导出 Markdown')
+    } catch (e) {
+      handleErr(e)
+    } finally {
+      setExportingId(null)
+    }
+  }
+
   const deleteSession = async (sid: string) => {
     if (!projectId) return
     try {
@@ -82,7 +105,7 @@ export function SessionsModal({ open, projectId, onClose, onUnauthorized }: Prop
   }
 
   return (
-    <Modal open={open} title="会话记录" footer={null} onCancel={onClose} width={520}>
+    <Modal open={open} title="会话记录" footer={null} onCancel={onClose} width={560}>
       <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
         <Input placeholder="快照名称" value={name} onChange={(e) => setName(e.target.value)} />
         <Button type="primary" loading={busy} onClick={() => void saveSession()} disabled={!projectId}>
@@ -94,12 +117,21 @@ export function SessionsModal({ open, projectId, onClose, onUnauthorized }: Prop
         {projectId && sessions.length === 0 && <div className="muted">暂无会话</div>}
         {sessions.map((s) => (
           <div key={s.id} className="sol-item" style={{ cursor: 'default' }}>
-            <span style={{ cursor: 'pointer' }} onClick={() => void loadSession(s.id)}>
+            <span style={{ cursor: 'pointer', flex: 1, minWidth: 0 }} onClick={() => void loadSession(s.id)}>
               {s.name} <span className="muted">({s.message_count} 条)</span>
             </span>
-            <Button size="small" danger onClick={() => void deleteSession(s.id)}>
-              删除
-            </Button>
+            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+              <Button
+                size="small"
+                loading={exportingId === s.id}
+                onClick={() => void exportSession(s.id, s.name)}
+              >
+                导出 MD
+              </Button>
+              <Button size="small" danger onClick={() => void deleteSession(s.id)}>
+                删除
+              </Button>
+            </div>
           </div>
         ))}
       </div>

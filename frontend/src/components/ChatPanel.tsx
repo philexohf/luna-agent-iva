@@ -38,6 +38,7 @@ interface ChatPanelProps {
   onOpenSettings?: () => void
   onOpenSessions?: () => void
   onClearHistory?: () => void
+  onRefresh?: () => void
   onUnauthorized: () => void
 }
 
@@ -53,6 +54,7 @@ export function ChatPanel({
   onOpenSettings,
   onOpenSessions,
   onClearHistory,
+  onRefresh,
   onUnauthorized,
 }: ChatPanelProps) {
   const entries = useChatStore((s) => s.entries)
@@ -62,11 +64,12 @@ export function ChatPanel({
   const [images, setImages] = useState<string[]>([])
   const [attachments, setAttachments] = useState<ChatAttachment[]>([])
   const [uploadingAttach, setUploadingAttach] = useState(false)
+  const [previewImage, setPreviewImage] = useState<string | null>(null)
   const [askAnswer, setAskAnswer] = useState('')
   const [modelMenuOpen, setModelMenuOpen] = useState(false)
   const [llmSettings, setLlmSettings] = useState<LlmSettings | null>(null)
+  const imageRef = useRef<HTMLInputElement | null>(null)
   const fileRef = useRef<HTMLInputElement | null>(null)
-  const attachRef = useRef<HTMLInputElement | null>(null)
   const chatRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const followLatest = useRef(true)
@@ -144,7 +147,7 @@ export function ChatPanel({
     )
   }
 
-  const pickAttachments = async (files: FileList | null) => {
+  const pickAttachments = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return
     if (!projectId) {
       message.warning('请先打开项目，再上传附件')
@@ -173,12 +176,30 @@ export function ChatPanel({
         message.error((e as Error).message || `上传失败：${file.name}`)
       }
     }
-    if (added > 0) message.success(`已添加 ${added} 个附件`)
+    if (added > 0) {
+      message.success(`已添加 ${added} 个附件`)
+      onRefresh?.()
+    }
     setUploadingAttach(false)
-    if (attachRef.current) attachRef.current.value = ''
+    if (fileRef.current) fileRef.current.value = ''
   }
 
-  const pickImages = (files: FileList | null) => {
+  const saveImagesToUploads = async (pid: string, files: File[]) => {
+    let saved = 0
+    await Promise.all(
+      files.map(async (file) => {
+        try {
+          await uploadAttachment(pid, file)
+          saved += 1
+        } catch (e) {
+          message.warning(`图片已添加，但存入附件失败：${file.name}（${(e as Error).message || '上传失败'}）`)
+        }
+      }),
+    )
+    if (saved > 0) onRefresh?.()
+  }
+
+  const pickImages = (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return
     const remaining = 8 - images.length
     if (remaining <= 0) {
@@ -186,6 +207,7 @@ export function ChatPanel({
       return
     }
     const picked = Array.from(files).slice(0, remaining)
+    const accepted: File[] = []
     for (const file of picked) {
       if (!file.type.startsWith('image/')) {
         message.warning(`跳过非图片文件：${file.name}`)
@@ -195,6 +217,7 @@ export function ChatPanel({
         message.warning(`图片过大（>6MB）：${file.name}`)
         continue
       }
+      accepted.push(file)
       const reader = new FileReader()
       reader.onload = () => {
         const url = String(reader.result || '')
@@ -202,7 +225,8 @@ export function ChatPanel({
       }
       reader.readAsDataURL(file)
     }
-    if (fileRef.current) fileRef.current.value = ''
+    if (projectId && accepted.length > 0) void saveImagesToUploads(projectId, accepted)
+    if (imageRef.current) imageRef.current.value = ''
   }
 
   const openModelMenu = async () => {
@@ -322,7 +346,17 @@ export function ChatPanel({
                   </details>
                 )}
                 {entry.role === 'assistant' ? (
-                  <div className="md" dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(entry.content) }} />
+                  <div
+                    className="md"
+                    onClick={(e) => {
+                      const target = e.target as HTMLElement
+                      if (target.tagName === 'IMG') {
+                        const src = target.getAttribute('src')
+                        if (src) setPreviewImage(src)
+                      }
+                    }}
+                    dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(entry.content) }}
+                  />
                 ) : (
                   <div>
                     {entry.images && entry.images.length > 0 && (
@@ -404,40 +438,46 @@ export function ChatPanel({
           <div className="composer-toolbar">
             <div className="composer-tools">
               <input
-                ref={fileRef}
+                ref={imageRef}
                 type="file"
                 accept="image/png,image/jpeg,image/webp,image/gif"
                 multiple
                 style={{ display: 'none' }}
                 onChange={(e) => pickImages(e.target.files)}
               />
+              <button
+                type="button"
+                className="plus-btn"
+                title="添加图片"
+                aria-label="添加图片"
+                onClick={() => imageRef.current?.click()}
+                disabled={busy}
+              >
+                +
+              </button>
               <input
-                ref={attachRef}
+                ref={fileRef}
                 type="file"
-                accept=".pdf,.docx,.md,.txt,.json,.yaml,.yml,.csv,.log,.xml,.html,.png,.jpg,.jpeg,.webp,.gif"
+                accept=".pdf,.docx,.md,.txt,.json,.yaml,.yml,.csv,.log,.xml,.html"
                 multiple
                 style={{ display: 'none' }}
                 onChange={(e) => void pickAttachments(e.target.files)}
               />
               <button
                 type="button"
-                className="plus-btn"
-                title="添加图片"
-                aria-label="添加图片"
-                onClick={() => fileRef.current?.click()}
-                disabled={busy}
-              >
-                +
-              </button>
-              <button
-                type="button"
                 className={`plus-btn attach-btn ${uploadingAttach ? 'uploading' : ''}`}
-                title={projectId ? '上传附件（PDF / Word / 文本 / 图片）' : '请先打开项目，再上传附件'}
+                title="上传附件"
                 aria-label="上传附件"
-                onClick={() => attachRef.current?.click()}
-                disabled={busy || uploadingAttach || !projectId}
+                onClick={() => {
+                  if (!projectId) {
+                    message.warning('请先在左侧选择或新建项目，再上传附件')
+                    return
+                  }
+                  fileRef.current?.click()
+                }}
+                disabled={busy || uploadingAttach}
               >
-                <PaperClipOutlined spin={uploadingAttach} />
+                <PaperClipOutlined />
               </button>
               <VoiceInput
                 onText={(t) => setText((v) => (v ? v + t : t))}
@@ -514,16 +554,16 @@ export function ChatPanel({
               >
                 清空对话
               </button>
-              {busy ? (
-                <button type="button" className="send-btn stop" onClick={stop}>停止</button>
-              ) : (
+            {busy ? (
+              <button type="button" className="send-btn stop" onClick={stop} title="停止" aria-label="停止">■</button>
+            ) : (
                 <button
                   type="button"
                   className="send-btn"
                   title="发送 (Enter)"
                   aria-label="发送"
                   onClick={submit}
-                  disabled={!text.trim() && images.length === 0}
+                  disabled={!text.trim() && images.length === 0 && attachments.length === 0}
                 >
                   ↑
                 </button>
@@ -532,6 +572,25 @@ export function ChatPanel({
           </div>
         </div>
       </div>
+
+      <Modal
+        open={!!previewImage}
+        title="图片预览"
+        footer={null}
+        onCancel={() => setPreviewImage(null)}
+        width="90vw"
+        centered
+      >
+        {previewImage && (
+          <div style={{ textAlign: 'center' }}>
+            <img
+              src={previewImage}
+              alt="图片预览"
+              style={{ maxWidth: '100%', maxHeight: '82vh', objectFit: 'contain', borderRadius: 6 }}
+            />
+          </div>
+        )}
+      </Modal>
 
       <Modal
         open={!!pendingAsk}

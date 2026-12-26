@@ -9,6 +9,7 @@ import { useChatStore } from '../store/chat'
 import { ChatPanel } from '../components/ChatPanel'
 import { ProjectPanel } from '../components/ProjectPanel'
 import { SolutionsTab } from '../components/SolutionsTab'
+import { AttachmentsTab } from '../components/AttachmentsTab'
 import { DevicesTab } from '../components/DevicesTab'
 import { RunsTab } from '../components/RunsTab'
 import { McpTab } from '../components/McpTab'
@@ -282,6 +283,7 @@ export function WorkbenchPage() {
             onOpenSettings={() => setSettingsOpen(true)}
             onOpenSessions={currentProjectId ? () => setSessionsOpen(true) : undefined}
             onClearHistory={() => void clearHistory()}
+            onRefresh={onProjectRefresh}
             onUnauthorized={() => setNeedsLogin(true)}
           />
         </div>
@@ -305,6 +307,18 @@ export function WorkbenchPage() {
                     <SolutionsTab
                       projectId={currentProjectId}
                       models={info.models || []}
+                      refreshTick={refreshTick}
+                      onRefresh={onProjectRefresh}
+                      onUnauthorized={() => setNeedsLogin(true)}
+                    />
+                  ),
+                },
+                {
+                  key: 'attachments',
+                  label: '附件',
+                  children: (
+                    <AttachmentsTab
+                      projectId={currentProjectId}
                       refreshTick={refreshTick}
                       onRefresh={onProjectRefresh}
                       onUnauthorized={() => setNeedsLogin(true)}

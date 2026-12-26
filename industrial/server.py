@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import mimetypes
 import queue
 import re
 import threading
@@ -32,6 +33,8 @@ from ..engine.uploads import (
     list_uploads,
     save_upload,
     upload_meta,
+    upload_orig_path,
+    upload_text_path,
 )
 from .chat import build_session
 from .llm_settings import load_settings, resolve_api_key, save_settings
@@ -605,6 +608,46 @@ def build_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="项目不存在") from exc
         return {"uploads": list_uploads(str(uploads_dir))}
+
+    @app.get("/api/projects/{pid}/uploads/{file_id}/raw")
+    def get_project_upload_raw(
+        request: Request, pid: str, file_id: str, download: int = Query(0)
+    ) -> Any:
+        uid = _uid(request)
+        try:
+            uploads_dir = _uploads_dir(pid, uid)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="项目不存在") from exc
+        path = upload_orig_path(str(uploads_dir), file_id)
+        if path is None or not path.is_file():
+            raise HTTPException(status_code=404, detail="附件不存在或已删除")
+        media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        if download:
+            meta = upload_meta(str(uploads_dir), file_id) or {}
+            return FileResponse(
+                str(path), media_type=media_type, filename=str(meta.get("name") or path.name)
+            )
+        return FileResponse(str(path), media_type=media_type)
+
+    @app.get("/api/projects/{pid}/uploads/{file_id}/text")
+    def get_project_upload_text(request: Request, pid: str, file_id: str) -> dict[str, Any]:
+        uid = _uid(request)
+        try:
+            uploads_dir = _uploads_dir(pid, uid)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="项目不存在") from exc
+        path = upload_text_path(str(uploads_dir), file_id)
+        if path is None or not path.is_file():
+            raise HTTPException(status_code=404, detail="附件不存在或已删除")
+        text = path.read_text(encoding="utf-8", errors="replace")
+        limit = 60000
+        return {
+            "ok": True,
+            "file_id": file_id,
+            "chars": len(text),
+            "truncated": len(text) > limit,
+            "content": text[:limit],
+        }
 
     @app.delete("/api/projects/{pid}/uploads/{file_id}")
     def delete_project_upload(request: Request, pid: str, file_id: str) -> dict[str, Any]:
@@ -1929,7 +1972,9 @@ def build_app(
         if not pid:
             raise HTTPException(status_code=400, detail="缺少 project_id")
         try:
-            text = sessions.export_markdown(pid, sid, user_id=uid)
+            text = sessions.export_markdown(
+                pid, sid, user_id=uid, base_url=str(request.base_url).rstrip("/")
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="会话不存在") from exc
         return HTMLResponse(text, media_type="text/markdown; charset=utf-8")

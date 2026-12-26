@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 import uuid
 from pathlib import Path
 from typing import Any
@@ -106,19 +108,135 @@ class SessionStore:
             raise KeyError(f"会话不存在: {session_id}")
         path.unlink()
 
-    def export_markdown(self, project_id: str, session_id: str, *, user_id: str = "default") -> str:
+    def export_markdown(
+        self, project_id: str, session_id: str, *, user_id: str = "default", base_url: str = ""
+    ) -> str:
         data = self.load(project_id, session_id, user_id=user_id)
-        lines = [f"# 会话 {data.get('name', session_id)}", ""]
-        for msg in data.get("messages") or []:
-            role = msg.get("role", "?")
+        messages = list(data.get("messages") or [])
+        lines = [
+            f"# 会话：{data.get('name', session_id)}",
+            "",
+            f"- 项目：{data.get('project_id', project_id)}",
+            f"- 导出时间：{now_iso()}",
+            f"- 消息数：{len(messages)}",
+            "",
+            "---",
+            "",
+        ]
+        tool_names: dict[str, str] = {}
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "")
             content = msg.get("content")
-            if not isinstance(content, str):
-                content = "" if content is None else str(content)
-            if role in ("user", "assistant"):
-                lines.extend([f"## {role}", "", content.strip(), ""])
-        return "\n".join(lines).rstrip() + "\n"
+            if role == "system":
+                continue
+            if role == "user":
+                text = _content_text(content)
+                lines.extend(["## 用户", "", text or "（空）", "", "---", ""])
+            elif role == "assistant":
+                text = _content_text(content)
+                reasoning = str(msg.get("reasoning_content") or "").strip()
+                tool_calls = [tc for tc in (msg.get("tool_calls") or []) if isinstance(tc, dict)]
+                if not (text or reasoning or tool_calls):
+                    continue
+                lines.extend(["## 助手", ""])
+                if reasoning:
+                    lines.extend(["### 思考过程", "", _quote(reasoning), ""])
+                if text:
+                    lines.extend([text, ""])
+                for tc in tool_calls:
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    tname = str(fn.get("name") or tc.get("name") or "tool")
+                    tc_id = str(tc.get("id") or "")
+                    if tc_id:
+                        tool_names[tc_id] = tname
+                    raw = fn.get("arguments") or tc.get("arguments") or "{}"
+                    if isinstance(raw, str):
+                        try:
+                            args_text = json.dumps(json.loads(raw), ensure_ascii=False, indent=2)
+                        except Exception:  # noqa: BLE001 - 非法 JSON 原样保留
+                            args_text = raw
+                    else:
+                        args_text = json.dumps(raw, ensure_ascii=False, indent=2)
+                    lines.extend([
+                        f"### 工具调用 `{tname}`",
+                        "",
+                        _code_block(_clip(args_text, 4000), "json"),
+                        "",
+                    ])
+                lines.extend(["---", ""])
+            elif role == "tool":
+                result = _content_text(content)
+                tname = tool_names.get(str(msg.get("tool_call_id") or ""), "工具")
+                lines.extend([
+                    f"### 工具结果 `{tname}`",
+                    "",
+                    _code_block(_clip(result or "（空）", 8000), "text"),
+                    "",
+                    "---",
+                    "",
+                ])
+        text = "\n".join(lines).rstrip() + "\n"
+        if base_url:
+            base = base_url.rstrip("/")
+            text = re.sub(r"\]\((/api/[^)\s]+)\)", lambda m: f"]({base}{m.group(1)})", text)
+        return text
 
-    def write_export(self, project_id: str, session_id: str, path: str | Path, *, user_id: str = "default") -> Path:
+    def write_export(
+        self, project_id: str, session_id: str, path: str | Path, *, user_id: str = "default", base_url: str = ""
+    ) -> Path:
         target = Path(path)
-        atomic_write_text(target, self.export_markdown(project_id, session_id, user_id=user_id))
+        atomic_write_text(
+            target, self.export_markdown(project_id, session_id, user_id=user_id, base_url=base_url)
+        )
         return target
+
+
+def _content_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                if part.strip():
+                    parts.append(part.strip())
+                continue
+            if not isinstance(part, dict):
+                continue
+            ptype = str(part.get("type") or "")
+            if ptype == "text":
+                value = str(part.get("text") or "").strip()
+                if value:
+                    parts.append(value)
+            elif ptype in ("image_url", "input_image"):
+                image = part.get("image_url")
+                url = image.get("url") if isinstance(image, dict) else image
+                url = str(url or "")
+                if url.startswith(("/api/", "http://", "https://")):
+                    parts.append(f"![图片]({url})")
+                else:
+                    parts.append("_[图片：base64 数据已省略]_")
+            elif ptype:
+                parts.append(f"_[{ptype}]_")
+        return "\n\n".join(parts).strip()
+    return str(content).strip()
+
+
+def _quote(text: str) -> str:
+    return "\n".join(f"> {line}" if line.strip() else ">" for line in text.splitlines())
+
+
+def _clip(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + f"\n…（已截断，原文共 {len(text)} 字符）"
+
+
+def _code_block(text: str, lang: str) -> str:
+    longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}{lang}\n{text}\n{fence}"

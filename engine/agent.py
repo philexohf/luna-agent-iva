@@ -1454,6 +1454,7 @@ class AgentCore:
         # 注入一次验证 nudge（每 turn 限 1 次防循环）；纯笔记类文件（.md/.txt/.json/.yaml/.yml）豁免
         verify_nudged = False
         empty_nudged = False
+        length_nudged = False
         edited_code_paths: list[str] = []
         ran_commands = 0
         my_chain = self._chain  # 本线程承载的运行时（并发下可能已被同用户新请求替换）
@@ -1557,6 +1558,15 @@ class AgentCore:
                         )
                 elif not step.tool_calls:
                     if not (step.text and step.text.strip()):
+                        if step.finish_reason == "length" and not length_nudged:
+                            length_nudged = True
+                            self._inject_correction(
+                                "上一条回复把输出额度都耗在思考过程上了（finish_reason=length），"
+                                "没有产生正文或工具调用。请停止长篇思考，直接调用合适的工具推进任务，"
+                                "或给出简洁的最终回答。"
+                            )
+                            self.logger.warning("检测到思考耗尽 max_tokens 的空回复，已注入纠正提示并重试")
+                            continue
                         if not empty_nudged:
                             empty_nudged = True
                             self._inject_correction(

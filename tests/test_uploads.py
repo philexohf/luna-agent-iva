@@ -34,7 +34,15 @@ def test_upload_list_read_delete_and_chat_injection(tmp_path):
     assert "缺陷面积" in data["preview"]
 
     listed = client.get(f"/api/projects/{pid}/uploads").json()["uploads"]
-    assert any(item["file_id"] == fid for item in listed)
+    listed_item = next(item for item in listed if item["file_id"] == fid)
+    assert "缺陷面积" in listed_item["preview"]
+    text_resp = client.get(f"/api/projects/{pid}/uploads/{fid}/text")
+    assert text_resp.status_code == 200 and "缺陷面积" in text_resp.json()["content"]
+    raw_resp = client.get(f"/api/projects/{pid}/uploads/{fid}/raw")
+    assert raw_resp.status_code == 200 and "判定标准" in raw_resp.text
+    dl_resp = client.get(f"/api/projects/{pid}/uploads/{fid}/raw?download=1")
+    assert dl_resp.status_code == 200 and "attachment" in dl_resp.headers.get("content-disposition", "")
+    assert client.get(f"/api/projects/{pid}/uploads/deadbeef0000/raw").status_code == 404
 
     tool = app.state.agent.tool_map["read_upload"]
     assert tool.readonly is True
@@ -51,6 +59,17 @@ def test_upload_list_read_delete_and_chat_injection(tmp_path):
     deleted = client.delete(f"/api/projects/{pid}/uploads/{fid}")
     assert deleted.status_code == 200 and deleted.json()["ok"] is True
     assert client.get(f"/api/projects/{pid}/uploads").json()["uploads"] == []
+
+
+def test_save_upload_sanitizes_lone_surrogates(tmp_path, monkeypatch):
+    import luna_industrial.engine.uploads as uploads
+
+    monkeypatch.setattr(uploads, "extract_text", lambda _path, _ext: (True, "公式 \ud835 正常文本"))
+    ok, file_id, meta = uploads.save_upload(str(tmp_path), "paper.pdf", b"%PDF-1.4\n", {"max_size_mb": 20})
+    assert ok and meta is not None and meta["file_id"] == file_id
+    saved = (tmp_path / f"{file_id}.txt").read_text(encoding="utf-8")
+    assert "正常文本" in saved and "\ud835" not in saved
+    assert uploads.upload_meta(str(tmp_path), file_id)["preview"].startswith("公式")
 
 
 def test_upload_rejects_invalid_image_and_unknown_attachment(tmp_path):

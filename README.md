@@ -85,13 +85,14 @@ with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False)
 
 预设包括 DeepSeek、Kimi、通义千问、智谱 GLM、MiniMax、OpenAI、火山方舟和本地 Ollama。对话看图需要模型本身支持图片输入。一次最多上传 8 张，每张不超过 6 MB。
 
-输入栏回形针可上传 PDF、Word、CSV、TXT、Markdown 和图片附件（单个不超过 20 MB）；上传后自动抽取文本并注入对话，完整内容可由 `read_upload` 读取。需要画流程图/图表时优先使用沙箱工具 `render_plot`，成果保存到项目 `drawings/`；精确计算和数值验算可用 `math_calc`、`run_python_code`。
+输入栏 `+` 用于选择图片并随消息直接发送给模型识别（一次最多 8 张，每张不超过 6 MB；已打开项目时原图会同时存入项目 `uploads/`，可在右侧工作台「附件」中查看）；回形针按钮用于上传 PDF、Word、CSV、TXT、Markdown 等附件（单个不超过 20 MB，单次最多 8 个），上传后自动抽取文本并注入对话，完整内容可由 `read_upload` 读取，已上传附件可在右侧工作台「附件」中查看、下载或删除。需要画流程图/图表时优先使用沙箱工具 `render_plot`，成果保存到项目 `drawings/`；精确计算和数值验算可用 `math_calc`、`run_python_code`。
 
 ### 附件、绘图与计算工具
 
 | 工具 / 入口 | 用途 | 说明 |
 | --- | --- | --- |
-| 输入栏回形针 | 上传 PDF / Word / CSV / TXT / Markdown / 图片附件 | 单个不超过 20 MB，单次最多 8 个；自动抽取文本并注入对话 |
+| 输入栏 `+` 按钮 | 选择图片并直接发送给模型识别 | 一次最多 8 张，每张不超过 6 MB，在会话中以内联图片展示 |
+| 输入栏回形针按钮 | 上传 PDF / Word / CSV / TXT / Markdown 附件 | 单个不超过 20 MB，单次最多 8 个，自动抽取文本并注入对话；右侧工作台「附件」可统一查看管理 |
 | `read_upload` | 读取已上传附件的完整文本 | 对话中的 `[附件 xxx]` 标记提供 `file_id` |
 | `render_plot` | 生成流程图、架构图、示意图和图表 | matplotlib/cv2 沙箱执行，结果保存到项目 `workspace/drawings/` 并返回图片链接 |
 | `read_project_file` | 读取工作区文本、PDF、Word `.docx` | 自动抽取 PDF/Word 文本，最长返回 50,000 字符；拒绝凭据与数据库文件 |
@@ -174,7 +175,7 @@ python cli.py chat --data-dir data --project-id PROJECT_ID --message "评估需�
 
 | 路径 | 内容 |
 | --- | --- |
-| `projects/<pid>/` | 项目配置、记忆、工作区（含 `drawings/`）、上传附件（`uploads/`）、会话、方案、运行记录、检测周期和追踪记录 |
+| `projects/<pid>/` | 项目配置、记忆、工作区（`captures/` 采集图片、`drawings/` 绘图产物、`downloads/` 联网下载文件）、上传附件（`uploads/`）、会话、方案、运行记录、检测周期和追踪记录 |
 | `devices/cameras.json`、`devices/plcs.json` | 相机与 PLC 配置 |
 | `models/models.json`、`models/<model_id>/` | 视觉模型注册表与权重 |
 | `RAG/`、`skills/`、`mcp/` | 全局知识库、技能和外部服务配置 |

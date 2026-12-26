@@ -111,3 +111,46 @@ def test_mcp_routes_and_session_routes(tmp_path):
     items = client.get("/api/sessions", params={"project_id": pid}).json()["sessions"]
     assert any(i["id"] == sess["id"] for i in items)
     assert client.post(f"/api/sessions/{sess['id']}/load", json={"project_id": pid}).status_code == 200
+    exported = client.get(f"/api/sessions/{sess['id']}/export", params={"project_id": pid})
+    assert exported.status_code == 200 and "快照1" in exported.text
+
+
+def test_session_export_markdown_includes_reasoning_tools_and_images(tmp_path):
+    client, app = _client(tmp_path)
+    pid = client.post("/api/projects", json={"name": "P"}).json()["project"]["id"]
+    client.post("/api/projects/switch", json={"project_id": pid})
+    app.state.agent.messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "这是什么？"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "先看图，再用搜索确认。",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "web_search", "arguments": "{\"query\":\"star fort\"}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "{\"results\": []}"},
+        {"role": "system", "content": "内部纠正提示"},
+        {"role": "assistant", "content": "这是星形要塞。\n\n![示意图](/api/projects/p/files/drawings/a.png)"},
+    ]
+    sess = client.post("/api/sessions", json={"project_id": pid, "name": "棱堡案例"}).json()["session"]
+    res = client.get(f"/api/sessions/{sess['id']}/export", params={"project_id": pid})
+    assert res.status_code == 200
+    text = res.text
+    assert "# 会话：棱堡案例" in text
+    assert "这是什么？" in text and "base64 数据已省略" in text
+    assert "data:image" not in text
+    assert "### 思考过程" in text and "先看图，再用搜索确认。" in text
+    assert "### 工具调用 `web_search`" in text and "### 工具结果 `web_search`" in text
+    assert "内部纠正提示" not in text
+    assert "http://testserver/api/projects/p/files/drawings/a.png" in text

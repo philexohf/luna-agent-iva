@@ -171,7 +171,15 @@ def save_upload(uploads_dir: str, name: str, data: bytes, config: dict) -> tuple
         orig_path.unlink(missing_ok=True)  # 提取失败不保留垃圾文件
         return False, text, None
     text = text[:MAX_TEXT_CHARS]
-    (base / f"{file_id}.txt").write_text(text, encoding="utf-8")
+    # PDF/DOCX 抽取偶尔带孤立代理项（如 U+XXXX 数学字符），直接写 UTF-8 会抛 UnicodeEncodeError
+    text = text.encode("utf-8", errors="replace").decode("utf-8")
+    txt_path = base / f"{file_id}.txt"
+    try:
+        txt_path.write_text(text, encoding="utf-8")
+    except Exception as e:  # noqa: BLE001 - 写盘失败清理半成品，避免留下空壳附件
+        orig_path.unlink(missing_ok=True)
+        txt_path.unlink(missing_ok=True)
+        return False, f"附件文本保存失败: {e}", None
     return True, file_id, {
         "file_id": file_id,
         "name": name,
@@ -208,13 +216,15 @@ def upload_meta(uploads_dir: str, file_id: str) -> dict | None:
     origs = sorted(base.glob(f"{file_id}_*"))
     name = origs[0].name[len(file_id) + 1:] if origs else "（原文已清理）"
     size = origs[0].stat().st_size if origs else txt.stat().st_size
+    text = txt.read_text(encoding="utf-8", errors="replace")
     return {
         "file_id": file_id,
         "name": name,
         "size": size,
-        "chars": txt.stat().st_size,
+        "chars": len(text),
         "ext": Path(name).suffix.lower(),
         "mtime": int(txt.stat().st_mtime),
+        "preview": text[:300],
     }
 
 

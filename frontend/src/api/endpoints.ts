@@ -50,7 +50,8 @@ export interface UploadItem {
   size: number
   ext: string
   chars: number
-  preview: string
+  preview?: string
+  mtime?: number
 }
 
 export async function uploadAttachment(pid: string, file: File): Promise<UploadItem & { ok: boolean }> {
@@ -77,6 +78,30 @@ export async function uploadAttachment(pid: string, file: File): Promise<UploadI
     throw err
   }
   return resp.json()
+}
+
+export async function exportSessionMarkdown(sid: string, pid: string): Promise<string> {
+  const headers: Record<string, string> = {}
+  const token = getToken()
+  if (token) headers.Authorization = `Bearer ${token}`
+  const resp = await fetch(
+    `/api/sessions/${encodeURIComponent(sid)}/export?project_id=${encodeURIComponent(pid)}`,
+    { headers },
+  )
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`
+    try {
+      const data = await resp.json()
+      detail = data.detail || data.error || detail
+      if (typeof detail !== 'string') detail = JSON.stringify(detail)
+    } catch {
+      /* ignore */
+    }
+    const err = new Error(detail) as Error & { status?: number }
+    err.status = resp.status
+    throw err
+  }
+  return resp.text()
 }
 
 export async function streamChat(
@@ -154,6 +179,12 @@ export const endpoints = {
   deleteUpload: (pid: string, fileId: string) =>
     apiDelete<{ ok: boolean; file_id: string }>(
       `/api/projects/${encodeURIComponent(pid)}/uploads/${encodeURIComponent(fileId)}`,
+    ),
+  uploadRawUrl: (pid: string, fileId: string, download = false) =>
+    `/api/projects/${encodeURIComponent(pid)}/uploads/${encodeURIComponent(fileId)}/raw${download ? '?download=1' : ''}`,
+  uploadText: (pid: string, fileId: string) =>
+    api<{ ok: boolean; file_id: string; chars: number; truncated: boolean; content: string }>(
+      `/api/projects/${encodeURIComponent(pid)}/uploads/${encodeURIComponent(fileId)}/text`,
     ),
   createProject: (name: string, spec: Record<string, unknown>) =>
     apiPost<{ project: Project }>('/api/projects', { name, spec }),
