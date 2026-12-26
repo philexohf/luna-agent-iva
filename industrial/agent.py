@@ -184,6 +184,7 @@ class IndustrialAgent(AgentCore):
         self.approval_callback = self._confirm_with_risk
         self._ask_callback = ask_callback
         self.state_machine = TaskStateMachine(self._phase_to_state())
+        self._session_approvals: set[str] = set()
         if compression_enabled:
             self._compressor = IndustrialCompressor(self.llm)
         self.refresh_tools()
@@ -224,16 +225,40 @@ class IndustrialAgent(AgentCore):
             include_engine=True,
         )
 
+    def _approval_scope_key(self, name: str) -> str | None:
+        if not name.startswith("mcp__"):
+            return None
+        parts = name.split("__")
+        if len(parts) < 3:
+            return None
+        tool = self.tool_map.get(name) if getattr(self, "tool_map", None) else None
+        if tool is None or not getattr(tool, "readonly", False):
+            return None
+        return "__".join(parts[:2])
+
+    def clear_session_approvals(self) -> None:
+        self._session_approvals.clear()
+
     def _confirm_with_risk(self, name: str, args: dict[str, Any]) -> bool:
         from .policy import risk_for
 
+        scope = self._approval_scope_key(name)
+        if scope and scope in self._session_approvals:
+            self._trace_event("approval.reuse", name, {"scope": scope, "session": True})
+            return True
         payload = dict(args) if isinstance(args, dict) else {}
         if "_risk" not in payload:
             payload["_risk"] = risk_for(name, args if isinstance(args, dict) else {})
+        if scope:
+            payload["_session_approval"] = True
         try:
-            return bool(self._confirm_callback(name, payload))
-        except Exception:  # noqa: BLE001 - 审批异常一律拒绝
-            return False
+            approved = bool(self._confirm_callback(name, payload))
+        except Exception:  # noqa: BLE001 - 回调异常一律拒绝
+            approved = False
+        if approved and scope:
+            self._session_approvals.add(scope)
+            self._trace_event("approval.remember", name, {"scope": scope})
+        return approved
 
     def _tool_signature(self) -> tuple[Any, ...]:
         return (
@@ -285,6 +310,7 @@ class IndustrialAgent(AgentCore):
     def set_current_project(self, project_id: str) -> None:
         project = self.projects.get(project_id, owner=self.user_id)
         self.current_project_id = project.id
+        self._session_approvals.clear()
         self._tools_cache = None
         self._tools_sig = None
         self.messages.clear()
@@ -299,6 +325,7 @@ class IndustrialAgent(AgentCore):
 
     def clear_current_project(self) -> None:
         self.current_project_id = None
+        self._session_approvals.clear()
         self._tools_cache = None
         self._tools_sig = None
         self.messages.clear()
@@ -396,6 +423,7 @@ class IndustrialAgent(AgentCore):
 
     def _on_context_reset(self) -> None:
         self.state_machine.reset()
+        self._session_approvals.clear()
 
     def _on_confirm_enter(self, name: str) -> None:
         self._safe_transit(AgentState.PENDING_CONFIRM, f"confirm:{name}")

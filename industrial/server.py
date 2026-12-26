@@ -1740,6 +1740,8 @@ def build_app(
         uid = _uid(request)
         ag = _agent_for(uid)
         ag.messages.clear()
+        if hasattr(ag, "clear_session_approvals"):
+            ag.clear_session_approvals()
         if getattr(ag, "current_project_id", None):
             ag.sessions.autosave(ag.current_project_id, [], user_id=uid)
         return {"ok": True}

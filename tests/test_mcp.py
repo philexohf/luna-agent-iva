@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import json
 
+from types import SimpleNamespace
+
 from luna_industrial.engine.tools import ApprovalTier, is_failed_result
+from luna_industrial.industrial.agent import IndustrialAgent
 from luna_industrial.industrial.mcp.client import MCPManager, MCPServer, _convert_schema
+
+from _fakes import FakeLLM
 
 
 class FakeClient:
@@ -215,3 +220,28 @@ def test_mcp_secret_not_stored_in_config(tmp_path):
     text = (tmp_path / "mcp" / "servers.json").read_text(encoding="utf-8")
     assert "tok:" not in text
     assert "MCP_CLOUD_TOKEN" in text
+
+
+def test_readonly_mcp_session_approval(tmp_path):
+    calls: list[str] = []
+    agent = IndustrialAgent(
+        llm=FakeLLM([]),
+        data_dir=tmp_path / "data",
+        confirm=lambda name, _args: (calls.append(name) or True),
+    )
+    agent.tool_map["mcp__luna_search__web_search"] = SimpleNamespace(readonly=True)
+    agent.tool_map["mcp__luna_search__web_read"] = SimpleNamespace(readonly=True)
+    agent.tool_map["mcp__luna_search__write"] = SimpleNamespace(readonly=False)
+
+    assert agent._confirm_with_risk("mcp__luna_search__web_search", {"query": "a"}) is True
+    assert agent._confirm_with_risk("mcp__luna_search__web_search", {"query": "b"}) is True
+    assert agent._confirm_with_risk("mcp__luna_search__web_read", {"url": "https://example.com"}) is True
+    assert len(calls) == 1
+
+    assert agent._confirm_with_risk("mcp__luna_search__write", {"x": 1}) is True
+    assert agent._confirm_with_risk("mcp__luna_search__write", {"x": 2}) is True
+    assert len(calls) == 3
+
+    agent.clear_session_approvals()
+    assert agent._confirm_with_risk("mcp__luna_search__web_search", {"query": "c"}) is True
+    assert len(calls) == 4

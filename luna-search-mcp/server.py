@@ -70,9 +70,19 @@ def public_url(value: str) -> str:
         return ""
 
 
+def _valid_key(key: str) -> bool:
+    # Keys must survive an ASCII HTTP header unchanged. Never echo the value in errors.
+    return all("!" <= ch <= "~" for ch in key)
+
+
 def load_api_key() -> str:
     key = os.getenv("TAVILY_API_KEY", "").strip()
     if key:
+        if not _valid_key(key):
+            raise SearchError(
+                "Invalid TAVILY_API_KEY environment variable (non-ASCII, whitespace or control characters). "
+                "It overrides api_key_tavily.json; unset it to use the key file."
+            )
         return key
     try:
         value = json.loads(KEY_FILE.read_text(encoding="utf-8-sig"))["keys"]["tavily"]
@@ -80,7 +90,12 @@ def load_api_key() -> str:
         return ""
     except (OSError, ValueError, KeyError, TypeError):
         raise SearchError("Check api_key_tavily.json (keys.tavily).") from None
-    return value.strip() if isinstance(value, str) else ""
+    if not isinstance(value, str):
+        raise SearchError("Check api_key_tavily.json (keys.tavily).")
+    key = value.strip()
+    if key and not _valid_key(key):
+        raise SearchError("Check api_key_tavily.json (keys.tavily).")
+    return key
 
 
 async def tavily(endpoint: str, payload: dict) -> list:
@@ -185,6 +200,14 @@ if __name__ == "__main__":
 
     import uvicorn
 
-    if sys.stdin is not None and sys.stdin.isatty() and not load_api_key():
-        os.environ["TAVILY_API_KEY"] = getpass.getpass("Tavily API key (Enter for discovery only): ").strip()
+    if sys.stdin is not None and sys.stdin.isatty():
+        try:
+            key = load_api_key()
+        except SearchError as exc:
+            sys.exit(str(exc))
+        if not key:
+            key = getpass.getpass("Tavily API key (Enter for discovery only): ").strip()
+            if key and not _valid_key(key):
+                sys.exit("Invalid API key (non-ASCII, whitespace or control characters).")
+            os.environ["TAVILY_API_KEY"] = key
     uvicorn.run(app, host="127.0.0.1", port=8765)

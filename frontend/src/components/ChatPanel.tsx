@@ -6,14 +6,20 @@ import { renderMarkdownHtml } from '../lib/markdown'
 import { endpoints } from '../api/endpoints'
 import { VoiceInput } from './VoiceInput'
 
-function parseDetail(detail: string): { risk?: Record<string, unknown>; args?: Record<string, unknown> } {
+function parseDetail(detail: string): {
+  risk?: Record<string, unknown>
+  args?: Record<string, unknown>
+  sessionApproval?: boolean
+} {
   try {
     const data = JSON.parse(detail)
     if (data && typeof data === 'object') {
       const risk = data._risk && typeof data._risk === 'object' ? (data._risk as Record<string, unknown>) : undefined
       const args = { ...data }
+      const sessionApproval = Boolean(args._session_approval)
       delete args._risk
-      return { risk, args }
+      delete args._session_approval
+      return { risk, args, sessionApproval }
     }
   } catch {
     /* plain text */
@@ -484,6 +490,11 @@ export function ChatPanel({
         <pre className="code" style={{ maxHeight: 320, overflow: 'auto' }}>
           {JSON.stringify(confirmInfo.args || pendingConfirm?.detail || '', null, 2)}
         </pre>
+        {confirmInfo.sessionApproval && (
+          <div className="muted" style={{ marginTop: 8 }}>
+            批准后，本会话内该 MCP 的只读工具不再重复询问；清空对话或切换项目后重新生效。
+          </div>
+        )}
         <div className="muted" style={{ marginTop: 8 }}>
           60 秒未响应自动拒绝。
         </div>

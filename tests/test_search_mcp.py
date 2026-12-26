@@ -79,7 +79,7 @@ def test_local_search_agent_approval_and_read(service, tmp_path):
     url = result["results"][0]["url"]
     page = json.loads(agent._execute_tool(read, {"url": url, "max_chars": 100}))
     assert page == {"url": url, "text": "x" * 100, "truncated": True}
-    assert approvals == [name, name, read]
+    assert approvals == [name, name]
     assert len(calls) == 2 and calls[1][1]["urls"] == [url]
 
 
@@ -118,6 +118,31 @@ def test_file_key_and_environment_override(monkeypatch, tmp_path):
     assert search.load_api_key() == "file-test"
     monkeypatch.setenv("TAVILY_API_KEY", "override-test")
     assert search.load_api_key() == "override-test"
+
+
+@pytest.mark.parametrize("value", ["你的Tavily密钥", "tvly-abc\ndef", "tvly abc"])
+def test_invalid_key_rejected(monkeypatch, tmp_path, value):
+    path = tmp_path / "api_key_tavily.json"
+    monkeypatch.setattr(search, "KEY_FILE", path)
+    path.write_text('{"keys":{"tavily":"file-test"}}', encoding="utf-8")
+    monkeypatch.setenv("TAVILY_API_KEY", value)
+    with pytest.raises(search.SearchError) as exc:
+        search.load_api_key()
+    assert "TAVILY_API_KEY" in str(exc.value) and "api_key_tavily.json" in str(exc.value)
+    assert value not in str(exc.value)
+    monkeypatch.delenv("TAVILY_API_KEY")
+    path.write_text(json.dumps({"keys": {"tavily": value}}), encoding="utf-8")
+    with pytest.raises(search.SearchError, match="api_key_tavily.json"):
+        search.load_api_key()
+
+
+def test_non_string_file_key_rejected(monkeypatch, tmp_path):
+    path = tmp_path / "api_key_tavily.json"
+    monkeypatch.setattr(search, "KEY_FILE", path)
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    path.write_text('{"keys":{"tavily":123}}', encoding="utf-8")
+    with pytest.raises(search.SearchError, match="api_key_tavily.json"):
+        search.load_api_key()
 
 
 def test_search_auth_and_origin(monkeypatch):
