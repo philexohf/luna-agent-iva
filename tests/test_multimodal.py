@@ -30,6 +30,7 @@ def test_model_supports_images_rules(monkeypatch):
     assert model_supports_images("claude-3-7-sonnet") is True
     assert model_supports_images("deepseek-chat") is False
     assert model_supports_images("deepseek-v4-pro") is False
+    assert model_supports_images("deepseek-flash") is True
     monkeypatch.setenv("LUNA_VISION_MODELS", "my-custom-multimodal-model,special-omni")
     assert model_supports_images("my-custom-multimodal-model-v2") is True
     assert model_supports_images("special-omni") is True

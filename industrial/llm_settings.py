@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -66,6 +67,17 @@ def resolve_api_key(data_dir: str | Path, provider: str) -> str:
         env_value = os.environ.get(route.api_key_env, "").strip()
         if env_value:
             return env_value
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from .chat import LOCAL_KEY_FILE
+
+        if LOCAL_KEY_FILE.is_file():
+            data = json.loads(LOCAL_KEY_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                key = data.get(provider) or (data.get("keys") or {}).get(provider) or ""
+                if isinstance(key, str) and key.strip():
+                    return key.strip()
     except Exception:  # noqa: BLE001
         pass
     if provider == "deepseek":

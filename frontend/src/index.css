@@ -304,6 +304,11 @@ body {
 }
 .model-item:hover { background: #262930; color: #fff; }
 .model-item.active { background: rgba(217, 164, 65, 0.15); color: #f4dfb0; }
+.model-item.no-key { color: #5f6673; }
+.model-item.no-key:hover { background: #1f2228; color: #858c98; }
+.model-item.no-key.active { background: rgba(217, 164, 65, 0.08); color: #9a917f; }
+.model-btn.no-key { color: #6b7280; }
+.model-btn.no-key .model-dot { background: #4b515d; box-shadow: none; }
 .model-item-label { font-size: 10px; color: #777d88; white-space: nowrap; }
 .model-item.config { border-top: 1px solid rgba(255, 255, 255, 0.06); margin-top: 4px; border-radius: 0 0 7px 7px; color: #cbb27c; }
 .composer-text-btn {

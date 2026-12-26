@@ -133,7 +133,14 @@ export const endpoints = {
       base_url: string
       has_api_key: boolean
       multimodal: boolean
-      providers: Array<{ id: string; model: string; base_url: string; api_key_env: string; models: Array<{ id: string; label: string }> }>
+      providers: Array<{
+        id: string
+        model: string
+        base_url: string
+        api_key_env: string
+        has_api_key?: boolean
+        models: Array<{ id: string; label: string }>
+      }>
     }>('/api/settings'),
   updateSettings: (payload: { provider?: string; model?: string; base_url?: string; api_key?: string }) =>
     apiPost<{

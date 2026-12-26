@@ -207,7 +207,7 @@ export function WorkbenchPage() {
           <img src="/luna-logo.webp" className="brand-mark-img" alt="露娜" />
           <div>
             <div className="brand-title">露娜工业智能体</div>
-            <div className="brand-sub">INDUSTRIAL VISION AGENT</div>
+            <div className="brand-sub">LUNA INDUSTRIAL VISION AGENT</div>
           </div>
         </div>
         <ProjectPanel

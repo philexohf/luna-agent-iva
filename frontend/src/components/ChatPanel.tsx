@@ -59,6 +59,36 @@ export function ChatPanel({
 
   const confirmInfo = useMemo(() => (pendingConfirm ? parseDetail(pendingConfirm.detail) : {}), [pendingConfirm])
 
+  const currentModelLabel = useMemo(() => {
+    if (llmSettings) {
+      const provider = llmSettings.providers.find((p) => p.id === llmSettings.provider)
+      const item = provider?.models.find((m) => m.id === llmSettings.model)
+      if (item) return item.label || item.id
+    }
+    return model || '选择模型'
+  }, [llmSettings, model])
+
+  const currentProviderHasKey = useMemo(() => {
+    if (!llmSettings) return true
+    const provider = llmSettings.providers.find((p) => p.id === llmSettings.provider)
+    return provider ? provider.has_api_key !== false : true
+  }, [llmSettings])
+
+  useEffect(() => {
+    let active = true
+    endpoints
+      .settings()
+      .then((data) => {
+        if (active) setLlmSettings(data)
+      })
+      .catch(() => {
+        /* 模型展示名加载失败时回退为模型 ID */
+      })
+    return () => {
+      active = false
+    }
+  }, [model])
+
   useEffect(() => {
     setAskAnswer('')
   }, [pendingAsk?.id])
@@ -116,7 +146,17 @@ export function ChatPanel({
 
   const switchModel = async (provider: string, modelId: string) => {
     try {
-      await endpoints.updateSettings({ provider, model: modelId })
+      const updated = await endpoints.updateSettings({ provider, model: modelId })
+      setLlmSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              provider: updated.provider,
+              model: updated.model,
+              multimodal: updated.multimodal,
+            }
+          : prev,
+      )
       setModelMenuOpen(false)
       message.success(`已切换模型：${modelId}`)
       onModelChanged?.()
@@ -286,9 +326,13 @@ export function ChatPanel({
                 <option value="plan">规划</option>
               </select>
               <div className="model-picker">
-                <button type="button" className="composer-select model-btn" onClick={() => void openModelMenu()}>
+                <button
+                  type="button"
+                  className={`composer-select model-btn ${currentProviderHasKey ? '' : 'no-key'}`}
+                  onClick={() => void openModelMenu()}
+                >
                   <span className={`model-dot ${multimodal ? 'mm' : ''}`} />
-                  <span className="model-text">{model || '选择模型'}</span>
+                  <span className="model-text">{currentModelLabel}</span>
                   <span className="chevron">▾</span>
                 </button>
                 {modelMenuOpen && llmSettings && (
@@ -296,17 +340,20 @@ export function ChatPanel({
                     {llmSettings.providers.map((provider) => (
                       <div key={provider.id} className="model-menu-group">
                         <div className="model-menu-head">{provider.id}</div>
-                        {provider.models.map((m) => (
-                          <button
-                            type="button"
-                            key={`${provider.id}/${m.id}`}
-                            className={`model-item ${llmSettings.provider === provider.id && llmSettings.model === m.id ? 'active' : ''}`}
-                            onClick={() => void switchModel(provider.id, m.id)}
-                          >
-                            <span>{m.id}</span>
-                            <span className="model-item-label">{m.label}</span>
-                          </button>
-                        ))}
+                        {provider.models.map((m) => {
+                          const missingKey = provider.has_api_key === false
+                          return (
+                            <button
+                              type="button"
+                              key={`${provider.id}/${m.id}`}
+                              className={`model-item ${llmSettings.provider === provider.id && llmSettings.model === m.id ? 'active' : ''} ${missingKey ? 'no-key' : ''}`}
+                              title={missingKey ? `${m.id}（未配置 API Key）` : m.id}
+                              onClick={() => void switchModel(provider.id, m.id)}
+                            >
+                              <span>{m.label || m.id}</span>
+                            </button>
+                          )
+                        })}
                       </div>
                     ))}
                     <button

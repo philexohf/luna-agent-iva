@@ -48,14 +48,14 @@ class Route:
 
 _PRESET_ROUTES: dict[str, Route] = {
     "deepseek": Route("deepseek", "https://api.deepseek.com", "deepseek-v4-pro", "DEEPSEEK_API_KEY", usage_in_stream=True, context_tokens=1_000_000),
-    "kimi": Route("kimi", "https://api.moonshot.cn/v1", "moonshot-v1-8k", "MOONSHOT_API_KEY", context_tokens=8_000),  # 预设 8k 模型；换 32k/128k 模型时同步覆盖
-    "qwen": Route("qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus", "DASHSCOPE_API_KEY", context_tokens=128_000),
-    "glm": Route("glm", "https://open.bigmodel.cn/api/paas/v4", "glm-4-plus", "ZHIPUAI_API_KEY", context_tokens=128_000),
-    "minimax": Route("minimax", "https://api.minimax.io/v1", "MiniMax-Text-01", "MINIMAX_API_KEY", context_tokens=128_000),  # 国际站；国内站 api.minimaxi.chat/v1 可用 base_url 显式覆盖
-    "openai": Route("openai", "https://api.openai.com/v1", "gpt-4o-mini", "OPENAI_API_KEY", usage_in_stream=True, context_tokens=128_000),
+    "kimi": Route("kimi", "https://api.moonshot.cn/v1", "kimi-k3.1-pro", "MOONSHOT_API_KEY", context_tokens=1_048_576),
+    "qwen": Route("qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen4-max", "DASHSCOPE_API_KEY", context_tokens=1_000_000),
+    "glm": Route("glm", "https://open.bigmodel.cn/api/paas/v4", "glm-5.4", "ZHIPUAI_API_KEY", context_tokens=1_000_000),
+    "minimax": Route("minimax", "https://api.minimax.cn/v1", "MiniMax-M4", "MINIMAX_API_KEY", context_tokens=1_000_000),
+    "openai": Route("openai", "https://api.openai.com/v1", "gpt-6.3-astra", "OPENAI_API_KEY", usage_in_stream=True, context_tokens=256_000),
     # 火山方舟（Ark，OpenAI 兼容 /api/v3）：模型可用 doubao-* 模型 ID 或接入点 ID（ep-*）；
     # usage_in_stream 保守关闭（Ark 对 stream_options.include_usage 支持不稳定——计量降级 0 token，请求计数正常）
-    "volcengine": Route("volcengine", "https://ark.cn-beijing.volces.com/api/v3", "doubao-seed-2-1-pro-260628", "ARK_API_KEY", context_tokens=256_000),
+    "volcengine": Route("volcengine", "https://ark.cn-beijing.volces.com/api/v3", "doubao-seed-2-2-turbo-261215", "ARK_API_KEY", context_tokens=1_048_576),
     # 本地 Ollama（OpenAI 兼容 /v1）：默认走 127.0.0.1:11434，无需 API Key；
     # 模型随 `ollama pull` 动态增加；context_tokens 对齐服务端 OLLAMA_CONTEXT_LENGTH=16384（2026-09-01 实测：
     # 4096 窗口下角色设定在 prompt 开头先被截断导致模型失忆；16K 窗口 7.5GB 内存占用、8B 人设稳定）——
@@ -68,18 +68,39 @@ _PRESET_ROUTES: dict[str, Route] = {
 # 均 1M 上下文、支持工具调用（api-docs.deepseek.com）。
 _PRESET_MODELS: dict[str, tuple[tuple[str, str], ...]] = {
     "deepseek": (
-        ("deepseek-flash", "flash（快·省）"),
-        ("deepseek-v4-pro", "v4-pro（强·默认）"),
+        ("deepseek-flash", "DeepSeek V4.1 Flash 1214"),
+        ("deepseek-v4-pro", "DeepSeek V4 Pro"),
+    ),
+    "kimi": (
+        ("kimi-k3.1-pro", "Kimi K3.1 Pro"),
+        ("kimi-k3.1-pro-highspeed", "Kimi K3.1 Pro Highspeed"),
+        ("kimi-k3", "Kimi K3"),
+    ),
+    "qwen": (
+        ("qwen4-max", "Qwen4 Max"),
+        ("qwen3.7-plus", "Qwen3.7 Plus"),
+        ("qwen3.8-flash", "Qwen3.8 Flash"),
+    ),
+    "glm": (
+        ("glm-5.4", "GLM-5.4"),
+        ("glm-5.3-flash", "GLM-5.3 Flash"),
+        ("glm-5.3", "GLM-5.3"),
+    ),
+    "minimax": (
+        ("MiniMax-M4", "MiniMax M4"),
+        ("MiniMax-M4-Highspeed", "MiniMax M4 Highspeed"),
+        ("MiniMax-M3.1-Flash", "MiniMax M3.1 Flash"),
+    ),
+    "openai": (
+        ("gpt-6.3-astra", "GPT-6.3 Astra"),
     ),
     "volcengine": (
-        ("doubao-seed-2-1-pro-260628", "豆包Seed2.1 Pro（思考·256K）"),
-        ("doubao-seed-1-6-250615", "豆包Seed1.6（思考·256K）"),
-        ("doubao-1-5-pro-32k-250115", "豆包1.5 Pro（32K）"),
-        ("doubao-1-5-pro-256k-250115", "豆包1.5 Pro（256K）"),
-        ("doubao-1-5-lite-32k-250115", "豆包1.5 Lite（32K）"),
+        ("doubao-seed-2-2-turbo-261215", "Doubao Seed 2.2 Turbo"),
+        ("doubao-seed-2-1-pro-260915", "Doubao Seed 2.1 Pro"),
+        ("doubao-seed-2-1-lite-260915", "Doubao Seed 2.1 Lite"),
     ),
     "ollama": (
-        ("qwen3:8b", "Qwen3 8B（本地·默认）"),
+        ("qwen3:8b", "Qwen3 8B"),
     ),
 }
 
@@ -94,11 +115,17 @@ _VISION_MODEL_RE = re.compile(
     r"(?:^|[-_./:\s])("
     r"vision|multimodal|omni|"
     r"deepseek[-_]?v?4[._-]1|"
-    r"gpt[-_]?(?:4o|4[._-]1|5)|"
+    r"deepseek[-_]?v?4[._-]?flash|"
+    r"deepseek[-_]?flash|"
+    r"gpt[-_]?(?:6|5|4o|4[._-]1)|"
     r"claude[-_]?(?:3|4)|gemini|"
     r"vl(?:[-_.]|$)|"
     r"doubao[-_]seed|"
-    r"glm[-_]?4v"
+    r"glm[-_]?4v|"
+    r"glm[-_]?5(?:[._-]\d+)?|"
+    r"kimi[-_]?k3|"
+    r"qwen[-_]?(?:4|3[._-][78])|"
+    r"minimax[-_]?m(?:4|3[._-]1)"
     r")",
     re.I,
 )
@@ -159,6 +186,17 @@ def _build_chat_request(
         kwargs["tools"] = tools
     if route.usage_in_stream:
         kwargs["stream_options"] = {"include_usage": True}  # 流末尾带 usage chunk（token 计量）
+    model = str(route.model or "")
+    if route.id == "kimi" and model.startswith("kimi-k3"):
+        kwargs.pop("temperature", None)
+        if "max_tokens" in kwargs:
+            kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
+    elif route.id == "minimax" and model.startswith(("MiniMax-M4", "MiniMax-M3.1", "MiniMax-Internal")):
+        kwargs.pop("temperature", None)
+    elif route.id == "openai" and model.startswith(("gpt-6", "gpt-5", "o")):
+        kwargs.pop("temperature", None)
+        if "max_tokens" in kwargs:
+            kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
     if config.extra:
         kwargs.update(config.extra)
     return kwargs

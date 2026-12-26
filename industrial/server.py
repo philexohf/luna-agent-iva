@@ -311,13 +311,22 @@ def build_app(
             has_key = bool(config.effective_api_key())
         except Exception:  # noqa: BLE001
             has_key = bool(resolve_api_key(base_dir, prov))
+        providers: list[dict[str, Any]] = []
+        for item in available_providers():
+            entry = dict(item)
+            provider_id = str(entry.get("id") or "")
+            provider_has_key = bool(resolve_api_key(base_dir, provider_id)) or provider_id == "ollama"
+            if provider_id == prov and has_key:
+                provider_has_key = True
+            entry["has_api_key"] = provider_has_key
+            providers.append(entry)
         return {
             "provider": prov,
             "model": model_name,
             "base_url": base,
             "has_api_key": has_key,
             "multimodal": bool(getattr(ag, "_model_supports_images", lambda _m: False)(model_name)),
-            "providers": available_providers(),
+            "providers": providers,
         }
 
     def _agent_for(uid: str) -> Any:
