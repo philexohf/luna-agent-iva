@@ -300,8 +300,8 @@ class TriggerService:
                         progress(index / cycles, f"周期 {index + 1}/{cycles}：等待 PLC 触发")
                     if not adapter.wait_trigger(timeout=timeout, cancel_event=cancel_event):
                         raise TriggerError(f"等待 PLC 触发超时（{timeout}s）")
+                    adapter.set_signal("result_ready", False)
                     self._optional_set(adapter, "camera_busy", True)
-                    self._optional_set(adapter, "result_ready", False)
                     acq = self.acquisition.capture(
                         project_id=project_id,
                         camera_id=camera_id,
@@ -325,19 +325,27 @@ class TriggerService:
                     )
                     record["run_id"] = run_id
                     run = self.vision.get_run(run_id, user_id=user_id)
-                    frame_verdicts = [str(item.get("verdict", "OK")) for item in run.results]
+                    if (run.status != "succeeded" or len(run.results) != frames_per_trigger
+                            or len(record["frames"]) != frames_per_trigger
+                            or sorted(item["file"] for item in run.results) != sorted(record["frames"])):
+                        raise TriggerError("Incomplete or mismatched inspection results")
+                    frame_verdicts = [item.get("verdict") for item in run.results]
+                    if any(v not in ("OK", "NG") for v in frame_verdicts):
+                        raise TriggerError("Invalid frame verdict")
+                    if (cancel_event is not None and cancel_event.is_set()) or tool_cancelled():
+                        raise TriggerError("Inspection cancelled")
                     verdict = "NG" if any(v == "NG" for v in frame_verdicts) else "OK"
                     ng_count = sum(1 for v in frame_verdicts if v == "NG")
                     record["verdict"] = verdict
                     record["frame_verdicts"] = frame_verdicts
                     record["ng_count"] = ng_count
-                    self._optional_set(adapter, "camera_busy", False)
                     try:
-                        adapter.set_signal("result_ready", True)
                         adapter.set_signal("reject", bool(auto_reject and verdict == "NG"))
+                        self._optional_set(adapter, "last_verdict", verdict)
+                        adapter.set_signal("result_ready", True)
                     except Exception as exc:  # noqa: BLE001
                         raise TriggerError(f"回写 PLC 结果信号失败: {exc}") from exc
-                    self._optional_set(adapter, "last_verdict", verdict)
+                    self._optional_set(adapter, "camera_busy", False)
                     try:
                         record["signals_after"] = dict(adapter.get_signals())
                     except Exception:  # noqa: BLE001
@@ -363,6 +371,7 @@ class TriggerService:
                         "signals": record["signals_after"],
                     })
                 except Exception as exc:  # noqa: BLE001
+                    self._optional_set(adapter, "result_ready", False)
                     self._optional_set(adapter, "camera_busy", False)
                     record["status"] = "cancelled" if (cancel_event is not None and cancel_event.is_set()) else "failed"
                     record["error"] = f"{type(exc).__name__}: {exc}"

@@ -174,19 +174,26 @@ class ModbusTcpPLCAdapter(PLCAdapter):
             "error": error,
         }
 
+    def _restorable_registers(self) -> list[str]:
+        # Only explicitly designated configuration registers can be replayed.
+        names = self.settings.get("restore_registers", [])
+        excluded = {"trigger", "reject", "result_ready", "camera_busy", "last_verdict",
+                    "alarm", "ack", "cycle_count"}
+        if not isinstance(names, list) or any(
+            not isinstance(name, str) or name not in self.registers or name in self.coils
+            or name.lower() in excluded or list(self.registers.values()).count(self.registers[name]) != 1
+            for name in names
+        ):
+            raise PLCError("Invalid restore_registers configuration")
+        return names
+
     def capture_state(self) -> dict[str, Any]:
-        try:
-            signals = self.get_signals()
-        except Exception:
-            signals = {}
-        return {"signals": signals}
+        return {"signals": {key: self.read_signal(key) for key in self._restorable_registers()}}
 
     def restore_state(self, state: dict[str, Any]) -> None:
-        if not isinstance(state, dict):
-            raise PLCError("参数错误: 快照状态应为对象")
-        signals = state.get("signals")
-        if not isinstance(signals, dict):
-            return
-        for name, value in signals.items():
-            if name in self._kinds():
-                self.set_signal(name, value)
+        if not isinstance(state, dict) or not isinstance(state.get("signals", {}), dict):
+            raise PLCError("Invalid PLC snapshot")
+        signals = state.get("signals", {})
+        for name in self._restorable_registers():
+            if name in signals:
+                self.set_signal(name, signals[name])

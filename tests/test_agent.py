@@ -48,6 +48,18 @@ def test_agent_assembly_and_boundary(tmp_path):
     assert agent.current_project_id == p.id
 
 
+def test_prompt_tracks_phase_and_registered_tools(tmp_path):
+    agent, _ = _make_agent(tmp_path, [])
+    agent.set_phase("plan")
+    assert "当前阶段：plan" in agent.system_prompt
+    assert "当前阶段：execute" not in agent.system_prompt
+    assert "vision_run" not in {tool.name for tool in agent.tools}
+    agent.set_phase("execute")
+    assert "当前阶段：execute" in agent.system_prompt
+    assert "当前阶段：plan" not in agent.system_prompt
+    assert "vision_run" in {tool.name for tool in agent.tools}
+
+
 def test_tool_loop_records_run_and_audit(tmp_path):
     script = [
         {"tool_calls": [{"name": "vision_run", "args": {"model_id": "builtin-anomaly-v1", "images": ["ng.png"]}}]},

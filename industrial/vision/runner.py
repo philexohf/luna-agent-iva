@@ -6,6 +6,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from ..evaluation import match_labels, norm_verdict, sample_path
 from ..project import ProjectStore
 from ..runs import RunRecord, RunStore
 from ..util import (
@@ -424,6 +425,7 @@ class VisionRunner:
                     return run_id
                 image_path = workspace / item["file"]
                 outcome = self._execute(model, image_path, normalized, device=resolved_device)
+                outcome["verdict"] = _norm_verdict(outcome.get("verdict"))
                 results.append({
                     "file": item["file"],
                     "sha256": item["sha256"],
@@ -478,7 +480,7 @@ class VisionRunner:
     ) -> dict[str, Any]:
         record = self.runs.get(run_id, user_id=user_id)
         total = len(record.results)
-        ng = sum(1 for item in record.results if item.get("verdict") == "NG")
+        ng = sum(1 for item in record.results if _norm_verdict(item.get("verdict")) == "NG")
         base = {
             "run_id": run_id,
             "labeled": False,
@@ -504,21 +506,23 @@ class VisionRunner:
             raw = raw["labels"]
         if isinstance(raw, dict):
             for key, value in raw.items():
-                labels[str(key)] = _norm_verdict(value)
+                labels[sample_path(str(key))] = _norm_verdict(value)
         elif isinstance(raw, list):
             for item in raw:
-                if isinstance(item, dict) and item.get("file"):
-                    labels[str(item["file"])] = _norm_verdict(item.get("verdict"))
+                if not isinstance(item, dict) or not item.get("file"):
+                    raise VisionError("Invalid truth entry")
+                labels[sample_path(str(item["file"]))] = _norm_verdict(item.get("verdict"))
         else:
             raise VisionError("参数错误: 真值文件应为 {文件名: OK/NG}、{labels: {...}} 或 [{file, verdict}]")
+        matched_labels = match_labels(record.results, labels)
         tp = fp = tn = fn = matched = 0
         for result in record.results:
             rel = str(result.get("file", ""))
-            truth = labels.get(rel) or labels.get(Path(rel).name)
+            truth = matched_labels.get(sample_path(rel))
             if truth is None:
                 continue
             matched += 1
-            pred = str(result.get("verdict", "OK"))
+            pred = _norm_verdict(result.get("verdict"))
             if truth == "NG" and pred == "NG":
                 tp += 1
             elif truth == "NG" and pred == "OK":
@@ -547,7 +551,7 @@ class VisionRunner:
 
 
 def _norm_verdict(value: Any) -> str:
-    text = str(value or "").strip().upper()
-    if text in ("NG", "BAD", "DEFECT", "不良", "缺陷"):
-        return "NG"
-    return "OK"
+    try:
+        return norm_verdict(value)
+    except ValueError as exc:
+        raise VisionError(str(exc)) from exc

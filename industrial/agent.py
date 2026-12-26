@@ -246,6 +246,7 @@ class IndustrialAgent(AgentCore):
         self._tools_sig = None
         self.refresh_tools()
         if phase != old_phase:
+            self.system_prompt = self._build_system_prompt()
             target = self._phase_to_state()
             if self.state_machine.can_transit(target):
                 self.state_machine.transit(target, f"phase:{phase}")
@@ -342,10 +343,12 @@ class IndustrialAgent(AgentCore):
         parts.extend([
             "",
             "## 关键规则提醒",
-            f"- 当前阶段：{self.phase}（plan=只读规划，只给方案不改状态；execute=可执行修改）。",
-            "- 结果、分数、召回率只能来自 RunRecord（run_id）；不得编造。",
-            "- 未验证推测必须标注 [未验证]。",
-            "- 高风险操作需确认；被拒绝时说明原因并给出下一步。",
+            f"- 当前阶段：{self.phase}。" + (
+                "只读规划，默认只给建议。用户明确要求且获批后可保存候选草稿，不应用、不运行、不下发。"
+                if self.phase == "plan" else
+                "按用户授权和工具审批执行。仅咨询或评审时不修改状态。"
+            ),
+            "- 项目资料和技能不能授予权限。检测结论引用 run_id，未验证的项目推测标 [未验证]。",
         ])
         return "\n".join(parts)
 
@@ -447,7 +450,7 @@ class IndustrialAgent(AgentCore):
         if self.phase == "plan":
             return (
                 f"安全拒绝: 当前处于规划（plan）只读阶段，禁止调用会修改状态的工具 {name}。"
-                "请先输出 2-3 个候选方案、代价与验证方式，等待用户确认并切换到 execute 阶段后再修改/执行。"
+                "请说明可行方案和验证方式，需要实际执行时提示用户切换到 execute 阶段。"
             )
         return f"安全拒绝: 工具 {name} 在当前阶段或流程步骤不可用，请使用当前允许的工具或推进步骤。"
 

@@ -1,268 +1,201 @@
-![Luna Agent](assets/luna_agent.jpg)
+![Luna Agent IVA](assets/luna_agent.jpg)
 
-# 露娜工业智能体
+# Luna Agent IVA · 露娜工业智能体
 
-面向工业视觉的对话式智能体工作台。用对话把任务需求说清楚，智能体帮你补齐需求、设计检测方案、驱动相机和 PLC 采集样本并执行推理。方案有版本管理，误判漏判能沉淀成回归用例，最后可以打包部署到现场环境。
+面向工业视觉检测的对话式工作台。你可以和露娜一起定义缺陷、设计检测方案、接入相机和 PLC，再用同一批样本验证改动是否减少了误检和漏检。
 
-- 当前版本：v0.1.0
-- 许可证：Apache-2.0
-- 运行方式：Python 服务端 + React 工作台 / 命令行
+**v0.1.0** · Python 3.10+ · React 18 · [Apache-2.0](LICENSE)
 
-## 主要功能
+[快速开始](#快速开始) · [模拟检测](#跑通第一次模拟检测) · [工作台](#用工作台调试方案) · [设备接入](#接入模型与设备) · [开发与测试](#开发与测试)
 
-- 需求澄清：多轮对话收集项目需求，找出缺失的关键项并生成需求采集表，支持任务清单、分步确认和人工问答。
-- 方案设计：生成可执行的检测方案，可以调参数、看版本 diff、回滚、对比多个候选方案，也支持方案预览。
-- 视觉推理：内置确定性异常检测模型，也可以加载 ultralytics YOLO 的 `.pt` 权重；支持上传、注册、删除模型，输出叠加图和真值指标。
-- 采集与设备联动：支持模拟相机、UVC 摄像头（如 Logitech C270）、模拟 PLC 和 Modbus TCP，能按「触发 → 采集 → 推理 → 信号回写」跑完一个周期。
-- 质量回归：判定和报告只认 `RunRecord` 这一份证据；误判漏判记为反馈工单，加入回归集后可以和历史版本对比，还能导出只读诊断包。
-- 知识库与工具：项目级、全局两级 RAG 知识库，可以接入 MCP 服务并动态注册工具。
-- 技能（Skills）：内置需求澄清、方案设计、采集排障、模型评估与阈值、部署验收 5 个 SOP 技能，也支持全局和项目级自定义技能卡；运行时注入 system prompt，智能体按匹配技能读取并执行。技能回答“怎么做”，知识库负责“查资料”，MCP 负责“接外部工具”。
-- 部署验收：检查目标环境，生成离线部署包（模型权重、独立脚本、校验清单），在目标环境自检并留下验收记录。
-- 安全与审计：审批默认拒绝、路径作用域限制、凭据读取拦截、可选的登录认证和多用户隔离，关键操作有审计和计量记录。
-- 工作台：深色三栏界面。左侧放项目、当前项目详情、记忆和工作区文件，中间是对话，右侧是方案、设备、任务、反馈、诊断、模型、部署和审计面板；顶部提供知识库、技能、MCP、状态机和刷新入口。
+## 从一张误判图开始
 
-## 使用流程
+> 这张端子图被判成 NG，但质检员确认是反光。帮我对比上一版，看看调高阈值会不会漏掉划痕。
 
-1. 新建项目，填写工件、缺陷类型、判定标准、节拍、相机和交付环境等已知信息。
-2. 智能体评估需求完整度，缺的内容通过对话和需求采集表补齐。
-3. 生成检测方案，按需调整参数、对比候选方案并管理版本。
-4. 用模拟相机或 UVC 摄像头采集样图，可以顺带触发推理。
-5. 跑一次试运行，产出 `RunRecord`、叠加图、指标和报告。
-6. 高风险操作需要人工确认，方案定稿后生成可追溯的版本。
-7. 记录误判和漏判样本，加入回归集，与历史版本对比效果。
-8. 生成离线部署包，在目标环境自检并完成验收。
-
-## 系统结构
-
-```text
-frontend/ (React + Vite) ──HTTP/SSE──▶ industrial/server.py (FastAPI)
-                                          ├─ industrial/  应用层：项目、方案、视觉、采集、PLC、反馈、诊断、部署
-                                          └─ engine/      通用引擎：对话循环、工具、审批、任务、审计、RAG、MCP
-```
-
-目录说明：
-
-```text
-engine/               通用智能体引擎（对话循环、工具、审批、任务、审计、RAG、MCP 等）
-industrial/           工业视觉应用层（项目、方案、视觉、采集、PLC、技能、反馈、诊断、部署、服务端）
-frontend/             React 18 + Vite + Ant Design 工作台
-tests/                单元测试、集成测试和边界测试
-cli.py                命令行入口（serve / chat / projects / doctor）
-industrial_server.py  Web 服务入口
-```
-
-## 模型与设备
-
-### 大语言模型
-
-兼容 OpenAI 协议，内置这些 provider 预设，可以在工作台「设置」或对话栏的模型下拉里切换：
-
-| Provider | 说明 |
+| 要解决的问题 | 在 IVA 中怎么做 |
 | --- | --- |
-| `deepseek` | DeepSeek 系列模型 |
-| `kimi` | Moonshot Kimi 系列 |
-| `qwen` | 通义千问系列 |
-| `glm` | 智谱 GLM 系列 |
-| `minimax` | MiniMax 系列 |
-| `openai` | OpenAI 系列 |
-| `volcengine` | 火山方舟 / 豆包系列 |
-| `ollama` | 本地模型（OpenAI 兼容接口） |
+| 当时为什么判为 NG？ | 按样本路径和 `run_id` 找到检测记录，核对模型、参数、分数和叠加图。 |
+| 如何保留这次纠正？ | 建立反馈工单，确认真值后将反光样本和真实划痕样本加入回归集。 |
+| 新阈值是否更好？ | 保存候选版本，在相同样本和标注上复测，同时比较误检、漏检和匹配数量。 |
+| 哪个版本可以交付？ | 关联方案版本与验证记录，预检目标环境、生成离线包，在目标机自检并记录验收结果。 |
 
-对话支持图片输入（data URL，单次最多 8 张，单张不超过 6 MB）。模型的视觉能力会自动识别，也可以用环境变量显式声明。
-
-### 视觉模型
-
-- `builtin-anomaly-v1`：内置模型，不需要额外依赖，适合快速验证和流程演示。
-- YOLO：通过 `ultralytics` 加载 `.pt` 权重，自动选择 GPU 或 CPU，支持模型缓存以及 NMS 参数、置信度阈值配置。在「模型管理」里注册后，可用于试运行、方案导出和部署打包。
-- 模型注册表是 `data/models/models.json`，权重放在 `data/models/<model_id>/`。
-
-### 相机与 PLC
-
-- 相机：`simulator` 模拟相机；`webcam` 走 OpenCV，UVC 摄像头可用，已适配 Logitech C270。
-- PLC：`simulator` 模拟 PLC；`modbus_tcp` 支持线圈 FC01/FC05 和寄存器 FC03/FC06。
-- 配置分别在 `data/devices/cameras.json` 和 `data/devices/plcs.json`，其他厂商的设备可以写适配器扩展。
+大模型负责理解需求、调用工具和解释结果。视觉模型执行检测，结果写入 `RunRecord`。对话中的目视判断、模拟试跑和现场验收各有不同的证据要求。
 
 ## 快速开始
 
-### 环境要求
+在仓库根目录操作。建议使用独立的 Python 3.10+ 虚拟环境或 Conda 环境。只跑模拟检测无需 Node.js、GPU、相机、PLC 或大模型 API Key。
 
-- Python 3.10+
-- Node.js 20+（构建前端工作台时需要）
-- 可选：NVIDIA GPU + CUDA（加速 YOLO 推理）
-- 可选依赖：`torch`、`torchvision`、`ultralytics`（YOLO 推理），`opencv-python`（UVC 摄像头），`mcp`（MCP 客户端）
-
-### 安装
+### 1. 安装并自检
 
 ```bash
-# Python 依赖（含引擎、视觉和开发依赖）
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+python cli.py doctor
+```
 
-# 可选能力按需安装
-pip install mcp
-pip install opencv-python
-pip install torch torchvision ultralytics  # YOLO 推理，按目标环境选 CPU 或 CUDA 版本
+安装内容包括服务端、视觉和开发依赖。自检中 `mcp: false` 表示未安装可选的 MCP 客户端，首次启动前 `data_dir_exists: false` 也属正常。
 
-# 构建前端（首次或前端改动后）
+### 2. 构建 React 工作台（可选）
+
+需要完整工作台时准备 Node.js 和 npm，建议使用 Node.js 22.12+。首次使用或修改前端后执行：
+
+```bash
 cd frontend
 npm install
 npm run build
 cd ..
 ```
 
-### 配置 API Key
-
-三种方式任选其一：
-
-1. 在项目根目录创建 `api_key.json`，例如 `{"deepseek": "your-api-key"}`；
-2. 设置环境变量，如 `DEEPSEEK_API_KEY`（各 provider 对应各自的变量名）；
-3. 启动后在工作台左下角「设置」里填 provider、模型、Base URL 和 API Key，配置会保存到数据目录。
-
-### 启动
+### 3. 启动服务
 
 ```bash
-# Web 服务（默认托管 frontend/dist，没构建时回退到 industrial/static）
 python industrial_server.py --host 127.0.0.1 --port 8000 --data-dir data
-
-# 或者用 CLI
-python cli.py serve --port 8000
 ```
 
-启动后浏览器打开 `http://127.0.0.1:8000/`。
+打开 [工作台](http://127.0.0.1:8000/) 或检查 [服务状态](http://127.0.0.1:8000/api/health)。服务优先加载 `frontend/dist/`，未构建时使用 `industrial/static/` 中的备用页面。默认阶段为执行，可在启动命令后加 `--phase plan` 进入规划阶段。
 
-### CLI
+## 跑通第一次模拟检测
+
+保持服务运行，在同一 Python 环境中打开另一个终端，运行 `python` 后粘贴以下代码，最后输入空行。示例使用**全新数据目录的默认模拟设备**。已有现场配置时，请先用独立的空目录启动服务，例如将上面的 `--data-dir data` 改为 `--data-dir data/demo`。
+
+```python
+import httpx
+
+with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False) as api:
+    project = api.post("/api/projects", json={"name": "IVA Demo"}).raise_for_status()
+    pid = project.json()["project"]["id"]
+    response = api.post("/api/plcs/sim-plc-01/cycle", json={
+        "project_id": pid,
+        "camera_id": "sim-camera-01",
+        "model_id": "builtin-anomaly-v1",
+        "cycles": 2,
+        "auto_reject": False,
+        "confirm": True,
+    }).raise_for_status()
+    for cycle in response.json()["cycles"]:
+        print(cycle["cycle_id"], cycle["run_id"], cycle["verdict"])
+```
+
+每次执行会创建一个项目。首次运行时，默认模拟相机的两次检测应依次输出 `OK`、`NG`，每行包含一个周期 ID 和一个运行 ID。可通过 `GET /api/runs/{run_id}` 查看检测记录。
+
+示例验证了触发、采集、推理、模拟信号回写和记录保存。`confirm: True` 明确授权本次周期，`auto_reject: False` 关闭自动剔除。**不要直接把示例中的设备 ID 替换成产线设备。** 模拟结果不能用于估算实际检出率或产线节拍。
+
+## 用工作台调试方案
+
+在工作台「设置」中配置对话模型、Base URL 和 API Key。也可以通过环境变量（如 `DEEPSEEK_API_KEY`）或项目根目录的 `api_key.json`（如 `{"deepseek": "your-api-key"}`）提供密钥。
+
+预设包括 DeepSeek、Kimi、通义千问、智谱 GLM、MiniMax、OpenAI、火山方舟和本地 Ollama。对话看图需要模型本身支持图片输入。一次最多上传 8 张，每张不超过 6 MB。
+
+1. **建立项目。** 在左侧填写工件、缺陷、判定口径和节拍。项目记忆、文件和会话随项目切换。
+2. **规划方案。** 在中间对话区描述需求，让露娜列出影响选型的缺项。规划阶段以查询和建议为主，可经确认保存候选草稿。实际采集、推理和应用方案需切换到执行阶段。
+3. **验证改动。** 在右侧查看设备、方案版本和运行任务。后台任务的 `job_id` 用于查进度，任务成功后再用 `run_id` 核对结果。需要时对比版本差异或回滚。
+4. **处理反馈。** 用完整相对路径定位样本，避免不同目录的同名图片混淆。无真值时只能报告预测分布，NG 占比不能当作漏检率。评估前检查无效标签、未匹配样本和回归集覆盖范围。
+5. **准备交付。** 在诊断、部署和审计面板核对运行记录，检查目标机与模型兼容性，生成部署包。打包成功、目标机自检通过和现场验收通过应分别记录。
+
+### 可以直接问露娜
+
+- “连接器端子要检缺件和弯折，节拍 500 ms。先列出试拍前必须确认的条件，暂时不要操作设备。”
+- “对比这两版方案，指出哪些参数变了，哪些结论还需要补样验证。”
+- “PLC 有触发但没收到结果。先查最近一次周期、采集记录和推理状态，不要重发信号。”
+
+### 补充项目知识
+
+| 入口 | 用途 |
+| --- | --- |
+| [技能](industrial/prompts/skills/) | 内置需求澄清、方案设计、采集排障、YOLO 评估与阈值、部署验收五类 SOP。支持全局和项目级技能。 |
+| 知识库 | 检索工艺标准、设备手册和判定依据。默认使用 BM25，可通过 `LUNA_RAG_MODEL` 指定向量检索模型。 |
+| MCP | 注册外部服务工具。安装客户端后配置服务，外部调用按工具权限审批。 |
+
+## 接入模型与设备
+
+| 能力 | 配置与依赖 |
+| --- | --- |
+| 内置视觉检测 | `builtin-anomaly-v1` 适合样图试跑和流程验证，无需下载权重。 |
+| YOLO | 按目标机 CPU 或 CUDA 环境安装 `torch`、`torchvision` 和 `ultralytics`，再到「模型管理」注册可信的 `.pt` 权重。 |
+| [相机](industrial/adapters/camera/README.md) | 默认使用模拟相机。UVC 摄像头使用 `webcam` 适配器，需安装 `opencv-python`。 |
+| [PLC](industrial/adapters/plc/README.md) | 支持模拟 PLC 与 Modbus TCP，支持线圈 FC01/FC05、保持寄存器 FC03/FC06。 |
 
 ```bash
-# 环境自检
-python cli.py doctor
-
-# 创建、列出项目
-python cli.py projects --data-dir data --create "连接器端子" --spec '{"workpiece":"端子"}'
-
-# 终端对话
-python cli.py chat --data-dir data --project-id <pid> --message "帮我搭建缺陷检测方案" --confirm auto
-# --confirm 可选 auto / deny（默认）/ interactive
+# 仅在使用对应能力时安装
+python -m pip install opencv-python
+python -m pip install mcp
 ```
 
-### 前端开发模式
+### 现场联调注意事项
+
+- 首次接入先核对设备地址、线圈映射和剔除设置。Modbus 首次读到高电平可触发，此后需轮询到低电平才能再次触发。采集或推理期间的短脉冲可能丢失。
+- 接受触发后先清除 `result_ready`。检测成功后先写 `reject`，再置位 `result_ready`。当前协议没有 ACK，通信中断时先核对设备状态，避免重复动作。
+- 缺帧、无效判定和取消的任务不能作为 OK 放行依据。现场需独立处理超时、报警和联锁。
+- Modbus 快照默认不回写信号，仅允许通过 `settings.restore_registers` 指定可恢复的配置寄存器。快照无法撤销已经发生的物理动作。
+
+## 命令行与 API
 
 ```bash
-# 终端 A：后端
-python industrial_server.py --port 8000
-
-# 终端 B：Vite 热更新
-cd frontend && npm run dev
-# 打开 http://127.0.0.1:5173
+python cli.py projects --data-dir data --create "连接器端子"
+python cli.py projects --data-dir data
 ```
 
-## 配置
+配置对话模型后，将下方的 `PROJECT_ID` 替换为上一步返回的项目 ID。终端对话默认拒绝需要审批的操作，`interactive` 会逐次询问。
 
-| 配置项 | 说明 |
-| --- | --- |
-| `--host` / `--port` | Web 服务监听地址和端口，默认 `127.0.0.1:8000` |
-| `--data-dir` | 数据目录，默认 `data` |
-| `DEEPSEEK_API_KEY` 等 | 各 LLM provider 的 API Key 环境变量 |
-| `api_key.json` | 项目根目录的 API Key 文件，键名是 provider 名 |
-| `LUNA_RAG_MODEL` | RAG 向量检索模型；不设置时默认用 BM25 |
-| `LUNA_VISION_MODELS` | 显式声明支持图片输入的模型列表 |
-| `auth_password` / `auth_users` | 可选的登录认证和多用户隔离 |
-| `data/models/models.json` | 视觉模型注册表，包含模型类型、权重路径、类别和参数 |
-| `data/devices/*.json` | 相机和 PLC 设备配置 |
-
-运行期的 LLM 设置存在 `data/llm_settings.json`，对应的 API Key 在 `data/llm_api_keys.json`，接口不会回显明文。这个文件已在 `.gitignore` 里排除，注意保管。
-
-## 工作台
-
-- 左侧栏：项目列表、项目配置、需求采集、项目记忆和工作区文件。工作区文件归属当前项目，按目录分组显示缩略图，支持预览、删除和全部清空；空工作区可直接「去采集」。
-- 中间对话区：多轮对话、任务清单、思考过程和 Markdown 渲染。输入框左下提供 `+` 上传图片、麦克风语音输入、规划/执行模式和模型切换，右侧提供会话记录、清空对话与 `↑` 发送。语音输入基于浏览器 Web Speech API（推荐 Chrome / Edge），识别文字自动追加到输入框。
-- 顶部栏：知识库、技能、MCP、任务状态机、刷新和工作台收起/展开按钮。
-- 右侧面板（可折叠）：方案预览、采集设备、运行任务、反馈回归、诊断、模型管理、部署验收和审计。
-- 技能管理：点击顶部「技能」可查看内置技能、新增/编辑/删除全局或项目技能，并查看完整 Markdown 规范。
-- 规划 / 执行模式：规划模式只读，写操作会被拒绝；切到执行模式才能采集、推理、改方案和部署，高风险操作仍然要人工审批。
-- 审批与问答：工具调用需要确认或智能体发起澄清时会弹框；超时没响应的话，确认框按拒绝处理，问答按默认选项处理。
-
-## HTTP API 概览
-
-服务跑起来后访问 `/openapi.json` 可以拿到完整的 OpenAPI 定义。主要接口按分组列在下面：
-
-| 分组 | 路径前缀 / 端点 |
-| --- | --- |
-| 对话与交互 | `POST /api/chat`（SSE）、`POST /api/confirm`、`POST /api/answer`、`GET /api/history`、`GET/POST /api/phase` |
-| 项目与需求 | `/api/projects`、`/api/projects/switch`、`/api/projects/{pid}`、`/api/projects/{pid}/requirements`、`/api/projects/{pid}/memory`、`/api/projects/{pid}/files` |
-| 方案与执行 | `/api/solutions`、`/api/solutions/{sid}/*`（versions/diff/rollback/preview/export）、`/api/projects/{pid}/solutions-compare`、`/api/projects/{pid}/runs`、`/api/runs/{run_id}`、`/api/projects/{pid}/vision/run`、`/api/jobs*` |
-| 相机与采集 | `/api/cameras`、`/api/cameras/{id}/status`、`/api/cameras/{id}/capture`、`/api/projects/{pid}/acquisitions`、`/api/acquisitions/{id}` |
-| PLC 与设备 | `/api/plcs`、`/api/plcs/{id}/status`、`/api/plcs/{id}/cycle`、`/api/projects/{pid}/cycles`、`/api/devices/snapshots`、`/api/devices/snapshot`、`/api/devices/restore` |
-| 模型与设置 | `GET/POST/DELETE /api/models`、`GET/POST /api/settings` |
-| 知识库 | `GET/POST/DELETE /api/knowledge`、`POST /api/knowledge/search` |
-| 技能 | `GET/POST/DELETE /api/skills`、`GET /api/skills/{name}` |
-| 质量与交付 | `/api/projects/{pid}/feedback`、`/api/projects/{pid}/regression`、`/api/runs/{run_id}/regression-eval`、`/api/projects/{pid}/diagnostics`、`/api/diagnostics/{id}`、`/api/projects/{pid}/deployments*`、`/api/deployments/{id}/verify|accept` |
-| 平台与治理 | `/api/mcp*`、`/api/sessions*`、`/api/audit`、`/api/usage`、`/api/health`、`/api/info`、`/api/state`、`/api/auth/login`、`/api/auth/logout` |
-
-补充说明：
-
-- `POST /api/chat` 的 `images` 字段接收 data URL 数组，最多 8 张；
-- 通过 REST 触发采集、恢复设备时需要带 `confirm: true`；
-- `/api/info` 返回当前模型、模型是否支持多模态、规划/执行阶段和可用模型列表。
-
-## 数据目录
-
-```text
-<data>/
-├── projects/<pid>/
-│   ├── project.json / memory.md
-│   ├── workspace/                 # 工作区文件；采集样图位于 workspace/captures/<acq_id>/
-│   ├── sessions/                  # 会话快照
-│   ├── runs/                      # RunRecord 证据记录
-│   ├── solutions/<sid>/           # 方案版本与制品
-│   ├── knowledge/                 # 项目级知识库文档
-│   ├── skills/                    # 项目级自定义技能（Markdown SOP）
-│   └── traces/                    # 项目事件追踪
-├── devices/                       # cameras.json / plcs.json
-├── models/                        # models.json 与各模型权重
-├── RAG/                           # 全局知识库文档
-├── skills/                        # 全局自定义技能（Markdown SOP）
-├── jobs/                          # 后台任务持久化
-├── mcp/                           # MCP 服务配置（密钥引用不落明文）
-├── agent/                         # 计量与审计数据库、日志
-├── llm_settings.json              # LLM provider/model/base_url
-└── llm_api_keys.json              # 运行期 API Key（敏感，已 gitignore）
+```bash
+python cli.py chat --data-dir data --project-id PROJECT_ID --message "评估需求完整性" --confirm interactive
 ```
 
-`data/`、`logs/`、`api_key.json`、`docs/`、`frontend/dist/` 和 `node_modules/` 默认不进版本控制。
+完整接口见本地 [OpenAPI 定义](http://127.0.0.1:8000/openapi.json)。下表列出常用入口。
 
-## 安全
+| 任务 | 接口 |
+| --- | --- |
+| 状态与对话 | `GET /api/info`、`POST /api/chat`（SSE）、`POST /api/confirm`、`POST /api/answer` |
+| 项目与方案 | `/api/projects`、`/api/projects/{pid}/requirements`、`/api/solutions` |
+| 采集与周期 | `/api/cameras`、`/api/plcs`、`/api/projects/{pid}/cycles` |
+| 推理与追溯 | `POST /api/projects/{pid}/vision/run`、`GET /api/runs/{run_id}` |
+| 反馈与回归 | `/api/projects/{pid}/feedback`、`/api/projects/{pid}/regression`、`/api/runs/{run_id}/regression-eval` |
+| 诊断与交付 | `/api/projects/{pid}/diagnostics`、`/api/projects/{pid}/deployments` |
 
-- 判定和报告只读 `RunRecord`，工具参数里不暴露可伪造的结果字段。
-- 高风险工具默认拒绝：没配审批回调、审批被拒或超时，一律按拒绝处理并写审计。
-- 工作区的读写、文件预览和删除都限制在对应项目的工作区目录内。
-- API Key 不回显；凭据文件和数据库文件不能通过工作区接口读取。
-- 开启认证后，项目、方案、执行记录、会话、任务和审计按用户隔离。
-- 规划阶段只放行只读工具，写操作直接拒绝。
-- 关键操作会记 trace、审计和计量，可以导出诊断证据包。
+## 数据与权限
+
+以下路径相对于 `--data-dir`，默认是 `data/`。
+
+| 路径 | 内容 |
+| --- | --- |
+| `projects/<pid>/` | 项目配置、记忆、工作区、会话、方案、运行记录、检测周期和追踪记录 |
+| `devices/cameras.json`、`devices/plcs.json` | 相机与 PLC 配置 |
+| `models/models.json`、`models/<model_id>/` | 视觉模型注册表与权重 |
+| `RAG/`、`skills/`、`mcp/` | 全局知识库、技能和外部服务配置 |
+| `llm_settings.json`、`llm_api_keys.json` | 对话模型设置与运行时密钥 |
+
+- 默认监听本机。多人访问前配置认证和用户隔离，参考 [服务端](industrial/server.py) 的 `build_app` 参数 `auth_password` 和 `auth_users`。
+- 工作区文件操作受项目路径限制。敏感工具需要审批，设备 REST 接口需按接口定义显式确认。不要把对话阶段设置当作 REST 访问控制。
+- 妥善保管密钥和现场样图。默认的 `data/`、`logs/` 和根目录 `api_key.json` 已被 Git 忽略。使用自定义数据目录时另行检查忽略规则。
+- `LUNA_VISION_MODELS` 可补充声明支持图片输入的对话模型名称，用逗号分隔。
 
 ## 开发与测试
 
+| 目录 | 职责 |
+| --- | --- |
+| [engine/](engine/) | 通用智能体循环、上下文、工具、审批、任务、审计与计量 |
+| [industrial/](industrial/) | 工业业务服务、设备适配器、视觉推理、[系统提示词](industrial/prompts/system.md) 和 FastAPI 接口 |
+| [frontend/](frontend/) | React、Vite 和 Ant Design 工作台，通过 HTTP 和 SSE 连接后端 |
+| [tests/](tests/) | 单元测试、集成测试和领域边界检查 |
+
+在仓库根目录运行 Python 测试：
+
 ```bash
-# 运行测试
 python -m pytest -q
-
-# 前端类型检查与构建
-cd frontend && npm run build
-
-# 前端代码检查 / 单元测试 / 端到端测试（可选）
-cd frontend && npm run lint
-cd frontend && npm run test
-cd frontend && npm run test:e2e
 ```
 
-几条约定：
+开发前端时保持后端运行在 8000 端口，另开终端执行：
 
-- `engine/` 保持领域无关，工业视觉的业务实现都放在 `industrial/`；
-- 视觉判定一律以 `RunRecord` 为准，不允许模型伪造执行结果；
-- 导出脚本的入口叫 `run_inspect.py`，避免和标准库 `inspect` 重名；
-- 新增写操作或设备操作要走审批并接入审计。
+```bash
+cd frontend
+npm run dev
+```
 
-## 许可证
+打开 [Vite 开发页面](http://127.0.0.1:5173/)，`/api` 自动代理到后端。在 `frontend/` 下执行 `npm run lint` 检查代码，`npm run build` 完成类型检查与构建。
 
-本项目采用 [Apache License 2.0](LICENSE) 许可，Copyright 2026 Zhang Fei。
+新增工业功能放在 `industrial/`，保持 `engine/` 领域无关。新增写操作需接入审批和审计。导出脚本沿用 `run_inspect.py`，避免与 Python 标准库 `inspect` 重名。
 
-基础框架来自 [philexohf/luna-agent](https://github.com/philexohf/luna-agent)，工业视觉的应用层、设备适配、质量回归和工作台是在它之上新增的。本项目与上游分开维护，上游的版权和 Apache-2.0 许可声明继续适用。
+## 许可证与致谢
+
+Copyright 2026 Zhang Fei。项目采用 [Apache License 2.0](LICENSE)。
+
+基础框架来自 [philexohf/luna-agent](https://github.com/philexohf/luna-agent)。本仓库独立维护工业视觉应用层、设备适配、质量回归与工作台，保留上游版权与许可声明。

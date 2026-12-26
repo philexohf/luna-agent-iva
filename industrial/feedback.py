@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .evaluation import match_labels, norm_verdict, sample_path
 from .project import ProjectStore
 from .runs import RunRecord, RunStore
 from .util import atomic_write_json, now_iso, read_json, resolve_within, safe_segment
@@ -15,27 +16,20 @@ FEEDBACK_KINDS = ("false_positive", "false_negative", "other")
 PRIORITIES = ("high", "medium", "low")
 
 
-def norm_verdict(value: Any) -> str:
-    text = str(value or "").strip().upper()
-    if text in ("NG", "BAD", "DEFECT", "不良", "缺陷"):
-        return "NG"
-    return "OK"
-
-
 def _sample_result(record: RunRecord | None, sample: str) -> dict[str, Any] | None:
     if record is None or not sample:
         return None
-    wanted = str(sample).replace("\\", "/")
-    base = Path(wanted).name
+    wanted = sample_path(sample)
+    matches = match_labels(record.results, {wanted: wanted})
     for item in record.results:
-        rel = str(item.get("file", "")).replace("\\", "/")
-        if rel == wanted or Path(rel).name == base:
+        rel = sample_path(item["file"])
+        if rel in matches:
             return {
                 "run_id": record.id,
                 "status": record.status,
                 "solution_id": record.solution_id,
                 "solution_version": record.solution_version,
-                "verdict": str(item.get("verdict", "OK")),
+                "verdict": norm_verdict(item.get("verdict")),
                 "score": item.get("score"),
                 "defect_count": len(item.get("defects") or []),
                 "file": rel,
@@ -310,13 +304,13 @@ class FeedbackStore:
         wanted: dict[str, str] = {}
         for r in regs:
             sample = str(r.get("sample") or "")
-            wanted[sample] = norm_verdict(r.get("expected_verdict"))
-            wanted[Path(sample).name] = norm_verdict(r.get("expected_verdict"))
+            wanted[sample_path(sample)] = norm_verdict(r.get("expected_verdict"))
+        matched_labels = match_labels(record.results, wanted)
         tp = fp = tn = fn = matched = 0
         mismatches: list[dict[str, Any]] = []
         for item in record.results:
             rel = str(item.get("file", "")).replace("\\", "/")
-            truth = wanted.get(rel) or wanted.get(Path(rel).name)
+            truth = matched_labels.get(sample_path(rel))
             if truth is None:
                 continue
             matched += 1

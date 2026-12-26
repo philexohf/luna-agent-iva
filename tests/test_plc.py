@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pytest
 import socket
 import struct
 import threading
@@ -137,8 +138,10 @@ def test_modbus_frames_and_adapter_against_local_server():
     assert plc.read_signal("cycle_count") == 12
     state = plc.capture_state()
     plc.set_signal("reject", False)
-    plc.restore_state(state)
-    assert plc.read_signal("reject") is True
+    assert state == {"signals": {}}
+    plc.restore_state({"signals": {"reject": True, "cycle_count": 99}})
+    assert plc.read_signal("reject") is False
+    assert plc.read_signal("cycle_count") == 12
     plc.disconnect()
     stop.set()
     th.join(timeout=2)
@@ -247,3 +250,76 @@ def test_plc_tools_and_server_routes(tmp_path):
     assert data["ok"] is True and data["cycles"][0]["verdict"] == "OK"
     assert client.get(f"/api/projects/{pid}/cycles").json()["cycles"]
     assert client.get(f"/api/cycles/{data['cycles'][0]['cycle_id']}").json()["cycle"]["verdict"] == "OK"
+
+
+def test_modbus_trigger_requires_rearm(monkeypatch):
+    plc = ModbusTcpPLCAdapter("test")
+    levels = iter([True, True, False, True])
+    monkeypatch.setattr(plc, "read_signal", lambda key: next(levels))
+    assert plc.wait_trigger()
+    assert plc.wait_trigger()
+    assert list(levels) == []
+
+    def disconnected(key):
+        raise PLCError("offline")
+
+    monkeypatch.setattr(plc, "read_signal", disconnected)
+    with pytest.raises(PLCError, match="offline"):
+        plc.wait_trigger()
+
+
+def test_modbus_restore_allowlist(monkeypatch):
+    plc = ModbusTcpPLCAdapter("test", settings={
+        "registers": {"gain": 1, "reject": 2}, "restore_registers": ["gain"],
+    })
+    writes = {}
+    monkeypatch.setattr(plc, "read_signal", lambda key: 13)
+    monkeypatch.setattr(plc, "set_signal", writes.__setitem__)
+    state = plc.capture_state()
+    assert state == {"signals": {"gain": 13}}
+    state["signals"]["reject"] = 1
+    plc.restore_state(state)
+    assert writes == {"gain": 13}
+
+
+@pytest.mark.parametrize("fault", [None, "empty", "missing", "unknown", "cancelled", "wrong_file", "reject"])
+def test_publish_only_complete_results(tmp_path, monkeypatch, fault):
+    _, _, vision, trigger, p = _setup(tmp_path)
+    plc = trigger._adapter("sim-plc-01")
+    writes = []
+    get_run = vision.get_run
+    set_signal = plc.set_signal
+
+    def inspect(run_id, **kwargs):
+        run = get_run(run_id, **kwargs)
+        if fault == "empty":
+            run.results.clear()
+        elif fault == "missing":
+            run.results[0].pop("verdict")
+        elif fault == "unknown":
+            run.results[0]["verdict"] = "UNKNOWN"
+        elif fault == "cancelled":
+            run.status = "cancelled"
+        elif fault == "wrong_file":
+            run.results[0]["file"] = "other.jpg"
+        return run
+
+    def write(key, value):
+        writes.append((key, value))
+        if fault == "reject" and key == "reject":
+            raise PLCError("offline")
+        return set_signal(key, value)
+
+    monkeypatch.setattr(vision, "get_run", inspect)
+    monkeypatch.setattr(plc, "set_signal", write)
+    kwargs = dict(project_id=p.id, camera_id="sim-camera-01", plc_id="sim-plc-01",
+                  model_id="builtin-anomaly-v1")
+    if fault:
+        with pytest.raises(TriggerError):
+            trigger.run_cycle(**kwargs)
+        assert ("result_ready", True) not in writes
+        assert trigger.list_cycles(p.id)[0]["status"] == "failed"
+    else:
+        trigger.run_cycle(**kwargs)
+        assert writes.index(("result_ready", False)) < writes.index(("reject", False))
+        assert writes.index(("reject", False)) < writes.index(("result_ready", True))

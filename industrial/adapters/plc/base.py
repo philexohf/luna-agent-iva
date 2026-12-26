@@ -22,6 +22,7 @@ class PLCAdapter(ABC):
     def __init__(self, plc_id: str, name: str = "", settings: dict[str, Any] | None = None):
         self.plc_id = plc_id
         self.name = name or plc_id
+        self._trigger_high = False
         self.settings = dict(settings or {})
         self.connected = False
 
@@ -63,11 +64,11 @@ class PLCAdapter(ABC):
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 return False
-            try:
-                if bool(self.read_signal("trigger")):
-                    return True
-            except Exception:  # noqa: BLE001
-                pass
+            high = bool(self.read_signal("trigger"))
+            rising = high and not self._trigger_high
+            self._trigger_high = high
+            if rising:
+                return True
             if time.monotonic() >= deadline:
                 return False
             time.sleep(min(0.05, max(0.005, timeout / 20)))

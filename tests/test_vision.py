@@ -102,3 +102,30 @@ def test_normalize_params_defaults():
     assert normalize_params({"min_area": 5})["min_area"] == 5
     with pytest.raises(VisionError):
         normalize_params({"dark_threshold": 250, "bright_threshold": 200})
+
+
+def test_feedback_filename_collision():
+    from types import SimpleNamespace
+    from luna_industrial.industrial.feedback import _sample_result
+    from luna_industrial.industrial.evaluation import match_labels
+
+    rows = [{"file": "a/1.jpg", "verdict": "OK"}, {"file": "b/1.jpg", "verdict": "NG"}]
+    run = SimpleNamespace(results=rows, id="r", status="succeeded", solution_id=None,
+                          solution_version=None, started_at="")
+    assert _sample_result(run, "b/1.jpg")["verdict"] == "NG"
+    assert _sample_result(run, "1.jpg") is None
+    assert _sample_result(run, "c/1.jpg") is None
+    assert match_labels(rows, {"1.jpg": "NG"}) == {}
+    assert match_labels(rows, {"b/1.jpg": "NG"}) == {"b/1.jpg": "NG"}
+
+
+def test_invalid_truth_is_not_ok(tmp_path):
+    import pytest
+    from luna_industrial.industrial.vision.runner import VisionError
+
+    _, p, _, runner, ws = _setup(tmp_path)
+    rid = runner.run(model_id="builtin-anomaly-v1", images=["ok.png"], project_id=p.id)
+    for value in ("UNKNOWN", None, "", "typo"):
+        (ws / "truth.json").write_text(json.dumps({"ok.png": value}), encoding="utf-8")
+        with pytest.raises(VisionError):
+            runner.metrics(rid, truth_path="truth.json")
