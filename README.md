@@ -107,6 +107,8 @@ with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False)
 
 ## 接入模型与设备
 
+需要查询公开资料时，按 [Luna Search MCP 接入指南](luna-search-mcp/README.md) 启动本地搜索服务，在工作台「MCP」中选择「添加联网搜索」。该服务使用独立的 Tavily 密钥，与对话模型配置分开。
+
 | 能力 | 配置与依赖 |
 | --- | --- |
 | 内置视觉检测 | `builtin-anomaly-v1` 适合样图试跑和流程验证，无需下载权重。 |

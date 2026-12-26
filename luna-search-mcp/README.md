@@ -1,0 +1,56 @@
+# Luna Search MCP
+
+独立的本地搜索服务，使用 Tavily [Search](https://docs.tavily.com/documentation/api-reference/endpoint/search) 和 [Extract](https://docs.tavily.com/documentation/api-reference/endpoint/extract)。IVA 仅在收到用户批准后调用对应工具。查询词和公开网址会提交给 Tavily，可能消耗账户额度。
+
+## 启动
+
+在仓库根目录使用 Python 3.10+。已安装 IVA 完整开发依赖的环境通常可以直接运行。独立部署时先执行：
+
+```bash
+python -m pip install -r luna-search-mcp/requirements.txt
+```
+
+用单独的 PowerShell 窗口启动。下面的输入不会把密钥写进命令历史。按 Ctrl+C 结束服务。
+
+```powershell
+$env:TAVILY_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Tavily API Key' -AsSecureString)).Password
+try {
+    python luna-search-mcp/server.py
+} finally {
+    Remove-Item Env:TAVILY_API_KEY -ErrorAction SilentlyContinue
+}
+```
+
+在另一个终端按 [IVA 快速开始](../README.md#快速开始) 启动工作台。已有服务请重启后刷新页面。首次使用新界面需重新构建 React 前端。
+
+## 连接 IVA
+
+1. 进入工作台的「MCP」，选择「添加联网搜索」。保持默认值并保存。
+2. 点击测试连接，预期发现两个工具。连接测试不请求 Tavily，不验证上游密钥。
+3. 对露娜说“搜索 OpenCV 官方文档中关于相机标定的说明，阅读原文后列出来源”。检查每次审批显示的查询词或网址。测试真实搜索会使用 Tavily 额度。
+
+| 配置项 | 默认值 |
+| --- | --- |
+| ID 和名称 | 均为 `luna_search` |
+| URL | `http://127.0.0.1:8765/mcp` |
+| 传输 | `streamable_http` |
+| 允许的工具 | `web_search,web_read` |
+| token_ref | 默认留空，不能填 Tavily 密钥 |
+
+默认组合使用 IVA 内置的本地 JSON 客户端，无需安装 Python MCP SDK。其他 MCP 服务仍使用官方 SDK。服务实现无状态 Streamable HTTP 的 JSON 响应模式，协议版本 `2025-06-18`，支持初始化、ping、工具发现与调用。无 SSE 推送。
+
+## 工具与数据边界
+
+| 工具 | 参数 | 返回 |
+| --- | --- | --- |
+| `web_search` | `query` 为 1–400 字符，`max_results` 为 1–10，默认 5 | 按来源 URL 去重的标题、URL 和摘要 |
+| `web_read` | `url` 为单个公开 HTTP(S) 地址，`max_chars` 为 100–20000，默认 8000 | URL、Markdown 正文和 `truncated` 截断标记 |
+
+- 默认只监听本机。共享计算机上建议在搜索服务和 IVA 两个进程中设置相同的独立随机令牌 `LUNA_SEARCH_TOKEN`，在工作台填写 `env:LUNA_SEARCH_TOKEN`。本地服务不执行 IVA 的审批流程，无令牌时其他本机进程也能调用。
+- 服务仅向 Tavily 发出上游请求。地址过滤会拒绝显式私网 IP、常见内网后缀、用户凭据和部分敏感查询参数，不能识别所有私密域名和商业秘密。不要提交客户信息、图纸、内部地址、带签名链接或密钥。查询内容和结果还可能进入 IVA 的会话、审计和对话模型上下文。
+- 未设置密钥时可测试工具发现，实际调用会提示配置 `TAVILY_API_KEY`。401 时区分本地令牌与上游密钥，429 时检查额度和频率。默认本地客户端不自动重试计费调用。
+- 如果先启动了 IVA，搜索服务随后才上线，请在 MCP 面板重新测试连接以刷新工具列表。
+
+## 离线回归
+
+在安装 IVA 开发依赖的环境中运行 `python -m pytest -q tests/test_search_mcp.py`。测试使用临时本机端口和模拟上游响应，不需要真实密钥。

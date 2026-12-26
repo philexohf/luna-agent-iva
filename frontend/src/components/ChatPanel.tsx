@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Button, Input, Modal, Tag, message } from 'antd'
 import { useChatStore } from '../store/chat'
 import { useChatStream } from '../hooks/useChatStream'
@@ -55,6 +55,29 @@ export function ChatPanel({
   const [modelMenuOpen, setModelMenuOpen] = useState(false)
   const [llmSettings, setLlmSettings] = useState<LlmSettings | null>(null)
   const fileRef = useRef<HTMLInputElement | null>(null)
+  const chatRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+  const followLatest = useRef(true)
+
+  // History replacement can leave the new conversation at the same height.
+  useLayoutEffect(() => {
+    followLatest.current = true
+    const chat = chatRef.current
+    if (chat) chat.scrollTop = chat.scrollHeight
+  }, [entries[0]?.id])
+
+  useLayoutEffect(() => {
+    const chat = chatRef.current
+    const content = contentRef.current
+    if (!chat || !content) return
+    // Track layout changes, including streamed Markdown, images and composer resizing.
+    const observer = new ResizeObserver(() => {
+      if (followLatest.current) chat.scrollTop = chat.scrollHeight
+    })
+    observer.observe(chat)
+    observer.observe(content)
+    return () => observer.disconnect()
+  }, [])
   const { send, stop, pendingConfirm, resolveConfirm, pendingAsk, resolveAsk } = useChatStream({ onUnauthorized })
 
   const confirmInfo = useMemo(() => (pendingConfirm ? parseDetail(pendingConfirm.detail) : {}), [pendingConfirm])
@@ -96,6 +119,7 @@ export function ChatPanel({
   const submit = () => {
     const value = text.trim()
     if ((!value && images.length === 0) || busy) return
+    followLatest.current = true
     const sendingImages = images
     setText('')
     setImages([])
@@ -195,7 +219,14 @@ export function ChatPanel({
         </div>
       )}
 
-      <div className="chat-body">
+      <div
+        className="chat-body"
+        ref={chatRef}
+        onScroll={({ currentTarget: chat }) => {
+          followLatest.current = chat.scrollHeight - chat.clientHeight - chat.scrollTop <= 24
+        }}
+      >
+        <div className="chat-content" ref={contentRef}>
         {entries.length === 0 && (
           <div className="chat-hero">
             <img src="/luna-logo.webp" className="hero-mark-img" alt="露娜" />
@@ -258,6 +289,7 @@ export function ChatPanel({
             </div>
           )
         })}
+        </div>
       </div>
 
       <div className="composer-wrap">

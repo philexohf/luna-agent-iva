@@ -44,6 +44,15 @@ function toast(msg, kind = "info") {
   setTimeout(() => el.remove(), 4000);
 }
 
+const messages = $("messages");
+let followLatest = true;
+messages.addEventListener("scroll", () => {
+  followLatest = messages.scrollHeight - messages.clientHeight - messages.scrollTop <= 24;
+});
+new MutationObserver(() => {
+  if (followLatest) messages.scrollTop = messages.scrollHeight;
+}).observe(messages, { childList: true, subtree: true, characterData: true });
+
 function renderMessage(role, text, extraClass = "") {
   const wrap = document.createElement("div");
   wrap.className = `msg ${role} ${extraClass}`.trim();
@@ -55,8 +64,8 @@ function renderMessage(role, text, extraClass = "") {
   body.textContent = text;
   wrap.appendChild(roleEl);
   wrap.appendChild(body);
-  $("messages").appendChild(wrap);
-  $("messages").scrollTop = $("messages").scrollHeight;
+  if (role === "user") followLatest = true;
+  messages.appendChild(wrap);
   return body;
 }
 
@@ -259,7 +268,8 @@ async function switchProject(pid) {
   try {
     const data = await api("/api/projects/switch", { method: "POST", body: JSON.stringify({ project_id: pid }) });
     state.currentProjectId = pid;
-    $("messages").innerHTML = "";
+    followLatest = true;
+    messages.innerHTML = "";
     state.currentSolutionId = null;
     toast(`已切换到 ${data.project.name}`);
     await refreshAll();

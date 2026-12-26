@@ -28,6 +28,10 @@ class MCPUnavailableError(MCPError):
     pass
 
 
+class MCPToolError(MCPError):
+    """Remote tool reported a failure. Replaying it may incur another charge."""
+
+
 @dataclass
 class MCPServer:
     id: str
@@ -54,6 +58,58 @@ class MCPServer:
             allow=list(data["allow"]) if isinstance(data.get("allow"), list) else None,
             risk_default=str(data.get("risk_default", "ask")),
         )
+
+
+class LocalSearchClient:
+    """JSON-only Streamable HTTP client for the bundled loopback service."""
+
+    URL = "http://127.0.0.1:8765/mcp"
+
+    @staticmethod
+    def matches(server: MCPServer) -> bool:
+        return (server.id == "luna_search" and server.transport == "streamable_http"
+                and server.url == LocalSearchClient.URL)
+
+    def __init__(self, server: MCPServer, token: str):
+        self.url = server.url
+        self.headers = {"Accept": "application/json, text/event-stream"}
+        if token:
+            self.headers["Authorization"] = f"Bearer {token}"
+
+    def _request(self, method: str, params: dict) -> dict:
+        import httpx
+
+        with httpx.Client(headers=self.headers, trust_env=False, timeout=20) as client:
+            def rpc(name: str, args: dict, request_id: int | None = None) -> dict:
+                message = {"jsonrpc": "2.0", "method": name, "params": args}
+                if request_id is not None:
+                    message["id"] = request_id
+                response = client.post(self.url, json=message)
+                response.raise_for_status()
+                if request_id is None:
+                    return {}
+                body = response.json()
+                if body.get("id") != request_id or not isinstance(body.get("result"), dict):
+                    raise MCPToolError("Invalid Luna Search MCP response")
+                return body["result"]
+
+            version = "2025-06-18"
+            info = rpc("initialize", {"protocolVersion": version, "capabilities": {},
+                                      "clientInfo": {"name": "luna-iva", "version": "0.1.0"}}, 1)
+            if info.get("protocolVersion") != version or info.get("serverInfo", {}).get("name") != "luna-search-mcp":
+                raise MCPUnavailableError("Expected Luna Search MCP")
+            client.headers["MCP-Protocol-Version"] = version
+            rpc("notifications/initialized", {})
+            return rpc(method, params, 2)
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        return self._request("tools/list", {})["tools"]
+
+    def call_tool(self, name: str, args: dict) -> dict:
+        result = self._request("tools/call", {"name": name, "arguments": args})
+        if result.get("isError"):
+            raise MCPToolError(result["content"][0]["text"])
+        return result["structuredContent"]
 
 
 class OfficialMCPClient:
@@ -120,6 +176,8 @@ class OfficialMCPClient:
 
 
 def _normalize_call_result(result: Any) -> Any:
+    if getattr(result, "isError", False):
+        raise MCPToolError(" ".join(getattr(item, "text", "") for item in result.content) or "MCP tool failed")
     if isinstance(result, (str, int, float, bool, dict, list)) or result is None:
         return result
     structured = getattr(result, "structuredContent", None)
@@ -271,6 +329,8 @@ class MCPManager:
             return cached[1]
         if self._client_factory is not None:
             client = self._client_factory(server, token)
+        elif LocalSearchClient.matches(server):
+            client = LocalSearchClient(server, token)
         else:
             client = OfficialMCPClient(server, token=token)
         self._clients[server.id] = (fingerprint, client)
@@ -355,12 +415,14 @@ class MCPManager:
             raise MCPError(f"MCP 服务器已停用: {server_id}")
         if self._circuit_is_open(server_id):
             raise MCPError(f"MCP 服务熔断中（{server_id}），请稍后重试或测试连接")
-        attempts = self.max_retries + 1
+        attempts = 1 if LocalSearchClient.matches(server) else self.max_retries + 1
         last_exc: Exception | None = None
         for attempt in range(attempts):
             client = self._client(server)
             try:
                 value = client.call_tool(tool_name, dict(args or {}))
+            except MCPToolError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 if attempt + 1 < attempts:
@@ -388,6 +450,8 @@ class MCPManager:
                 continue
             server_key = _TOOL_NAME_RE.sub("_", server.name).strip("_") or server.id
             tools = self._tools_cache.get(server.id)
+            if tools is None and LocalSearchClient.matches(server) and self.is_available(server.id):
+                tools = self._tools_cache.get(server.id)
             if tools is None:
                 continue
             for spec in self.allowed_tool_names(server, tools):

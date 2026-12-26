@@ -104,6 +104,15 @@ export function McpTab({ onUnauthorized }: { onUnauthorized: () => void }) {
       <div className="panel-head">
         <h2 style={{ margin: 0 }}>MCP 服务器</h2>
         <div style={{ display: 'flex', gap: 6 }}>
+          {!servers.some((s) => s.id === 'luna_search') && (
+            <Button size="small" onClick={() => {
+              setForm({
+                id: 'luna_search', name: 'luna_search', url: 'http://127.0.0.1:8765/mcp',
+                transport: 'streamable_http', token_ref: '', allow: 'web_search,web_read', enabled: true,
+              })
+              setEditOpen(true)
+            }}>添加联网搜索</Button>
+          )}
           <Button size="small" type="primary" onClick={() => openEdit()}>添加</Button>
         </div>
       </div>
@@ -142,6 +151,9 @@ export function McpTab({ onUnauthorized }: { onUnauthorized: () => void }) {
       </div>
 
       <Modal open={editOpen} title="MCP 服务器配置" onOk={() => void save()} onCancel={() => setEditOpen(false)} width={560}>
+        {form.id === 'luna_search' && (
+          <p>请先在 IVA 所在主机启动 luna-search-mcp/server.py。查询词和网页地址将发往 Tavily。请在搜索服务环境中配置 TAVILY_API_KEY，不要填入此表单。</p>
+        )}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <label className="muted">服务器 ID</label>
           <Input value={form.id} onChange={(e) => setForm({ ...form, id: e.target.value })} placeholder="cloud" />
