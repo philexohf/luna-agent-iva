@@ -1,6 +1,12 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { endpoints, streamChat } from '../api/endpoints'
 import { useChatStore } from '../store/chat'
+
+let activeReset: (() => void) | null = null
+
+export function resetActiveChat() {
+  activeReset?.()
+}
 
 export interface PendingConfirm {
   id: string
@@ -82,7 +88,7 @@ export function useChatStream(options?: { onUnauthorized?: () => void }) {
       } catch (e) {
         const err = e as Error & { status?: number }
         if (err.name === 'AbortError') {
-          store.addNote('已停止本轮对话', 'info')
+          if (useChatStore.getState().busy) store.addNote('已停止手动对话', 'info')
         } else if (err.status === 401) {
           store.addNote('未认证或 token 已失效，请重新登录', 'error')
           options?.onUnauthorized?.()
@@ -100,6 +106,21 @@ export function useChatStream(options?: { onUnauthorized?: () => void }) {
   const stop = useCallback(() => {
     abortRef.current?.abort()
   }, [])
+
+  const resetChat = useCallback(() => {
+    abortRef.current?.abort()
+    abortRef.current = null
+    setPendingConfirm(null)
+    setPendingAsk(null)
+    useChatStore.getState().reset()
+  }, [])
+
+  useEffect(() => {
+    activeReset = resetChat
+    return () => {
+      if (activeReset === resetChat) activeReset = null
+    }
+  }, [resetChat])
 
   const resolveConfirm = useCallback(
     async (approved: boolean) => {

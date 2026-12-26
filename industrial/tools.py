@@ -1586,7 +1586,7 @@ def make_tools(
             },
             handler=_safe(camera_capture),
             cost_hint=_CHEAP,
-            approval_tier=ApprovalTier.ASK,
+            approval_tier=ApprovalTier.ALLOW,
             check_fn=lambda: acquisition_service is not None,
         ),
         Tool(

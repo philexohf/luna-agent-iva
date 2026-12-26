@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Input, Modal, Popconfirm, Tag, message } from 'antd'
 import { endpoints } from '../api/endpoints'
 import type { Project } from '../api/types'
+import { resetActiveChat } from '../hooks/useChatStream'
 import { useChatStore } from '../store/chat'
 
 interface Props {
@@ -79,6 +80,7 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
       setNewName('')
       message.success(`已创建项目 ${data.project.name}`)
       onRefresh()
+      resetActiveChat()
       await endpoints.switchProject(data.project.id)
       useChatStore.getState().reset()
       onRefresh()
@@ -91,6 +93,7 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
 
   const switchProject = async (pid: string) => {
     try {
+      resetActiveChat()
       await endpoints.switchProject(pid)
       useChatStore.getState().reset()
       onRefresh()
@@ -147,7 +150,10 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
   const deleteProject = async (pid: string) => {
     try {
       await endpoints.deleteProject(pid)
-      if (pid === currentProjectId) useChatStore.getState().reset()
+      if (pid === currentProjectId) {
+        resetActiveChat()
+        useChatStore.getState().reset()
+      }
       message.success('项目已删除')
       onRefresh()
     } catch (e) {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import queue
@@ -1619,7 +1620,7 @@ def build_app(
         def put(kind: str, payload: Any) -> None:
             merged.put((kind, payload))
 
-        def event_stream():
+        async def event_stream():
             def thread_setup() -> None:
                 broker.bind(owner, put)
 
@@ -1637,9 +1638,12 @@ def build_app(
             threading.Thread(target=pump, daemon=True, name="industrial-agent-stream").start()
             try:
                 while True:
+                    if await request.is_disconnected():
+                        break
                     try:
-                        kind, payload = merged.get(timeout=0.1)
+                        kind, payload = merged.get_nowait()
                     except queue.Empty:
+                        await asyncio.sleep(0.1)
                         continue
                     if kind == "__end__":
                         break
