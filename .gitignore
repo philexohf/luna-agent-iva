@@ -7,6 +7,7 @@ data/
 logs/
 docs/
 api_key.json
+api_key_tavily.json
 .env
 .env.*
 .venv/

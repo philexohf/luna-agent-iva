@@ -24,6 +24,7 @@ spec.loader.exec_module(search)
 
 @pytest.fixture
 def service(monkeypatch, tmp_path):
+    monkeypatch.setattr(search, "KEY_FILE", tmp_path / "api_key_tavily.json")
     monkeypatch.setenv("TAVILY_API_KEY", "test-secret")
     monkeypatch.setenv("LUNA_SEARCH_TOKEN", "local-test")
     calls = []
@@ -107,6 +108,16 @@ def test_search_errors_are_not_success(service, monkeypatch):
                                  "https://example.com/doc?access_token=private"])
 def test_private_url_rejected(url):
     assert not search.public_url(url)
+
+
+def test_file_key_and_environment_override(monkeypatch, tmp_path):
+    path = tmp_path / "api_key_tavily.json"
+    monkeypatch.setattr(search, "KEY_FILE", path)
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    path.write_text('{"keys":{"tavily":"file-test"}}', encoding="utf-8")
+    assert search.load_api_key() == "file-test"
+    monkeypatch.setenv("TAVILY_API_KEY", "override-test")
+    assert search.load_api_key() == "override-test"
 
 
 def test_search_auth_and_origin(monkeypatch):

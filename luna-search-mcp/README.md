@@ -10,15 +10,10 @@
 python -m pip install -r luna-search-mcp/requirements.txt
 ```
 
-用单独的 PowerShell 窗口启动。下面的输入不会把密钥写进命令历史。按 Ctrl+C 结束服务。
+用单独的 PowerShell 窗口启动。优先读取环境变量 `TAVILY_API_KEY`，其次读取仓库根目录与 `api_key.json` 同级的 `api_key_tavily.json`，格式为 `{"keys":{"tavily":"YOUR_KEY"}}`。文件为明文，已加入 Git 忽略规则。两者均未配置时，交互终端会提示隐藏输入。按 Ctrl+C 结束服务。
 
 ```powershell
-$env:TAVILY_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Tavily API Key' -AsSecureString)).Password
-try {
-    python luna-search-mcp/server.py
-} finally {
-    Remove-Item Env:TAVILY_API_KEY -ErrorAction SilentlyContinue
-}
+python luna-search-mcp/server.py
 ```
 
 在另一个终端按 [IVA 快速开始](../README.md#快速开始) 启动工作台。已有服务请重启后刷新页面。首次使用新界面需重新构建 React 前端。

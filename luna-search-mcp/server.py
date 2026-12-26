@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 import secrets
+from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 import httpx
@@ -12,6 +13,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 VERSION = "2025-06-18"
+KEY_FILE = Path(__file__).resolve().parents[1] / "api_key_tavily.json"
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
 
@@ -68,8 +70,21 @@ def public_url(value: str) -> str:
         return ""
 
 
-async def tavily(endpoint: str, payload: dict) -> list:
+def load_api_key() -> str:
     key = os.getenv("TAVILY_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        value = json.loads(KEY_FILE.read_text(encoding="utf-8-sig"))["keys"]["tavily"]
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError, KeyError, TypeError):
+        raise SearchError("Check api_key_tavily.json (keys.tavily).") from None
+    return value.strip() if isinstance(value, str) else ""
+
+
+async def tavily(endpoint: str, payload: dict) -> list:
+    key = load_api_key()
     if not key:
         raise SearchError("Set TAVILY_API_KEY on the search server.")
     async with httpx.AsyncClient(timeout=12, trust_env=False) as client:
@@ -165,6 +180,11 @@ async def mcp(request: Request):
 
 
 if __name__ == "__main__":
+    import getpass
+    import sys
+
     import uvicorn
 
+    if sys.stdin is not None and sys.stdin.isatty() and not load_api_key():
+        os.environ["TAVILY_API_KEY"] = getpass.getpass("Tavily API key (Enter for discovery only): ").strip()
     uvicorn.run(app, host="127.0.0.1", port=8765)
