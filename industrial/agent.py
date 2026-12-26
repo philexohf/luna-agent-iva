@@ -305,7 +305,7 @@ class IndustrialAgent(AgentCore):
         try:
             base = _PROMPT_PATH.read_text(encoding="utf-8").strip()
         except OSError:
-            base = "你是工业视觉检测智能体，依据执行记录工作，不编造结果。"
+            base = "你是露娜工业智能体，依据执行记录工作，不编造结果。"
         parts = [base, "", "## 当前项目"]
         if self.current_project_id:
             try:
