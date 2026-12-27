@@ -1,0 +1,158 @@
+"""Bounded parameter trials with frozen labels and explicit promotion."""
+
+from datetime import datetime
+
+from .evaluation import build_snapshot, norm_verdict, save_snapshot, verify_snapshot
+from .feedback import FeedbackStore
+from .samples import publish_once
+from .util import canonical_json, file_sha256, read_json, safe_segment, stable_hash
+from .vision.runner import MAX_IMAGES_PER_RUN, ULTRALYTICS_FRAMEWORKS, normalize_params
+
+
+def candidates(base, framework, patches=None):
+    if patches is None:
+        if framework in ULTRALYTICS_FRAMEWORKS:
+            patches = [{k: round(min(1, max(0.01, base[k] + delta)), 6)}
+                       for k in ("conf", "iou") for delta in (-0.1, 0.1)]
+        else:
+            patches = [{"min_area": max(1, base["min_area"] // 2)}, {"min_area": base["min_area"] * 2}]
+            for key in ("dark_threshold", "bright_threshold"):
+                for delta in (-15, 15):
+                    value = {key: min(255, max(0, base[key] + delta))}
+                    merged = {**base, **value}
+                    if merged["dark_threshold"] < merged["bright_threshold"]:
+                        patches.append(value)
+    if not isinstance(patches, list) or not 1 <= len(patches) <= 8:
+        raise ValueError("请提供 1 至 8 组候选参数")
+    result = [base]
+    for patch in patches:
+        if not isinstance(patch, dict):
+            raise ValueError("候选参数必须为对象")
+        params = normalize_params({**base, **patch}, framework)
+        if params not in result:
+            result.append(params)
+    if len(result) == 1:
+        raise ValueError("候选参数与基线完全相同")
+    return result
+
+
+class Experiments:
+    def __init__(self, solutions, vision, user_id):
+        self.solutions, self.vision, self.uid = solutions, vision, user_id
+        self.feedback = FeedbackStore(vision.projects, vision.runs)
+
+    def _root(self, sid):
+        return self.solutions.solution_dir(sid, user_id=self.uid) / "experiments"
+
+    def _inputs(self, sid):
+        sol = self.solutions.get(sid, user_id=self.uid)
+        ver = self.solutions.get_version(sid, sol.version, user_id=self.uid)
+        if stable_hash(ver.spec) != ver.spec_hash:
+            raise ValueError("方案版本校验失败")
+        config = ver.spec.get("model")
+        model_id = config.get("id") if isinstance(config, dict) else None
+        if not isinstance(model_id, str) or not model_id:
+            raise ValueError("请先配置方案模型")
+        model = self.vision.registry.get(model_id)
+        if not model.available() or model.framework not in ULTRALYTICS_FRAMEWORKS | {"builtin"}:
+            raise ValueError("实验需要可用的内置或 YOLO 模型")
+        entries = self.feedback.list_regression(sol.project_id, user_id=self.uid)
+        if not 1 <= len(entries) <= MAX_IMAGES_PER_RUN:
+            raise ValueError(f"回归集需要 1 至 {MAX_IMAGES_PER_RUN} 个样本")
+        labels, bindings = {}, {}
+        for entry in entries:
+            name = entry.get("sample")
+            if not isinstance(name, str) or not name or name in labels or not entry.get("sha256"):
+                raise ValueError("回归路径无效、重复或未绑定哈希，请重新标注")
+            path = self.vision.projects.workspace_file(sol.project_id, name, owner=self.uid)
+            if not path.is_file() or file_sha256(path) != entry["sha256"]:
+                raise ValueError(f"回归样本已变化或缺失：{name}")
+            labels[name] = norm_verdict(entry.get("expected_verdict"))
+            bindings[name] = entry["sha256"]
+        context = dict(solution_id=sid, project_id=sol.project_id, version=sol.version,
+                       spec_hash=ver.spec_hash, model_id=model_id, model_hash=model.model_hash(),
+                       truth_hash=stable_hash([labels, bindings]), size=len(labels))
+        base = normalize_params(ver.spec.get("params"), model.framework)
+        return context, labels, bindings, base, model.framework
+
+    def submit(self, jobs, sid, patches=None, *, expected_version=None):
+        context, labels, bindings, base, framework = self._inputs(sid)
+        if expected_version is not None and expected_version != context["version"]:
+            raise ValueError("方案版本已变化，请刷新后再开始实验")
+        params = candidates(base, framework, patches)
+        return jobs.submit(lambda job: self._execute(job, context, labels, bindings, params),
+                           owner=self.uid, kind="experiment",
+                           metadata={**context, "trials": len(params)})
+
+    def _score(self, context, rid, labels, bindings, params):
+        run = self.vision.get_run(rid, user_id=self.uid)
+        if (run.project_id != context["project_id"] or run.model_id != context["model_id"]
+                or run.model_hash != context["model_hash"] or run.params != params
+                or sorted(labels) != [item["file"] for item in run.input_manifest]):
+            raise ValueError("实验模型、参数或输入已变化")
+        snapshot = build_snapshot(run, labels, "regression", bindings=bindings)
+        if snapshot["metrics"]["matched"] != len(labels):
+            raise ValueError("回归样本未完全匹配，实验无效")
+        return run, snapshot
+
+    def _execute(self, job, context, labels, bindings, params):
+        sid = context["solution_id"]
+        rows = []
+        for index, trial in enumerate(params):
+            if job.cancel_event.is_set():
+                raise ValueError("实验已取消")
+            job.update(index / len(params), f"参数试跑 {index + 1}/{len(params)}")
+            rid = self.vision.run(project_id=context["project_id"], user_id=self.uid,
+                                  model_id=context["model_id"], images=sorted(labels), params=trial,
+                                  solution_id=sid if index == 0 else None, device="auto",
+                                  solution_version=context["version"] if index == 0 else None,
+                                  cancel_event=job.cancel_event)
+            run, snapshot = self._score(context, rid, labels, bindings, trial)
+            save_snapshot(self.vision.projects, run, self.uid, snapshot)
+            rows.append(dict(index=index, params=trial, run_id=rid, evaluation_id=snapshot["id"],
+                             changes={k: v for k, v in trial.items() if params[0][k] != v},
+                             **{k: snapshot["metrics"][k] for k in ("fn", "fp", "accuracy", "recall", "precision")}))
+        if self._inputs(sid)[0] != context or job.cancel_event.is_set():
+            raise ValueError("实验已取消或输入已变化，请重新实验")
+        baseline = rows[0]
+        rows.sort(key=lambda r: (r["fn"], r["fp"], len(r["changes"]), r["index"]))
+        best = next((r for r in rows if r["fn"] <= baseline["fn"] and r["fp"] <= baseline["fp"]
+                     and r["fn"] + r["fp"] < baseline["fn"] + baseline["fp"]), None)
+        if len(set(labels.values())) < 2:
+            best = None
+            note = "缺少 OK 或 NG 样本，仅展示结果，不推荐采用"
+        else:
+            note = "误检与漏检均未增加，至少一项减少" if best else "无明确改善，保留原方案"
+        body = dict(context=context, rows=rows, recommended=best["index"] if best else None,
+                    note=note, job_id=job.job_id, created_at=datetime.now().astimezone().isoformat())
+        eid = "exp_" + stable_hash(body)
+        publish_once(self._root(sid) / (eid + ".json"), canonical_json(body).encode())
+        return {"experiment_id": eid, "recommended": body["recommended"], "note": note}
+
+    def get(self, sid, eid):
+        path = self._root(sid) / (safe_segment(eid, "experiment_id") + ".json")
+        data = read_json(path)
+        if not data or "exp_" + stable_hash(data) != eid or data["context"]["solution_id"] != sid:
+            raise ValueError("实验不存在或校验失败")
+        return {"id": eid, **data}
+
+    def history(self, sid):
+        paths = sorted(self._root(sid).glob("exp_*.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+        return [self.get(sid, p.stem) for p in paths[:20]]
+
+    def adopt(self, sid, eid):
+        data = self.get(sid, eid)
+        if data["recommended"] is None:
+            raise ValueError("本次实验没有推荐候选")
+        context, labels, bindings, _, _ = self._inputs(sid)
+        if data["context"] != context:
+            raise ValueError("方案、模型或回归集已变化，请重新实验")
+        trials = {r["index"]: r for r in data["rows"]}
+        for row in (trials[0], trials[data["recommended"]]):
+            run, snapshot = self._score(context, row["run_id"], labels, bindings, row["params"])
+            if snapshot["id"] != row["evaluation_id"]:
+                raise ValueError("实验运行结果已变化")
+            verify_snapshot(self.vision.projects, run, self.uid, snapshot)
+        patch = trials[data["recommended"]]["changes"]
+        return self.solutions.apply(sid, {"params": patch}, expected_version=context["version"],
+                                    user_id=self.uid, reason=f"采用实验 {eid} 候选 {data['recommended']}")

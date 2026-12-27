@@ -5,6 +5,7 @@ import type {
   CameraInfo,
   CycleRecord,
   EvaluationRecord,
+  Experiment,
   FeedbackRecord,
   InfoResponse,
   Job,
@@ -368,6 +369,13 @@ export const endpoints = {
   upsertModel: (payload: Record<string, unknown>) =>
     apiPost<{ ok: boolean; model: Record<string, unknown> }>('/api/models', payload),
   deleteModel: (modelId: string) => apiDelete<{ ok: boolean }>(`/api/models/${encodeURIComponent(modelId)}`),
+  experiments: (sid: string) =>
+    api<{ experiments: Experiment[]; active: Job | null }>(`/api/solutions/${sid}/experiments`),
+  startExperiment: (sid: string, version: number, candidates?: unknown[]) =>
+    apiPost<{ job: Job }>(`/api/solutions/${sid}/experiments`, { confirm: true, version, candidates }),
+  adoptExperiment: (sid: string, eid: string) =>
+    apiPost<{ version: SolutionVersion }>(`/api/solutions/${sid}/experiments/${eid}/adopt`, { confirm: true }),
+  experimentJob: (id: string) => api<{ job: Job }>(`/api/jobs/${id}`),
   jobs: (limit = 30) => api<{ jobs: Job[] }>(`/api/jobs?limit=${limit}`),
   cancelJob: (jobId: string) => apiPost<{ ok: boolean; cancelled: boolean; job: Job }>(`/api/jobs/${jobId}/cancel`),
 

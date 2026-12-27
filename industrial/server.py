@@ -49,6 +49,7 @@ from .solution import SolutionStore
 from .util import file_sha256, now_iso, resolve_within, safe_segment
 from .vision.models import VisionModel
 from .evaluation import history as evaluation_history
+from .experiments import Experiments
 from .samples import SampleStore
 from .vision.runner import ULTRALYTICS_FRAMEWORKS, VisionError
 
@@ -1067,6 +1068,49 @@ def build_app(
         return FileResponse(str(target))
 
     # ---------- 后台任务 ----------
+
+    @app.get("/api/solutions/{sid}/experiments")
+    def list_experiments(request: Request, sid: str):
+        uid = _uid(request)
+        ag = _agent_for(uid)
+        try:
+            history = Experiments(solutions, ag.vision, uid).history(sid)
+            active = next((job.to_dict() for job in ag.jobs.list(owner=uid, kind="experiment")
+                           if job.metadata.get("solution_id") == sid and job.status in ("queued", "running")), None)
+            return {"experiments": history, "active": active}
+        except KeyError as exc:
+            raise HTTPException(404, "方案不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/solutions/{sid}/experiments")
+    def start_experiment(request: Request, sid: str, body: dict[str, Any] = Body(...)):
+        if body.get("confirm") is not True:
+            raise HTTPException(400, "批量试跑需要显式确认")
+        uid = _uid(request)
+        ag = _agent_for(uid)
+        try:
+            job = Experiments(solutions, ag.vision, uid).submit(
+                ag.jobs, sid, body.get("candidates"), expected_version=body.get("version")
+            )
+            return {"job": job.to_dict()}
+        except KeyError as exc:
+            raise HTTPException(404, "方案、模型或回归条目不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/solutions/{sid}/experiments/{eid}/adopt")
+    def adopt_experiment(request: Request, sid: str, eid: str, body: dict[str, Any] = Body(...)):
+        if body.get("confirm") is not True:
+            raise HTTPException(400, "采用参数需要显式确认")
+        uid = _uid(request)
+        try:
+            version = Experiments(solutions, _agent_for(uid).vision, uid).adopt(sid, eid)
+            return {"version": version.to_dict()}
+        except KeyError as exc:
+            raise HTTPException(404, "方案或实验依据不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.get("/api/jobs")
     def list_jobs(request: Request, limit: int = Query(20)) -> dict[str, Any]:

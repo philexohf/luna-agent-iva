@@ -1,0 +1,136 @@
+import json
+import threading
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from luna_industrial.industrial.experiments import Experiments, candidates
+from luna_industrial.industrial.server import build_app
+from luna_industrial.industrial.vision.runner import normalize_params
+from _fakes import FakeLLM
+
+
+@pytest.fixture
+def setup(tmp_path):
+    app = build_app(data_dir=tmp_path / "data", llm=FakeLLM([]))
+    ag = app.state.agent
+    p = ag.projects.create("trial")
+    ws = ag.projects.workspace(p.id)
+    for name, level in (("ng", 45), ("ok", 120)):
+        Image.new("RGB", (48, 48), (level,) * 3).save(ws / (name + ".png"))
+        ag.feedback.add_regression(p.id, sample=name + ".png", expected_verdict=name.upper())
+    sol = ag.solutions.create(p.id, "trial", {"model": {"id": "builtin-anomaly-v1"}})
+    with TestClient(app) as client:
+        yield ag, client, sol, ws
+    ag.jobs.shutdown()
+
+
+def test_experiment_flow(setup):
+    ag, client, sol, ws = setup
+    url = f"/api/solutions/{sol.id}/experiments"
+    assert client.post(url, json={}).status_code == 400
+    resp = client.post(url, json={"confirm": True})
+    assert resp.status_code == 200, resp.text
+    job = ag.jobs.wait(resp.json()["job"]["id"], timeout=15)
+    assert job.status == "succeeded", job.error
+    report = client.get(url).json()["experiments"][0]
+    assert report["id"] == job.result["experiment_id"]
+    assert len(report["rows"]) == 7
+    best = report["rows"][0]
+    assert best["index"] == report["recommended"] and best["changes"] == {"dark_threshold": 55}
+    assert best["fp"] == best["fn"] == 0
+    assert ag.vision.get_run(best["run_id"]).solution_id is None
+    assert ag.solutions.get(sol.id).version == 1
+    adopt = url + "/" + report["id"] + "/adopt"
+    assert client.post(adopt, json={}).status_code == 400
+    version = client.post(adopt, json={"confirm": True}).json()["version"]
+    assert version["version"] == 2 and version["spec"]["params"] == best["changes"]
+    assert client.post(adopt, json={"confirm": True}).status_code == 409
+    assert ag.deployment.check(sol.project_id, solution_id=sol.id)["quality_gate"]["status"] == "fail"
+    ag.vision.run(project_id=sol.project_id, solution_id=sol.id, model_id="builtin-anomaly-v1",
+                  images=["ok.png", "ng.png"])
+    assert ag.deployment.check(sol.project_id, solution_id=sol.id)["quality_gate"]["status"] == "pass"
+
+
+@pytest.mark.parametrize("change", ["labels", "image", "snapshot", "version"])
+def test_stale_adoption(setup, change):
+    ag, _, sol, ws = setup
+    service = Experiments(ag.solutions, ag.vision, "default")
+    job = service.submit(ag.jobs, sol.id, [{"dark_threshold": 60}])
+    result = ag.jobs.wait(job.id, timeout=15)
+    assert result.status == "succeeded", result.error
+    eid = result.result["experiment_id"]
+    if change == "labels":
+        ag.feedback.add_regression(sol.project_id, sample="ok.png", expected_verdict="NG")
+    elif change == "image":
+        (ws / "ng.png").write_bytes((ws / "ok.png").read_bytes())
+    elif change == "version":
+        ag.solutions.apply(sol.id, {"params": {"min_area": 10}})
+    else:
+        next((ws.parent / "evaluations").rglob("eval_*.json")).write_text("{}")
+    with pytest.raises(ValueError):
+        service.adopt(sol.id, eid)
+    with pytest.raises(KeyError):
+        Experiments(ag.solutions, ag.vision, "other").history(sol.id)
+
+
+def test_no_gain_and_limits(setup):
+    ag, _, sol, _ = setup
+    service = Experiments(ag.solutions, ag.vision, "default")
+    for patches in ([], [{}], [{"unknown": 1}], [{"min_area": 3}] * 9):
+        with pytest.raises(ValueError):
+            service.submit(ag.jobs, sol.id, patches)
+    job = service.submit(ag.jobs, sol.id, [{"min_area": 8}] * 2)
+    assert ag.jobs.wait(job.id, timeout=15).status == "succeeded"
+    report = service.history(sol.id)[0]
+    assert report["recommended"] is None and len(report["rows"]) == 2
+    with pytest.raises(ValueError):
+        service.adopt(sol.id, report["id"])
+    assert len(candidates(normalize_params({}, "yolo"), "yolo")) == 5
+    tools = {t.name: t for t in ag.tools}
+    assert json.loads(tools["experiment_list"].handler({"solution_id": sol.id}))["experiments"]
+
+
+def test_cancel_never_recommends_partial_result(setup, monkeypatch):
+    ag, _, sol, _ = setup
+    service = Experiments(ag.solutions, ag.vision, "default")
+    entered = threading.Event()
+    original = ag.vision.run
+
+    def delayed(**kwargs):
+        entered.set()
+        kwargs["cancel_event"].wait(5)
+        return original(**kwargs)
+
+    monkeypatch.setattr(ag.vision, "run", delayed)
+    job = service.submit(ag.jobs, sol.id)
+    assert entered.wait(5)
+    ag.jobs.cancel(job.id)
+    assert ag.jobs.wait(job.id, timeout=10).status == "cancelled"
+    assert not service.history(sol.id)
+
+
+@pytest.mark.parametrize("single_class", [True, False])
+def test_no_recommendation_with_incomplete_or_conflicting_evidence(setup, single_class):
+    ag, _, sol, _ = setup
+    service = Experiments(ag.solutions, ag.vision, "default")
+    if single_class:
+        ag.feedback.add_regression(sol.project_id, sample="ok.png", expected_verdict="NG")
+    job = service.submit(ag.jobs, sol.id, [{"dark_threshold": 130}])
+    assert ag.jobs.wait(job.id, timeout=15).status == "succeeded"
+    report = service.history(sol.id)[0]
+    assert report["rows"][0]["fn"] == 0
+    assert report["rows"][0]["fp"] == (0 if single_class else 1)
+    assert report["recommended"] is None
+
+
+def test_rejects_stale_start_and_requires_approval(setup):
+    ag, client, sol, _ = setup
+    url = f"/api/solutions/{sol.id}/experiments"
+    assert client.post(url, json={"confirm": True, "version": 2}).status_code == 400
+    tools = {t.name: t for t in ag.tools}
+    assert not tools["experiment_start"].readonly
+    assert not tools["experiment_adopt"].readonly
+    assert tools["experiment_list"].readonly
+    assert not ag.jobs.list(kind="experiment")

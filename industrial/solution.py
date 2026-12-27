@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
+from functools import wraps
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -103,6 +105,17 @@ class Artifact:
             size=int(data.get("size", 0)),
             created_at=str(data.get("created_at", now_iso())),
         )
+
+
+_version_lock = threading.RLock()
+
+
+def _serialized_edit(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _version_lock:
+            return fn(*args, **kwargs)
+    return wrapped
 
 
 class SolutionStore:
@@ -229,6 +242,7 @@ class SolutionStore:
         ver = self.get_version(sid, solution.version, user_id=user_id)
         return solution.version, ver.spec, ver.spec_hash
 
+    @_serialized_edit
     def apply(
         self,
         sid: str,
@@ -236,10 +250,13 @@ class SolutionStore:
         *,
         reason: str = "",
         user_id: str = "default",
+        expected_version: int | None = None,
     ) -> SolutionVersion:
         if not isinstance(patch, dict):
             raise ValueError("参数错误: patch 应为对象")
         sdir, solution = self._load(sid, user_id)
+        if expected_version is not None and solution.version != expected_version:
+            raise ValueError("方案版本已变更，请重新实验")
         current = self.get_version(sid, solution.version, user_id=user_id)
         spec = deep_merge(current.spec, patch)
         record = self._write_version(sdir, sid, spec, user_id=user_id, reason=reason or "apply patch")
@@ -256,6 +273,7 @@ class SolutionStore:
         new = self.get_version(sid, v2, user_id=user_id)
         return deep_diff(old.spec, new.spec)
 
+    @_serialized_edit
     def rollback(self, sid: str, version: int, *, user_id: str = "default", reason: str = "") -> SolutionVersion:
         sdir, solution = self._load(sid, user_id)
         target = self.get_version(sid, version, user_id=user_id)
@@ -270,6 +288,7 @@ class SolutionStore:
         self.projects.trace(solution.project_id, "solution.rollback", f"{sid} → v{record.version}", owner=user_id)
         return record
 
+    @_serialized_edit
     def set_status(self, sid: str, status: str, *, user_id: str = "default") -> Solution:
         if status not in ALLOWED_STATUS:
             raise ValueError(f"参数错误: status 必须是 {ALLOWED_STATUS} 之一")
@@ -288,6 +307,7 @@ class SolutionStore:
         sdir, _ = self._load(sid, user_id)
         return sdir
 
+    @_serialized_edit
     def record_artifact(
         self,
         sid: str,

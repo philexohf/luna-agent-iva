@@ -135,6 +135,17 @@ with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False)
 - 展开历史评估可查看误判明细。相同运行、来源和真值重复评估复用原记录，修改标签后重新评估会保留两份快照。通过 `GET /api/runs/{run_id}/evaluations` 可读取真值、样本清单和指标。
 - 新采集和推理的原图按项目归档。工作区替换或删除原图后仍可查看历史缩略图和生成叠加图。旧运行只在工作区原图哈希匹配时展示。部署验证仍检查当前工作区。
 
+### 自动调参与多组参数实验
+
+在「方案」中选定方案，打开「参数实验」。先把有可靠标注的 OK、NG 样本加入回归集，确保工作区图片仍与标注时一致。一次实验支持 1 至 500 张图。
+
+1. 留空时自动生成候选。内置模型分别调整最小面积、暗阈值和亮阈值，YOLO 分别调整置信度与 IoU 阈值。也可填写最多 8 组参数补丁，例如 `[{"min_area":8},{"min_area":32,"dark_threshold":55}]`。每组独立叠加在当前版本上，重复配置只跑一次。
+2. 确认后，后台先跑当前版本，再按顺序试跑候选。每组使用同一模型和回归集，保存运行与评估快照。可查看进度或取消任务。列表展示最近 20 次完成的实验，失败或取消的任务不参与推荐。
+3. 结果按漏检数、误检数、改动参数个数和原始顺序排名。只有 OK、NG 两类样本都存在，两项错误数均未增加且至少一项减少时，才推荐满足条件的最高排名候选。排名第一的候选也可能因另一项指标退步而不获推荐。
+4. 点击「采用推荐参数」并确认，系统复核方案版本、模型哈希、图片、标注和评估快照，再生成新版本。此操作不会直接部署。用新版本重新试跑完整回归集，并用未参与调参的独立样本复核，避免高估效果。
+
+对话中可请求露娜用 `experiment_start` 启动实验，凭 `job_id` 调用 `job_status`，完成后用 `experiment_list` 查看详情。明确确认推荐项后再调用 `experiment_adopt`。试跑和采用分别审批。
+
 ### 对比方案版本并检查部署质量
 
 在部署面板选择交付方案，点击「环境与质量检查」。工作台并排显示基线版和当前版的准确率、召回率、误检数和漏检数。展开误判明细可查看新增与修复的样本路径。
@@ -197,6 +208,7 @@ python cli.py chat --data-dir data --project-id PROJECT_ID --message "评估需�
 | 采集与周期 | `/api/cameras`、`/api/plcs`、`/api/projects/{pid}/cycles` |
 | 附件与工作区文件 | `POST/GET/DELETE /api/projects/{pid}/uploads`、`GET/DELETE /api/projects/{pid}/files/{rel}`、`GET /api/projects/{pid}/files/{rel}?extract=1`；`POST /api/chat` 支持 `attachments` |
 | 推理与追溯 | `POST /api/projects/{pid}/vision/run`、`GET /api/runs/{run_id}` |
+| 参数实验 | `GET /api/solutions/{sid}/experiments` 查看历史，`POST` 同一路径启动，`POST /api/solutions/{sid}/experiments/{eid}/adopt` 采用推荐。两个写操作均要求 `confirm: true` |
 | 反馈与回归 | `/api/projects/{pid}/feedback`、`/api/projects/{pid}/regression`、`/api/runs/{run_id}/regression-eval` |
 | 诊断与交付 | `/api/projects/{pid}/diagnostics`、`/api/projects/{pid}/deployments` |
 

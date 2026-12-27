@@ -111,6 +111,23 @@ export interface RunRecord {
   seed: number | null
 }
 
+export interface Experiment {
+  id: string
+  created_at: string
+  context: { version: number; size: number; model_id: string; truth_hash: string }
+  recommended: number | null
+  note: string
+  rows: Array<{
+    index: number
+    changes: Record<string, number>
+    run_id: string
+    fp: number
+    fn: number
+    accuracy: number
+    recall: number | null
+  }>
+}
+
 export interface Job {
   id: string
   owner: string

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Button, Image, Input, Modal, Table, Tag, message } from 'antd'
 import { endpoints, type PreviewResponse, type SolutionDetail } from '../api/endpoints'
+import { ExperimentPanel } from './ExperimentPanel'
 import type { Solution } from '../api/types'
 
 interface Props {
@@ -311,6 +312,8 @@ export function SolutionsTab({ projectId, models, refreshTick, onRefresh, onUnau
           <div className="row" style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
             <Button size="small" onClick={() => void doPreview()}>预览</Button>
             <Button size="small" onClick={() => setPatchOpen(true)}>改参数</Button>
+            <ExperimentPanel key={detail.solution.id} sid={detail.solution.id} version={detail.solution.version}
+              onError={handleErr} onApplied={() => { void loadDetail(detail.solution.id); onRefresh() }} />
             <Button size="small" onClick={() => setRollbackOpen(true)}>回滚</Button>
             <Button size="small" onClick={() => setDiffOpen(true)}>版本差异</Button>
             <Button size="small" type="primary" onClick={() => void doExport()}>导出脚本包</Button>

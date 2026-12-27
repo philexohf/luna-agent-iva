@@ -18,6 +18,7 @@ from .deployment import DeploymentService
 from .diagnostics import DiagnosticsService
 from .export_scripts import ULTRALYTICS_STANDALONE_SCRIPT
 from .feedback import FeedbackStore
+from .experiments import Experiments
 from .knowledge import KnowledgeService
 from .mcp.client import MCPManager
 from .requirements import assess_requirements
@@ -1253,6 +1254,30 @@ def make_tools(
         pid = ctx.pid(args)
         return _json({"project_id": pid, "entries": feedback_store.list_regression(pid, user_id=user_id)})
 
+    experiments = Experiments(solutions, vision_runner, user_id)
+
+    def experiment_start(args):
+        if job_manager is None:
+            return _fail("任务管理器未装配")
+        denied = ctx.approve("experiment_start", args)
+        if denied:
+            return denied
+        job = experiments.submit(job_manager, args["solution_id"], args.get("candidates"))
+        return _json({"job_id": job.id, "status": job.status, "trials": job.metadata["trials"]})
+
+    def experiment_list(args):
+        sid = args["solution_id"]
+        if args.get("experiment_id"):
+            return _json(experiments.get(sid, args["experiment_id"]))
+        return _json({"experiments": [{k: v for k, v in row.items() if k != "rows"}
+                                      for row in experiments.history(sid)]})
+
+    def experiment_adopt(args):
+        denied = ctx.approve("experiment_adopt", args)
+        if denied:
+            return denied
+        return _json(experiments.adopt(args["solution_id"], args["experiment_id"]).to_dict())
+
     def regression_eval(args: dict[str, Any]) -> str:
         if feedback_store is None:
             return f"{FAILED_EXEC} 反馈工单服务未装配"
@@ -2085,6 +2110,27 @@ def make_tools(
             cost_hint=_FREE,
             approval_tier=ApprovalTier.ALLOW,
             check_fn=lambda: feedback_store is not None,
+        ),
+        Tool(
+            name="experiment_start",
+            description="用方案当前参数和最多 8 组候选参数后台试跑回归集，返回 job_id。不会修改方案。",
+            parameters={"solution_id": {"type": "string", "description": "方案 ID"},
+                        "candidates": {"type": "array", "description": "参数补丁对象数组，省略时自动生成", "optional": True}},
+            handler=_safe(experiment_start), cost_hint=_GPU, approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="experiment_list",
+            description="列出最近 20 次已完成实验，指定 experiment_id 查看逐组指标及推荐。",
+            parameters={"solution_id": {"type": "string", "description": "方案 ID"},
+                        "experiment_id": {"type": "string", "description": "实验 ID", "optional": True}},
+            handler=_safe(experiment_list), readonly=True, cost_hint=_CHEAP, approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="experiment_adopt",
+            description="用户明确确认后采用实验推荐参数生成新版本，仍需重新试跑和部署检查。",
+            parameters={"solution_id": {"type": "string", "description": "方案 ID"},
+                        "experiment_id": {"type": "string", "description": "实验 ID"}},
+            handler=_safe(experiment_adopt), cost_hint=_CHEAP, approval_tier=ApprovalTier.ASK,
         ),
         Tool(
             name="regression_eval",
