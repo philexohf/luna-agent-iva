@@ -5,8 +5,6 @@ from io import BytesIO
 
 os.environ.setdefault("YOLO_OFFLINE", "true")
 os.environ.setdefault("YOLO_AUTOINSTALL", "false")
-os.environ.setdefault("YOLO_CONFIG_DIR", str(Path(__file__).resolve().parents[2] / "data" / "oral_yolo_config"))
-Path(os.environ["YOLO_CONFIG_DIR"]).mkdir(parents=True, exist_ok=True)
 
 import torch
 import numpy as np
@@ -15,6 +13,8 @@ from torchvision.ops import box_iou, box_convert, batched_nms
 from ultralytics.nn.tasks import DetectionModel, SegmentationModel
 from ultralytics.cfg import get_cfg
 from ultralytics.utils.ops import process_mask
+
+from .runtime import training_device
 
 TASKS = ("NG",)
 
@@ -157,7 +157,7 @@ def _evaluate(net, items, read, device, size, segment, progress, threshold=None)
 
 
 def fit(samples, read, progress, *, segment, epochs):
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = training_device(torch)
     size = 640 if segment else 320
     train, val, test = [[r for r in samples if r["split"] == key] for key in ("train", "val", "test")]
     net = _model(segment).to(device)

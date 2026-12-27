@@ -1,8 +1,7 @@
 """Offline MobileNet probes. Only the training split may supply annotated crops."""
 from io import BytesIO
-from pathlib import Path
 
-from ..util import file_sha256
+from .runtime import checkpoint_path, training_device
 
 
 def views(image, roi=None):
@@ -32,10 +31,8 @@ def fit(samples, read, progress):
     from threadpoolctl import threadpool_limits
 
     model, weights = backbone()
-    path = Path(torch.hub.get_dir()) / "checkpoints" / weights.url.split("/")[-1]
-    if not path.is_file() or not file_sha256(path).startswith(path.stem.split("-")[-1]):
-        raise ValueError("本机未缓存匹配的 MobileNetV3-Large V1 权重")
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    path = checkpoint_path(torch, weights)
+    device = training_device(torch)
     model.load_state_dict(torch.load(path, weights_only=True, map_location="cpu"))
     model.classifier = torch.nn.Identity()
     model.to(device).eval()
@@ -140,12 +137,10 @@ def finetune(samples, read, progress, *, epochs):
     from sklearn.metrics import roc_auc_score
 
     model, weights = backbone()
-    path = Path(torch.hub.get_dir()) / "checkpoints" / weights.url.split("/")[-1]
-    if not path.is_file() or not file_sha256(path).startswith(path.stem.split("-")[-1]):
-        raise ValueError("缺少 MobileNetV3-Large V1 权重")
+    path = checkpoint_path(torch, weights)
     model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
     model.classifier = torch.nn.Linear(960, 1)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = training_device(torch)
     model.to(device)
     transform = weights.transforms()
     train, val, test = [[r for r in samples if r["split"] == key] for key in ("train", "val", "test")]

@@ -137,8 +137,9 @@ export function SolutionsTab({ projectId, models: shared, refreshTick, onRefresh
       const imgs = data.files.filter((f) => f.readable && /\.(png|jpg|jpeg|bmp|webp)$/i.test(f.path))
       setInferFiles(imgs)
       const available = models.filter((m) => m.available)
-      const preferred = available.find((m) => m.id === 'yolov12-steel-defect') || available[0]
-      const chosen = available.find(m => m.id === inferModel) || preferred
+      const configured = detail?.solution.id === selectedId ? detail?.spec?.model : undefined
+      const configuredId = configured && typeof configured === 'object' && 'id' in configured ? configured.id : undefined
+      const chosen = available.find(m => m.id === configuredId) || available.find(m => m.id === inferModel) || available[0]
       const modelId = chosen?.id || ''
       setInferModel(modelId)
       setInferParams(inferParamsFor(chosen?.framework))

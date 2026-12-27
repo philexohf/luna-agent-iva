@@ -16,7 +16,7 @@ description: 根据用户要求生成 PNG 示意图、流程图或插图，并�
    - 画流程图/分层架构图可用内置 `loop_back()`、`layer_stack()` 助手，避免箭头压字；
    - 工具禁止文件读写、网络、子进程和 `savefig`，不要尝试绕过。
 4. 如果要做复杂的自定义插画（Pillow 手绘风格，matplotlib 难以表达），再用 `write` 写 `drawings/draw_<name>.py` + `run` 执行：
-   - 依赖用 `Pillow`/`numpy`，中文字体优先 `C:/Windows/Fonts/msyhbd.ttc` 或 `msyh.ttc`；
+   - 使用 `Pillow` 和 `numpy`，中文字体从当前环境可用的字体中选择，避免依赖固定系统路径。
    - 输出 PNG 到 `drawings/<name>.png`，然后按项目文件 URL 展示。
 5. 确认 PNG 已生成后，在回复中用 Markdown 图片展示，并给出简短说明：
    `![<图片说明>](/api/projects/<project_id>/files/drawings/<name>.png)`

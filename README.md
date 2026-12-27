@@ -137,7 +137,18 @@ with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False)
 
 ### 本地模型训练
 
-打开「方案 → 模型训练」，输入项目工作区中的 JSON 清单路径。先把图片放入同一工作区。训练依赖 PyTorch、torchvision、scikit-learn、threadpoolctl、NumPy 和 Pillow。MobileNet 需要本机 torch hub 缓存 `mobilenet_v3_large-8738ca79.pth`。YOLO 需要 Ultralytics 和 OpenCV，本机验证使用 Ultralytics 8.4.255。不自动下载训练权重。
+打开「方案 → 模型训练」，输入项目工作区中的 JSON 清单路径。先把图片放入同一工作区。
+
+在当前 Python 环境中运行 `python -m pip install -e ".[training]"` 安装分类训练依赖。检测和分割使用 `python -m pip install -e ".[training,yolo]"`。请按目标机器选择兼容的 PyTorch 和 torchvision。
+
+| 可选环境变量 | 用途 |
+| --- | --- |
+| `LUNA_TRAIN_DEVICE` | 默认 `auto`，有 CUDA 时优先使用，否则用 CPU。也可指定 `cpu`、`cuda` 或 `cuda:0` 等设备。 |
+| `LUNA_CHECKPOINT_DIR` | 直接存放预训练权重的目录。未设置时使用 Torch Hub 的 `checkpoints` 子目录。MobileNet 需要 `mobilenet_v3_large-8738ca79.pth`，训练不会自动下载。 |
+| `YOLO_CONFIG_DIR` | 如需指定 Ultralytics 配置位置，可设置为可写目录，默认由 Ultralytics 管理。 |
+| `LUNA_TEST_YOLO_WEIGHTS` | 仅集成测试使用，指向可信的 YOLO 检测权重。可用 `LUNA_TEST_YOLO_SHA256` 指定校验值。未提供权重时跳过相关测试。 |
+
+环境变量需在启动进程前设置。[双人标注实验指南](scripts/README.md) 提供合成数据、ZIP 格式和独立验证命令。工作台使用下方的 JSON 清单，无需实验配置。
 
 | 后端 | 默认轮次 | 选择依据 |
 | --- | ---: | --- |

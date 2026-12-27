@@ -30,6 +30,18 @@ vision = [
     "Pillow>=9.0",
     "numpy>=1.21",
 ]
+training = [
+    "Pillow>=9.0",
+    "numpy>=1.21",
+    "torch>=2.4",
+    "torchvision>=0.19",
+    "scikit-learn>=1.1",
+    "threadpoolctl>=3.1",
+]
+yolo = [
+    "ultralytics>=8.4.255,<9",
+    "opencv-python>=4.8",
+]
 documents = [
     "python-multipart>=0.0.9",
     "pypdf>=4.0",

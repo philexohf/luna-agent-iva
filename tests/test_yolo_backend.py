@@ -1,9 +1,10 @@
-"""YOLOv12/ultralytics 推理后端测试（缺少依赖或权重时跳过）。"""
+"""YOLO/ultralytics 推理后端测试（缺少依赖或权重时跳过）。"""
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -20,8 +21,11 @@ from luna_industrial.industrial.vision.runner import VisionError, VisionRunner, 
 
 from _fakes import FakeLLM
 
-MODEL_PATH = Path(__file__).resolve().parents[1] / "data" / "models" / "yolov12-steel-defect" / "best.pt"
-MODEL_SHA = "179b78eca0c62a982959bb94785139d274b962e849e706d611e2740b92afd29d"
+MODEL_PATH = Path(os.getenv("LUNA_TEST_YOLO_WEIGHTS", "")).expanduser().resolve()
+MODEL_SHA = os.getenv("LUNA_TEST_YOLO_SHA256", "").strip().lower()
+requires_weights = pytest.mark.skipif(
+    not os.getenv("LUNA_TEST_YOLO_WEIGHTS"), reason="请设置 LUNA_TEST_YOLO_WEIGHTS 指向可信检测权重"
+)
 
 
 def _has_deps() -> bool:
@@ -47,28 +51,27 @@ def _setup(tmp_path):
     registry = VisionModelRegistry(base)
     registry.register(VisionModel(
         id="yolo-test",
-        name="YOLOv12 test",
+        name="YOLO test",
         framework="ultralytics",
         path=str(MODEL_PATH),
         sha256=MODEL_SHA,
-        labels=["crazing", "inclusion", "pitted_surface", "scratches", "patches", "rolled-in_scale"],
         input_spec={"imgsz": 640},
     ))
     runner = VisionRunner(projects, runs, registry)
     ws = projects.workspace(p.id)
     img = Image.new("RGB", (640, 640), (128, 128, 128))
     ImageDraw.Draw(img).line([(50, 50), (300, 300)], fill=(20, 20, 20), width=8)
-    img.save(ws / "steel.jpg")
+    img.save(ws / "sample.jpg")
     return projects, p, runs, runner
 
 
 @pytest.mark.skipif(not _has_deps(), reason="ultralytics/torchvision 未安装")
-@pytest.mark.skipif(not MODEL_PATH.is_file(), reason="YOLOv12 权重未下载")
-def test_yolov12_inference_and_runrecord(tmp_path):
+@requires_weights
+def test_yolo_inference_and_runrecord(tmp_path):
     projects, p, runs, runner = _setup(tmp_path)
     rid = runner.run(
         model_id="yolo-test",
-        images=["steel.jpg"],
+        images=["sample.jpg"],
         params={"conf": 0.25, "iou": 0.45, "imgsz": 640},
         project_id=p.id,
         device="auto",
@@ -89,7 +92,7 @@ def test_yolov12_inference_and_runrecord(tmp_path):
 
 
 @pytest.mark.skipif(not _has_deps(), reason="ultralytics/torchvision 未安装")
-@pytest.mark.skipif(not MODEL_PATH.is_file(), reason="YOLOv12 权重未下载")
+@requires_weights
 def test_yolo_export_script_and_deployment_bundle(tmp_path):
     from luna_industrial.industrial.agent import IndustrialAgent
 
@@ -104,18 +107,17 @@ def test_yolo_export_script_and_deployment_bundle(tmp_path):
     ws = agent.projects.workspace(p.id)
     img = Image.new("RGB", (640, 640), (128, 128, 128))
     ImageDraw.Draw(img).line([(60, 60), (320, 320)], fill=(20, 20, 20), width=8)
-    img.save(ws / "steel.jpg")
+    img.save(ws / "sample.jpg")
     agent.vision_registry.register(VisionModel(
-        id="yolo-test", name="YOLOv12", framework="ultralytics",
+        id="yolo-test", name="YOLO", framework="ultralytics",
         path=str(MODEL_PATH), sha256=MODEL_SHA,
-        labels=["crazing", "inclusion", "pitted_surface", "scratches", "patches", "rolled-in_scale"],
     ))
-    sol = agent.solutions.create(p.id, "钢铁缺陷检测", {
+    sol = agent.solutions.create(p.id, "样品缺陷检测", {
         "model": {"id": "yolo-test"},
         "params": {"conf": 0.25, "iou": 0.45, "imgsz": 640},
     }, user_id="default")
     run_id = agent.vision.run(
-        model_id="yolo-test", images=["steel.jpg"],
+        model_id="yolo-test", images=["sample.jpg"],
         params={"conf": 0.25, "iou": 0.45, "imgsz": 640},
         project_id=p.id, solution_id=sol.id, device="cpu",
     )
@@ -124,7 +126,7 @@ def test_yolo_export_script_and_deployment_bundle(tmp_path):
     exported = json.loads(tools["solution_export"].handler({"solution_id": sol.id}))
     assert exported["ok"] is True
     pkg = Path(exported["package_dir"])
-    assert (pkg / "model" / "best.pt").is_file()
+    assert (pkg / "model" / MODEL_PATH.name).is_file()
     assert "ultralytics" in (pkg / "requirements.txt").read_text(encoding="utf-8")
     out = pkg / "script_results.json"
     proc = subprocess.run(
@@ -141,29 +143,29 @@ def test_yolo_export_script_and_deployment_bundle(tmp_path):
         assert got["defects"] == want["defects"]
 
     dep = agent.deployment.package(p.id, solution_id=sol.id, target_env={"cuda": False}, user_id="default")
-    assert (Path(dep["package_dir"]) / "model" / "best.pt").is_file()
+    assert (Path(dep["package_dir"]) / "model" / MODEL_PATH.name).is_file()
     checked = agent.deployment.verify(dep["deployment_id"], user_id="default")
     assert checked["verification"]["ok"] is True, checked["verification"]
     # cpu 验证：部署包在目标机使用 cpu（即使 cuda 不可用也能跑）
-    accepted = agent.deployment.accept(dep["deployment_id"], expected_display="显示钢铁缺陷检测结果", user_id="default")
+    accepted = agent.deployment.accept(dep["deployment_id"], expected_display="显示样品缺陷检测结果", user_id="default")
     assert accepted["acceptance"]["status"] == "passed"
 
 
 @pytest.mark.skipif(not _has_deps(), reason="ultralytics/torchvision 未安装")
-@pytest.mark.skipif(not MODEL_PATH.is_file(), reason="YOLOv12 权重未下载")
+@requires_weights
 def test_vision_run_api_endpoint(tmp_path):
     app = build_app(data_dir=tmp_path / "srv", llm=FakeLLM([]))
     client = TestClient(app)
     pid = client.post("/api/projects", json={"name": "P"}).json()["project"]["id"]
     ws = Path(app.state.agent.projects.workspace(pid))
-    Image.new("RGB", (640, 640), (128, 128, 128)).save(ws / "steel.jpg")
+    Image.new("RGB", (640, 640), (128, 128, 128)).save(ws / "sample.jpg")
     app.state.agent.vision_registry.register(VisionModel(
-        id="yolo-test", name="YOLOv12", framework="ultralytics",
+        id="yolo-test", name="YOLO", framework="ultralytics",
         path=str(MODEL_PATH), sha256=MODEL_SHA,
     ))
     payload = {
         "model_id": "yolo-test",
-        "images": ["steel.jpg"],
+        "images": ["sample.jpg"],
         "params": {"conf": 0.25, "iou": 0.45, "imgsz": 640},
         "device": "auto",
     }

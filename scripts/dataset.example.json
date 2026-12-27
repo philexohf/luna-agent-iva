@@ -1,0 +1,24 @@
+{
+  "archives": "*.zip",
+  "image_dir": "images",
+  "annotation_dir": "annotations",
+  "annotators": [
+    "reviewer_a",
+    "reviewer_b"
+  ],
+  "tasks": [
+    "scratch",
+    "dent"
+  ],
+  "review_tasks": [
+    "scratch",
+    "dent"
+  ],
+  "aliases": {},
+  "cross_pair": [
+    "scratch",
+    "dent"
+  ],
+  "group_mode": "folder",
+  "allow_empty": true
+}
