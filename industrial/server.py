@@ -1347,6 +1347,8 @@ def build_app(
         ag = _agent_for(uid)
         try:
             return {"project_id": pid, "entries": ag.feedback.list_regression(pid, user_id=uid)}
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="项目不存在") from exc
 

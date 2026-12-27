@@ -16,6 +16,7 @@ from typing import Any
 
 from .export_scripts import ULTRALYTICS_STANDALONE_SCRIPT
 from .project import ProjectStore
+from .quality import quality_gate
 from .runs import RunStore
 from .solution import SolutionStore
 from .standalone import STANDALONE_SCRIPT
@@ -321,6 +322,10 @@ class DeploymentService:
             else:
                 add("solution_verified", "pass" if latest.status == "succeeded" else "warn",
                     f"最新 RunRecord {latest.id} status={latest.status}")
+        gate = None
+        if ver is not None:
+            gate = quality_gate(self, project_id, ver, latest, user_id)
+            add("quality_gate", gate["status"], gate["detail"])
         ok = all(c["status"] != "fail" for c in checks)
         return {
             "ok": ok,
@@ -328,6 +333,7 @@ class DeploymentService:
             "target_env": target,
             "solution": solution.to_dict() if solution else None,
             "checks": checks,
+            "quality_gate": gate,
         }
 
     # ---------- 打包 ----------
@@ -371,6 +377,9 @@ class DeploymentService:
         raw_params = spec.get("params") if isinstance(spec.get("params"), dict) else {}
         params = normalize_params(raw_params, model.framework)
         latest_run = verified_run(self.runs, self.registry, project_id, ver, user_id, images=images or None)
+        gate = quality_gate(self, project_id, ver, latest_run, user_id, persist=True)
+        if gate["status"] == "fail":
+            raise DeploymentError(gate["detail"])
         config_images = list(images or [])
         if not config_images and latest_run is not None:
             config_images = [item["file"] for item in latest_run.input_manifest]
@@ -445,6 +454,7 @@ class DeploymentService:
             "source_run_id": latest_run.id if latest_run else None,
             "source_input_hash": latest_run.input_hash if latest_run else None,
             "verified_by_run": bool(latest_run and latest_run.status == "succeeded"),
+            "quality_gate": gate,
             "files": [],
             "created_at": now_iso(),
         }
@@ -480,6 +490,7 @@ class DeploymentService:
             "package_dir": str(out_dir),
             "zip_path": str(zip_path),
             "zip_sha256": file_sha256(zip_path),
+            "quality_gate": gate,
             "status": "packaged",
             "verification": None,
             "acceptance": None,
@@ -611,7 +622,22 @@ class DeploymentService:
                 source_ok = False
         add("solution_verified_by_run", source_ok, f"source_run={source_id}")
 
-        passed = all(check["status"] == "pass" for check in checks)
+        if source_ok:
+            saved = record.get("quality_gate")
+            live = verified_run(self.runs, self.registry, record["project_id"], ver, user_id, run_id=source_id)
+            gate = quality_gate(self, record["project_id"], ver, live, user_id, acceptance=saved)
+            unchanged = saved == manifest.get("quality_gate") and (
+                saved == gate or (saved is None and gate["status"] == "warn")
+            )
+            if not unchanged or gate["status"] == "fail":
+                add("quality_gate", False, gate["detail"] if gate["status"] == "fail"
+                    else "回归集或版本评估证据已变化，请重新打包")
+            elif gate["status"] == "pass":
+                add("quality_gate", True, gate["detail"])
+            else:
+                checks.append({"name": "quality_gate", "status": "warn", "detail": gate["detail"]})
+
+        passed = all(check["status"] != "fail" for check in checks)
         acceptance = {
             "status": "passed" if passed else "failed",
             "expected_display": str(expected_display or ""),

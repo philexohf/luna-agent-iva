@@ -6,6 +6,7 @@ import json
 import zipfile
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
@@ -167,3 +168,106 @@ def test_accept_rejects_changed_verification_samples(tmp_path):
     assert accepted["verification"]["ok"] is True
     assert accepted["acceptance"]["status"] == "failed"
     assert not json.loads(agent.tool_map["solution_preview"].handler({"solution_id": sol.id}))["verified"]
+
+
+def _regression(agent, pid):
+    for name in ("ok", "ng"):
+        agent.feedback.add_regression(pid, sample=name + ".png", expected_verdict=name.upper())
+
+
+def _run_version(agent, pid, sid):
+    return agent.vision.run(project_id=pid, solution_id=sid, model_id="builtin-anomaly-v1",
+                            images=["ng.png", "ok.png"])
+
+
+def test_gate_compares_versions_and_rechecks_labels(tmp_path):
+    ag, p, sol, rid, ws = _setup(tmp_path)
+    _regression(ag, p.id)
+    ag.solutions.apply(sol.id, {"quality_gate": {"max_fp": 1, "max_fn": 1}})
+    current = _run_version(ag, p.id, sol.id)
+    check = ag.deployment.check(p.id, solution_id=sol.id)
+    gate = check["quality_gate"]
+    assert gate["status"] == "pass", gate
+    assert gate["baseline"]["run_id"] == rid and gate["candidate"]["run_id"] == current
+    assert gate["introduced"] == gate["fixed"] == []
+    assert not (ws.parent / "evaluations").exists()
+    package = ag.deployment.package(p.id, solution_id=sol.id)
+    assert package["quality_gate"] == gate
+    manifest = json.loads((Path(package["package_dir"]) / "manifest.json").read_text("utf8"))
+    assert manifest["quality_gate"] == gate
+    for role in ("baseline", "candidate"):
+        row = gate[role]
+        assert (ws.parent / "evaluations" / row["run_id"] / (row["evaluation_id"] + ".json")).is_file()
+    dep = package["deployment_id"]
+    assert ag.deployment.accept(dep, expected_display="OK")["status"] == "accepted"
+    ag.feedback.add_regression(p.id, sample="ng.png", expected_verdict="OK")
+    assert ag.deployment.check(p.id, solution_id=sol.id)["quality_gate"]["status"] == "pass"
+    result = ag.deployment.accept(dep, expected_display="OK")
+    assert result["status"] == "acceptance_failed"
+    assert any(c["name"] == "quality_gate" and c["status"] == "fail" for c in result["acceptance"]["checks"])
+
+
+def test_gate_blocks_regression_despite_relaxed_limit(tmp_path):
+    ag, p, sol, _, _ = _setup(tmp_path)
+    _regression(ag, p.id)
+    ag.solutions.apply(sol.id, {"params": {"dark_threshold": 1}, "quality_gate": {"max_fn": 1}})
+    _run_version(ag, p.id, sol.id)
+    check = ag.deployment.check(p.id, solution_id=sol.id)
+    gate = check["quality_gate"]
+    assert not check["ok"] and gate["status"] == "fail", gate
+    assert gate["candidate"]["fn"] == 1 and gate["baseline"]["fn"] == 0
+    assert gate["introduced"] == ["ng.png"]
+    with pytest.raises(ValueError, match="增加"):
+        ag.deployment.package(p.id, solution_id=sol.id)
+
+
+def test_gate_blocks_missing_stale_and_corrupt_evidence(tmp_path):
+    ag, p, sol, _, ws = _setup(tmp_path)
+    assert ag.deployment.check(p.id, solution_id=sol.id)["quality_gate"]["status"] == "warn"
+    _regression(ag, p.id)
+    with pytest.raises(ValueError, match="完整回归集"):
+        ag.deployment.package(p.id, solution_id=sol.id, images=["ok.png"])
+    ag.feedback.add_regression(p.id, sample="ok.png", expected_verdict="NG")
+    with pytest.raises(ValueError, match="漏检"):
+        ag.deployment.package(p.id, solution_id=sol.id)
+    (ws / "ok.png").write_bytes((ws / "ng.png").read_bytes())
+    _run_version(ag, p.id, sol.id)
+    with pytest.raises(ValueError, match="内容已变"):
+        ag.deployment.package(p.id, solution_id=sol.id)
+    (ws.parent / "regression.json").write_text("broken")
+    with pytest.raises(ValueError, match="回归集损坏"):
+        ag.deployment.package(p.id, solution_id=sol.id)
+
+
+def test_gate_requires_configured_evidence(tmp_path):
+    ag, p, sol, _, _ = _setup(tmp_path)
+    ag.solutions.apply(sol.id, {"quality_gate": {}})
+    with pytest.raises(ValueError, match="建立回归集"):
+        ag.deployment.package(p.id, solution_id=sol.id)
+    _regression(ag, p.id)
+    ag.solutions.apply(sol.id, {"quality_gate": {"max_fp": True}})
+    with pytest.raises(ValueError, match="非负整数"):
+        ag.deployment.package(p.id, solution_id=sol.id)
+    ag.solutions.apply(sol.id, {"quality_gate": {"max_fp": 0}})
+    _run_version(ag, p.id, sol.id)
+    with pytest.raises(ValueError, match="试跑 v3"):
+        ag.deployment.package(p.id, solution_id=sol.id)
+    ag.solutions.apply(sol.id, {"quality_gate": {"baseline_version": 1}})
+    _run_version(ag, p.id, sol.id)
+    assert ag.deployment.check(p.id, solution_id=sol.id)["quality_gate"]["status"] == "pass"
+
+
+def test_gate_rejects_damaged_snapshot(tmp_path):
+    ag, p, sol, _, ws = _setup(tmp_path)
+    _regression(ag, p.id)
+    package = ag.deployment.package(p.id, solution_id=sol.id)
+    row = package["quality_gate"]["candidate"]
+    path = ws.parent / "evaluations" / row["run_id"] / (row["evaluation_id"] + ".json")
+    snapshot = json.loads(path.read_text("utf8"))
+    snapshot["metrics"]["fn"] = 20
+    path.write_text(json.dumps(snapshot))
+    for _ in range(2):
+        result = ag.deployment.accept(package["deployment_id"], expected_display="OK")
+        assert result["status"] == "acceptance_failed"
+        assert any(c["name"] == "quality_gate" and c["status"] == "fail" for c in result["acceptance"]["checks"])
+        path.unlink(missing_ok=True)

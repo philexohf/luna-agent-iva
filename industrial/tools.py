@@ -2124,7 +2124,7 @@ def make_tools(
         ),
         Tool(
             name="deployment_check",
-            description="部署前检查：目标机环境（CUDA/Python/依赖）、方案版本、模型/权重与已验证 run，输出 pass/warn/fail 检查项。",
+            description="部署前检查：目标机环境（CUDA/Python/依赖）、方案版本、模型/权重与已验证 run，比较当前版与基线版的回归质量，返回 quality_gate 和 pass/warn/fail 检查项。",
             parameters={
                 "solution_id": {"type": "string", "description": "方案 ID（可选，默认最新方案）", "optional": True},
                 "target_env": {"type": "object", "description": "目标机画像（可选，如 {cuda: true, python: '3.12'}）", "optional": True},

@@ -93,8 +93,7 @@ def _rate(n, d):
     return round(n / d, 6) if d else None
 
 
-def evaluate(projects: ProjectStore, run: RunRecord, labels: dict, source: str, user_id: str,
-             *, bindings=None, truth_path=None) -> dict:
+def build_snapshot(run: RunRecord, labels: dict, source: str, *, bindings=None, truth_path=None) -> dict:
     if run.status != "succeeded" or not run.results or not labels:
         raise ValueError("评估需要成功的运行记录和非空真值集")
     if len(run.results) != len(run.input_manifest) or stable_hash(run.input_manifest) != run.input_hash:
@@ -128,14 +127,31 @@ def evaluate(projects: ProjectStore, run: RunRecord, labels: dict, source: str, 
         "accuracy": _rate(tp + tn, matched), "false_positive_rate": _rate(fp, fp + tn),
         "false_negative_rate": _rate(fn, fn + tp),
     }
-    snapshot = EvaluationRecord(
+    return EvaluationRecord(
         project_id=run.project_id, run_id=run.id, model_id=run.model_id, model_hash=run.model_hash,
         input_hash=run.input_hash, results_hash=stable_hash(run.results), source=source,
         truth_path=truth_path, truth_hash=stable_hash([labels, bindings or {}]), labels=labels,
         bindings=bindings or {}, samples=run.input_manifest, metrics=metrics,
     ).snapshot()
+
+
+def verify_snapshot(projects, run, user_id, snapshot):
+    """Check the stored evidence against an independently recomputed snapshot."""
+    path = _directory(projects, run, user_id) / (snapshot["id"] + ".json")
+    if not path.is_file():
+        raise ValueError("缺少与当前运行和真值匹配的评估快照，请重新打包")
+    return _load(path, run)
+
+
+def save_snapshot(projects, run, user_id, snapshot):
     path = _directory(projects, run, user_id) / (snapshot["id"] + ".json")
     if not path.exists():
         publish_once(path, canonical_json(snapshot).encode())
-    stored = _load(path, run)
-    return {**metrics, "evaluation_id": stored["id"], "truth_hash": stored["truth_hash"]}
+    return _load(path, run)
+
+
+def evaluate(projects: ProjectStore, run: RunRecord, labels: dict, source: str, user_id: str,
+             *, bindings=None, truth_path=None) -> dict:
+    snapshot = build_snapshot(run, labels, source, bindings=bindings, truth_path=truth_path)
+    stored = save_snapshot(projects, run, user_id, snapshot)
+    return {**stored["metrics"], "evaluation_id": stored["id"], "truth_hash": stored["truth_hash"]}

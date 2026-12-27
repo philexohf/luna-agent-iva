@@ -41,6 +41,26 @@ export interface Artifact {
   created_at: string
 }
 
+export interface VersionQuality {
+  version: number
+  run_id: string
+  accuracy: number
+  recall: number | null
+  fp: number
+  fn: number
+}
+
+export interface QualityGate {
+  status: 'pass' | 'warn' | 'fail'
+  detail: string
+  size?: number
+  limits?: { max_fp: number; max_fn: number }
+  baseline: VersionQuality | null
+  candidate: VersionQuality | null
+  introduced?: string[]
+  fixed?: string[]
+}
+
 export interface EvaluationRecord {
   id: string
   source: 'truth' | 'regression'

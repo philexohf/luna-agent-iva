@@ -297,9 +297,16 @@ class FeedbackStore:
 
     def list_regression(self, project_id: str, *, user_id: str = "default") -> list[dict[str, Any]]:
         self.projects.get(project_id, owner=user_id)
-        data = read_json(self._regression_path(project_id), {})
-        entries = data.get("entries") if isinstance(data, dict) else None
-        return [dict(x) for x in entries] if isinstance(entries, list) else []
+        path = self._regression_path(project_id)
+        if not path.exists():
+            return []
+        data = read_json(path)
+        if not isinstance(data, dict) or data.get("project_id") != project_id:
+            raise ValueError("回归集损坏或不属于当前项目")
+        entries = data.get("entries")
+        if not isinstance(entries, list) or not all(isinstance(x, dict) for x in entries):
+            raise ValueError("回归集条目无效")
+        return entries
 
     def evaluate_regression(self, run_id: str, *, user_id: str = "default") -> dict[str, Any]:
         record = self.runs.get(run_id, user_id=user_id)

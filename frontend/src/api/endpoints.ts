@@ -11,6 +11,7 @@ import type {
   MCPServerInfo,
   PLCInfo,
   Project,
+  QualityGate,
   RegressionEntry,
   RunRecord,
   SessionSummary,
@@ -279,6 +280,7 @@ export const endpoints = {
       ok: boolean
       environment: Record<string, unknown>
       target_env: Record<string, unknown>
+      quality_gate: QualityGate | null
       checks: Array<{ name: string; status: string; detail: string }>
     }>(`/api/projects/${pid}/deployments/check`, payload),
   packageDeployment: (pid: string, payload: Record<string, unknown>) =>

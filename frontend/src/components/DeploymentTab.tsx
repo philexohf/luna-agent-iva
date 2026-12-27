@@ -1,7 +1,37 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Button, Input, Modal, Tag, message } from 'antd'
 import { endpoints } from '../api/endpoints'
-import type { Solution } from '../api/types'
+import type { QualityGate, Solution } from '../api/types'
+
+function VersionComparison({ gate }: { gate: QualityGate }) {
+  if (!gate.candidate) return null
+  const percent = (value: number | null) => value === null ? '—' : (value * 100).toFixed(1) + '%'
+  return (
+    <section style={{ marginBlock: 12, overflowWrap: 'anywhere' }}>
+      <strong>回归集 · {gate.size} 张</strong>
+      {gate.limits && <span className="muted">　误检上限 {gate.limits.max_fp} · 漏检上限 {gate.limits.max_fn}</span>}
+      <table style={{ width: '100%', textAlign: 'left', marginBlock: 6 }}>
+        <thead><tr><th>版本</th><th>准确率</th><th>召回率</th><th>误检</th><th>漏检</th></tr></thead>
+        <tbody>
+          {[gate.baseline, gate.candidate].map((row, i) => row && (
+            <tr key={row.run_id} title={row.run_id}>
+              <td>{i ? '当前' : '基线'} v{row.version}</td>
+              <td>{percent(row.accuracy)}</td><td>{percent(row.recall)}</td>
+              <td>{row.fp}</td><td>{row.fn}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {gate.introduced && gate.fixed && (
+        <details>
+          <summary style={{ cursor: 'pointer' }}>新增误判 {gate.introduced.length} · 修复误判 {gate.fixed.length}</summary>
+          <div>新增：{gate.introduced.join('、') || '无'}</div>
+          <div>修复：{gate.fixed.join('、') || '无'}</div>
+        </details>
+      )}
+    </section>
+  )
+}
 
 interface Props {
   projectId: string | null
@@ -15,7 +45,7 @@ export function DeploymentTab({ projectId, refreshTick, onRefresh, onUnauthorize
   const [deployments, setDeployments] = useState<Array<Record<string, unknown>>>([])
   const [solutionId, setSolutionId] = useState('')
   const [targetEnvText, setTargetEnvText] = useState('{"cuda": false, "python": "3.12"}')
-  const [checkResult, setCheckResult] = useState<{ ok: boolean; environment: Record<string, unknown>; checks: Array<{ name: string; status: string; detail: string }> } | null>(null)
+  const [checkResult, setCheckResult] = useState<Awaited<ReturnType<typeof endpoints.deploymentCheck>> | null>(null)
   const [busy, setBusy] = useState(false)
   const [detail, setDetail] = useState<Record<string, unknown> | null>(null)
   const [acceptTarget, setAcceptTarget] = useState<Record<string, unknown> | null>(null)
@@ -38,7 +68,7 @@ export function DeploymentTab({ projectId, refreshTick, onRefresh, onUnauthorize
       const [sol, dep] = await Promise.all([endpoints.solutions(projectId), endpoints.deployments(projectId)])
       setSolutions(sol.solutions)
       setDeployments(dep.deployments)
-      if (sol.solutions[0]) setSolutionId((prev) => prev || sol.solutions[0].id)
+      setSolutionId(prev => sol.solutions.some(s => s.id === prev) ? prev : sol.solutions[0]?.id || '')
     } catch (e) {
       handleErr(e)
     }
@@ -47,6 +77,10 @@ export function DeploymentTab({ projectId, refreshTick, onRefresh, onUnauthorize
   useEffect(() => {
     void load()
   }, [load, refreshTick])
+
+  useEffect(() => {
+    setCheckResult(null)
+  }, [projectId, solutionId, targetEnvText, refreshTick])
 
   const parseTarget = (): Record<string, unknown> => {
     try {
@@ -160,6 +194,7 @@ export function DeploymentTab({ projectId, refreshTick, onRefresh, onUnauthorize
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }}>
         <label className="muted">交付方案</label>
         <select
+          disabled={busy}
           value={solutionId}
           onChange={(e) => setSolutionId(e.target.value)}
           style={{ padding: 6, background: '#11151f', color: '#e6e9f0', border: '1px solid #2a3142', borderRadius: 6 }}
@@ -170,9 +205,9 @@ export function DeploymentTab({ projectId, refreshTick, onRefresh, onUnauthorize
           ))}
         </select>
         <label className="muted">目标环境 JSON</label>
-        <Input.TextArea rows={2} value={targetEnvText} onChange={(e) => setTargetEnvText(e.target.value)} />
+        <Input.TextArea disabled={busy} rows={2} value={targetEnvText} onChange={(e) => setTargetEnvText(e.target.value)} />
         <div style={{ display: 'flex', gap: 6 }}>
-          <Button size="small" loading={busy} onClick={() => void doCheck()}>环境检查</Button>
+          <Button size="small" loading={busy} onClick={() => void doCheck()}>环境与质量检查</Button>
           <Button size="small" type="primary" loading={busy} onClick={() => void doPackage()}>生成部署包</Button>
         </div>
       </div>
@@ -180,9 +215,10 @@ export function DeploymentTab({ projectId, refreshTick, onRefresh, onUnauthorize
       {checkResult && (
         <div className="card" style={{ marginBottom: 8 }}>
           <div>
-            <Tag color={checkResult.ok ? 'green' : 'red'}>{checkResult.ok ? '检查通过' : '存在阻断项'}</Tag>
+            <Tag color={checkResult.ok ? (checkResult.quality_gate?.status === 'warn' ? 'orange' : 'green') : 'red'}>{checkResult.ok ? (checkResult.quality_gate?.status === 'warn' ? '质量未评估' : '检查通过') : '存在阻断项'}</Tag>
             <span className="muted">当前环境：{String(checkResult.environment?.platform || '')} · Python {String(checkResult.environment?.python || '')} · CUDA {String(checkResult.environment?.cuda || '')}</span>
           </div>
+          {checkResult.quality_gate && <VersionComparison gate={checkResult.quality_gate} />}
           {checkResult.checks.map((c) => (
             <div key={c.name} style={{ fontSize: 12, marginTop: 3 }}>
               <Tag color={c.status === 'pass' ? 'green' : c.status === 'warn' ? 'orange' : 'red'}>{c.status}</Tag>

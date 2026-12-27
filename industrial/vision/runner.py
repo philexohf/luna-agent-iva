@@ -248,7 +248,8 @@ def matches_evidence(run: RunRecord, project_id: str, version: SolutionVersion, 
 
 def verified_run(runs: RunStore, registry: VisionModelRegistry, project_id: str, version: SolutionVersion,
                  user_id: str, default_model: str = "builtin-anomaly-v1",
-                 images: list[str] | None = None) -> RunRecord | None:
+                 images: list[str] | None = None, *, run_id: str | None = None,
+                 required_files: set[str] | None = None) -> RunRecord | None:
     spec = version.spec
     cfg = spec.get("model") if isinstance(spec.get("model"), dict) else {}
     try:
@@ -262,7 +263,11 @@ def verified_run(runs: RunStore, registry: VisionModelRegistry, project_id: str,
     workspace = runs.projects.workspace(project_id, owner=user_id)
     selected = sorted(images) if images is not None else None
     for run in runs.iter_recent(project_id, user_id=user_id):
+        if run_id is not None and run.id != run_id:
+            continue
         if not matches_evidence(run, project_id, version, model.id, digest, params):
+            continue
+        if required_files and not required_files.issubset(item["file"] for item in run.input_manifest):
             continue
         if selected is not None and selected != [item["file"] for item in run.input_manifest]:
             continue
