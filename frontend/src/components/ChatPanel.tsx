@@ -640,7 +640,7 @@ export function ChatPanel({
         </pre>
         {confirmInfo.sessionApproval && (
           <div className="muted" style={{ marginTop: 8 }}>
-            批准后，本会话内该 MCP 的只读工具不再重复询问；清空对话或切换项目后重新生效。
+            仅本会话内同一只读工具、相同参数可复用批准。更换查询、加载会话或修改服务配置后将重新询问。
           </div>
         )}
         <div className="muted" style={{ marginTop: 8 }}>

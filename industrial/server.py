@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import base64
 import json
 import mimetypes
@@ -18,6 +19,7 @@ from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFi
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from .acquisition import DeviceBusyError
 from ..engine.auth import Authenticator, hash_password
 from ..engine.llm import available_providers
 from ..engine.messages import is_valid_image_url
@@ -378,6 +380,10 @@ def build_app(
         return session.agent
 
     app = FastAPI(title="露娜工业智能体", version="0.1.0")
+    @app.exception_handler(DeviceBusyError)
+    async def device_busy_handler(request: Request, exc: DeviceBusyError):
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
     app.state.agent = agent
     app.state.agents = agents
     dist_root = (
@@ -494,6 +500,17 @@ def build_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"project": project.to_dict()}
 
+    @contextmanager
+    def session_change(ag, project_id=None):
+        if not ag._chat_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="对话进行中，请稍后再切换或保存")
+        try:
+            if project_id and project_id != ag.current_project_id:
+                raise HTTPException(status_code=409, detail="会话与当前项目不一致，请先切换项目")
+            yield
+        finally:
+            ag._chat_lock.release()
+
     @app.post("/api/projects/switch")
     def switch_project(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         uid = _uid(request)
@@ -502,7 +519,8 @@ def build_app(
         if not pid:
             raise HTTPException(status_code=400, detail="project_id 不能为空")
         try:
-            ag.set_current_project(pid)
+            with session_change(ag):
+                ag.set_current_project(pid)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="项目不存在") from exc
         project = projects.get(pid, owner=uid)
@@ -526,11 +544,12 @@ def build_app(
         uid = _uid(request)
         ag = _agent_for(uid)
         try:
-            project = projects.delete(pid, owner=uid)
+            with session_change(ag):
+                project = projects.delete(pid, owner=uid)
+                if ag.current_project_id == pid:
+                    ag.clear_current_project()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="项目不存在") from exc
-        if getattr(ag, "current_project_id", None) == pid:
-            ag.clear_current_project()
         return {"ok": True, "project_id": pid, "project": project.to_dict()}
 
     @app.patch("/api/projects/{pid}")
@@ -872,7 +891,8 @@ def build_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="方案或版本不存在") from exc
         related = runs.by_solution(solution.project_id, sid, user_id=uid)
-        latest = related[0] if related else None
+        from .vision.runner import verified_run
+        latest = verified_run(runs, ag.vision.registry, solution.project_id, ver, uid)
         overlays: list[str] = []
         if latest is not None and latest.results:
             try:
@@ -1086,6 +1106,8 @@ def build_app(
                 "files": [item["file"] for item in acq["frames"]],
                 "run_id": run_id,
             }
+        except DeviceBusyError:
+            raise
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
@@ -1182,6 +1204,8 @@ def build_app(
                 params=body.get("params") if isinstance(body.get("params"), dict) else None,
                 vision_params=body.get("vision_params") if isinstance(body.get("vision_params"), dict) else None,
             )
+        except DeviceBusyError:
+            raise
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
@@ -1883,11 +1907,10 @@ def build_app(
     def clear_history(request: Request) -> dict[str, Any]:
         uid = _uid(request)
         ag = _agent_for(uid)
-        ag.messages.clear()
-        if hasattr(ag, "clear_session_approvals"):
-            ag.clear_session_approvals()
-        if getattr(ag, "current_project_id", None):
-            ag.sessions.autosave(ag.current_project_id, [], user_id=uid)
+        with session_change(ag):
+            ag.replace_history([])
+            if ag.current_project_id:
+                ag.sessions.autosave(ag.current_project_id, [], user_id=uid)
         return {"ok": True}
 
     @app.post("/api/confirm")
@@ -1931,7 +1954,8 @@ def build_app(
         if not pid:
             raise HTTPException(status_code=400, detail="缺少 project_id")
         try:
-            record = sessions.save(pid, str(body.get("name") or ""), messages=list(ag.messages), user_id=uid)
+            with session_change(ag, pid):
+                record = sessions.save(pid, str(body.get("name") or ""), messages=list(ag.messages), user_id=uid)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="项目不存在") from exc
         return {"session": {k: v for k, v in record.items() if k != "messages"}}
@@ -1947,9 +1971,10 @@ def build_app(
             data = sessions.load(pid, sid, user_id=uid)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="会话不存在") from exc
-        ag.messages = list(data.get("messages") or [])
-        sessions.autosave(pid, ag.messages, user_id=uid)
-        return {"ok": True, "messages": ag.messages}
+        with session_change(ag, pid):
+            ag.replace_history(data.get("messages") or [])
+            sessions.autosave(pid, ag.messages, user_id=uid)
+            return {"ok": True, "messages": list(ag.messages)}
 
     @app.delete("/api/sessions/{sid}")
     def delete_session(request: Request, sid: str, project_id: str = Query("")) -> dict[str, Any]:

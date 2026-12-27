@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from ..util import safe_segment
 
 
-def draw_overlay(image_path: str | Path, result: dict[str, Any], out_path: str | Path) -> Path:
+def draw_overlay(image_path: str | Path | BinaryIO, result: dict[str, Any], out_path: str | Path) -> Path:
     from PIL import Image, ImageDraw
 
     target = Path(out_path)

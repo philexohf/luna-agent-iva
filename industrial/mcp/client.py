@@ -229,6 +229,7 @@ class MCPManager:
         self._circuit_open_until: dict[str, float] = {}
         self._clients: dict[str, tuple[str, Any]] = {}
         self.version = 0
+        self.config_revision = 0
 
     def _default_secret_resolver(self, ref: str) -> str:
         return self._secrets.get(ref)
@@ -274,6 +275,7 @@ class MCPManager:
         if not replaced:
             servers.append(server)
         self._save_servers(servers)
+        self.config_revision += 1
         self._health.pop(server.id, None)
         self._tools_cache.pop(server.id, None)
         self._clients.pop(server.id, None)
@@ -284,6 +286,7 @@ class MCPManager:
     def remove(self, server_id: str) -> None:
         servers = [s for s in self._load_servers() if s.id != server_id]
         self._save_servers(servers)
+        self.config_revision += 1
         self._health.pop(server_id, None)
         self._tools_cache.pop(server_id, None)
         self._clients.pop(server_id, None)

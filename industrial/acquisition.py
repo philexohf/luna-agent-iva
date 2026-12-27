@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import wraps
 import json
 import threading
 import time
@@ -50,6 +51,23 @@ class _AdapterStateProvider:
         self.adapter.restore_state(state)
 
 
+class DeviceBusyError(RuntimeError):
+    pass
+
+
+def exclusive_device_operation(method):
+    # Snapshots span all adapters. A cycle may call capture and snapshot recursively.
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        if not self._device_lock.acquire(blocking=False):
+            raise DeviceBusyError("设备忙，请等待当前采集或 PLC 周期结束")
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._device_lock.release()
+    return guarded
+
+
 class AcquisitionService:
     def __init__(
         self,
@@ -70,10 +88,12 @@ class AcquisitionService:
         self._configs: list[dict[str, Any]] = []
         self.snapshots = StateSnapshotRegistry()
         self._lock = threading.Lock()
+        self._device_lock = threading.RLock()
         self.reload()
 
     # ---------- 配置与适配器 ----------
 
+    @exclusive_device_operation
     def reload(self) -> None:
         with self._lock:
             data = read_json(self.config_path)
@@ -103,6 +123,7 @@ class AcquisitionService:
     def _save_configs(self) -> None:
         atomic_write_json(self.config_path, {"cameras": self._configs})
 
+    @exclusive_device_operation
     def upsert_camera(self, cfg: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(cfg, dict) or not cfg.get("id"):
             raise ValueError("参数错误: camera id 不能为空")
@@ -124,6 +145,7 @@ class AcquisitionService:
         self.reload()
         return entry
 
+    @exclusive_device_operation
     def remove_camera(self, camera_id: str) -> None:
         cid = safe_segment(camera_id, "camera_id")
         self._configs = [c for c in self._configs if c.get("id") != cid]
@@ -183,6 +205,7 @@ class AcquisitionService:
     def _save_acq(self, record: dict[str, Any]) -> None:
         atomic_write_json(self._acq_path(record["project_id"], record["acquisition_id"]), record)
 
+    @exclusive_device_operation
     def capture(
         self,
         *,
@@ -298,6 +321,7 @@ class AcquisitionService:
         adapter = self._adapter(camera_id)
         return adapter.get_io()
 
+    @exclusive_device_operation
     def write_signal(
         self,
         *,
@@ -321,6 +345,7 @@ class AcquisitionService:
         )
         return {"ok": True, "camera_id": camera_id, "signal": signal, "value": value, "io": io, "snapshot_id": before["snapshot_id"]}
 
+    @exclusive_device_operation
     def snapshot(self, *, project_id: str | None = None, user_id: str = "default") -> dict[str, Any]:
         if project_id is not None:
             self.projects.get(project_id, owner=user_id)
@@ -332,6 +357,7 @@ class AcquisitionService:
             self.projects.trace(project_id, "device.snapshot", snapshot_id, {"providers": self.snapshots.names()}, owner=user_id)
         return payload
 
+    @exclusive_device_operation
     def restore(self, snapshot_id: str, *, project_id: str | None = None, user_id: str = "default") -> dict[str, Any]:
         if project_id is not None:
             self.projects.get(project_id, owner=user_id)

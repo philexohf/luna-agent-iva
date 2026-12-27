@@ -39,7 +39,7 @@ from .util import (
     resolve_within,
     stable_hash,
 )
-from .vision.runner import PARAM_DEFAULTS, ULTRALYTICS_FRAMEWORKS, VisionRunner, normalize_params
+from .vision.runner import PARAM_DEFAULTS, ULTRALYTICS_FRAMEWORKS, VisionRunner, normalize_params, verified_run
 
 _FREE = CostHint(CostTier.FREE, note="本地只读或纯计算")
 _CHEAP = CostHint(CostTier.CHEAP, note="短时本地操作")
@@ -487,7 +487,7 @@ def make_tools(
         version_num = int(args.get("version") or solution.version)
         ver = solutions.get_version(sid, version_num, user_id=user_id)
         related_runs = runs.by_solution(solution.project_id, sid, user_id=user_id)
-        latest = related_runs[0] if related_runs else None
+        latest = verified_run(runs, vision_runner.registry, solution.project_id, ver, user_id)
         overlays: list[str] = []
         if latest is not None and latest.results:
             try:
@@ -547,13 +547,13 @@ def make_tools(
             return f"{FAILED_EXEC} 当前仅支持导出 builtin / ultralytics 模型的独立脚本包（{model.framework} 暂未支持）"
         raw_params = spec.get("params") if isinstance(spec.get("params"), dict) else {}
         params = normalize_params(raw_params, model.framework)
-        related = runs.by_solution(solution.project_id, sid, user_id=user_id)
-        latest = related[0] if related else None
+        selected = [str(x) for x in options["images"]] if isinstance(options.get("images"), list) else None
+        latest = verified_run(runs, vision_runner.registry, solution.project_id, ver, user_id, model_id, selected)
         images = []
         if latest is not None:
             images = [item["file"] for item in latest.input_manifest]
-        if isinstance(options.get("images"), list):
-            images = [str(x) for x in options["images"]]
+        if selected is not None:
+            images = selected
         export_id = f"exp_{uuid.uuid4().hex[:10]}"
         sdir = solutions.solution_dir(sid, user_id=user_id)
         package_dir = sdir / "artifacts" / f"v{version_num}" / export_id
@@ -570,6 +570,8 @@ def make_tools(
 
             shutil.copy2(src, dst)
             digest = file_sha256(dst)
+            if digest != model_meta["model_hash"] or (latest and latest.model_hash != digest):
+                return _fail("导出期间模型权重发生变化，请重新验证")
             model_meta["weights_path"] = f"model/{src.name}"
             weights_meta.append({"file": f"model/{src.name}", "sha256": digest, "source": str(src)})
         config = {

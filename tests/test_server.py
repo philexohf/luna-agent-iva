@@ -154,3 +154,26 @@ def test_session_export_markdown_includes_reasoning_tools_and_images(tmp_path):
     assert "### 工具调用 `web_search`" in text and "### 工具结果 `web_search`" in text
     assert "内部纠正提示" not in text
     assert "http://testserver/api/projects/p/files/drawings/a.png" in text
+
+def test_project_and_session_context_remain_consistent(tmp_path):
+    client, app = _client(tmp_path)
+    agent = app.state.agent
+    first = agent.projects.create("A")
+    second = agent.projects.create("B")
+    agent.set_current_project(first.id)
+    agent.messages = [{"role": "user", "content": "A"}]
+    messages = [{"role": "user", "content": "B"}]
+    sid = agent.sessions.save(second.id, "B", messages=messages)["id"]
+    url = f"/api/sessions/{sid}/load"
+    body = {"project_id": second.id}
+    assert client.post(url, json=body).status_code == 409
+    assert client.post("/api/sessions", json=body).status_code == 409
+    assert agent.current_project_id == first.id and agent.messages[0]["content"] == "A"
+    agent.set_current_project(second.id)
+    agent._session_approvals.add("previous")
+    agent._compaction_summary = "previous"
+    with agent._chat_lock:
+        assert client.post(url, json=body).status_code == 409
+    assert client.post(url, json=body).status_code == 200
+    assert agent.messages == messages
+    assert not agent._session_approvals and not agent._compaction_summary

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..engine.tools import tool_cancelled
-from .acquisition import AcquisitionService
+from .acquisition import AcquisitionService, exclusive_device_operation
 from .adapters.plc import PLCAdapter, PLCAdapterRegistry, default_plc_registry
 from .adapters.plc.base import PLCError
 from .project import ProjectStore
@@ -54,6 +54,7 @@ class TriggerService:
     ):
         self.projects = projects
         self.acquisition = acquisition
+        self._device_lock = acquisition._device_lock
         self.vision = vision_runner
         self.data_dir = Path(data_dir).resolve()
         self.config_path = self.data_dir / "devices" / "plcs.json"
@@ -63,6 +64,7 @@ class TriggerService:
         self._lock = threading.Lock()
         self.reload()
 
+    @exclusive_device_operation
     def reload(self) -> None:
         with self._lock:
             data = read_json(self.config_path)
@@ -148,6 +150,7 @@ class TriggerService:
         status["available"] = bool(cfg.get("enabled", True)) and error is None and bool(status.get("connected"))
         return status
 
+    @exclusive_device_operation
     def upsert_plc(self, cfg: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(cfg, dict) or not cfg.get("id"):
             raise ValueError("参数错误: PLC id 不能为空")
@@ -199,6 +202,7 @@ class TriggerService:
 
     # ---------- 写信号 / 触发闭环 ----------
 
+    @exclusive_device_operation
     def write_signal(
         self,
         *,
@@ -238,6 +242,7 @@ class TriggerService:
         except Exception:  # noqa: BLE001 - 可选信号未配置时忽略
             pass
 
+    @exclusive_device_operation
     def run_cycle(
         self,
         *,

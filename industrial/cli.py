@@ -116,7 +116,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     import importlib.util
     import platform
 
+    from .render import plot_environment
+
     checks = {
+        "render": plot_environment(),
         "python": platform.python_version(),
         "yaml": importlib.util.find_spec("yaml") is not None,
         "openai": importlib.util.find_spec("openai") is not None,
@@ -126,7 +129,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "mcp": importlib.util.find_spec("mcp") is not None,
         "data_dir_exists": Path(args.data_dir).exists(),
     }
-    print(json.dumps(checks, ensure_ascii=False, indent=2))
+    print(json.dumps(checks, ensure_ascii=True, indent=2))
     return 0
 
 

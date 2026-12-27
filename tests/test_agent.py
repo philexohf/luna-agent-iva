@@ -148,7 +148,7 @@ def test_chain_yaml_loads_and_binds_tools(tmp_path):
     chain_path = Path(__file__).resolve().parents[1] / "industrial" / "chains" / "defect-inspection.yaml"
     chain = load_chain_yaml(str(chain_path))
     assert chain.id == "defect-inspection"
-    assert list(chain.steps) == ["s1", "s2", "s3", "s4", "s5"]
+    assert list(chain.steps) == ["s1", "s2", "s3", "s4", "s5", "s6"]
     agent, p = _make_agent(tmp_path, [{"tool_calls": [{"name": "project_update", "args": {"patch": {"cycle_time_ms": 200}}}]}, "流程完成"])
     missing = [tool for step in chain.steps.values() for tool in (step.tools or []) if tool not in agent.tool_map]
     assert missing == []

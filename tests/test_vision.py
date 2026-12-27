@@ -129,3 +129,13 @@ def test_invalid_truth_is_not_ok(tmp_path):
         (ws / "truth.json").write_text(json.dumps({"ok.png": value}), encoding="utf-8")
         with pytest.raises(VisionError):
             runner.metrics(rid, truth_path="truth.json")
+
+def test_overlay_requires_original_bytes(tmp_path):
+    _, p, _, runner, ws = _setup(tmp_path)
+    rid = runner.run(model_id="builtin-anomaly-v1", images=["ok.png"], project_id=p.id)
+    (ws / "ok.png").write_bytes((ws / "ng.png").read_bytes())
+    with pytest.raises(VisionError, match="内容已变化"):
+        runner.overlay(rid)
+    (ws / "ok.png").unlink()
+    with pytest.raises(VisionError, match="不可用"):
+        runner.overlay(rid)

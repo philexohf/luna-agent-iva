@@ -236,12 +236,17 @@ def test_readonly_mcp_session_approval(tmp_path):
     assert agent._confirm_with_risk("mcp__luna_search__web_search", {"query": "a"}) is True
     assert agent._confirm_with_risk("mcp__luna_search__web_search", {"query": "b"}) is True
     assert agent._confirm_with_risk("mcp__luna_search__web_read", {"url": "https://example.com"}) is True
-    assert len(calls) == 1
+    assert len(calls) == 3
+    assert agent._confirm_with_risk("mcp__luna_search__web_search", {"query": "b"})
+    assert len(calls) == 3
 
     assert agent._confirm_with_risk("mcp__luna_search__write", {"x": 1}) is True
     assert agent._confirm_with_risk("mcp__luna_search__write", {"x": 2}) is True
-    assert len(calls) == 3
+    assert len(calls) == 5
 
     agent.clear_session_approvals()
     assert agent._confirm_with_risk("mcp__luna_search__web_search", {"query": "c"}) is True
-    assert len(calls) == 4
+    assert len(calls) == 6
+    agent.mcp.upsert(MCPServer("demo", "demo", "http://localhost/mcp"))
+    assert agent._confirm_with_risk("mcp__luna_search__web_search", {"query": "c"})
+    assert len(calls) == 7

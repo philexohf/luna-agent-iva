@@ -35,3 +35,12 @@ def test_render_plot_blocks_unsafe_code_and_requires_project(tmp_path):
     ag.clear_current_project()
     out2 = ag.tool_map["render_plot"].handler({"code": "plt.plot([1],[1])"})
     assert "当前未打开项目" in out2 or "失败" in out2 or "错误" in out2
+
+def test_invalid_render_override_fails_before_code(tmp_path, monkeypatch):
+    from luna_industrial.industrial.render import plot_environment
+
+    monkeypatch.setenv("LUNA_RENDER_PYTHON", str(tmp_path / "missing-python"))
+    assert not plot_environment()["ok"]
+    agent, _ = _agent(tmp_path)
+    result = agent.tool_map["render_plot"].handler({"code": "plt.plot([1], [1])"})
+    assert "doctor" in result and "LUNA_RENDER_PYTHON" in result

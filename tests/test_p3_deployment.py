@@ -131,3 +131,39 @@ def test_deployment_server_routes(tmp_path):
     assert v.status_code == 200 and v.json()["deployment"]["verification"]["ok"] is True
     a = client.post(f"/api/deployments/{dep_id}/accept", json={"expected_display": "安装完成显示检测结果", "verifier": "qa"})
     assert a.status_code == 200 and a.json()["deployment"]["acceptance"]["status"] == "passed"
+
+def test_unverified_version_cannot_inherit_run_or_pass_acceptance(tmp_path):
+    agent, p, sol, old_id, _ = _setup(tmp_path)
+    agent.solutions.apply(sol.id, {"params": {"score_threshold": 0.93}})
+    agent.vision.run(model_id="builtin-anomaly-v1", images=["ok.png"], project_id=p.id,
+                     solution_id=sol.id, params={"score_threshold": 0.2})
+    check = agent.deployment.check(p.id, solution_id=sol.id)
+    assert next(c for c in check["checks"] if c["name"] == "solution_verified")["status"] == "warn"
+    package = agent.deployment.package(p.id, solution_id=sol.id, images=["ok.png"])
+    path = Path(package["package_dir"]) / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    assert not manifest["verified_by_run"] and manifest["source_run_id"] is None
+    # An old package may already contain a stale success flag.
+    manifest.update(verified_by_run=True, source_run_id=old_id, source_input_hash=agent.runs.get(old_id).input_hash)
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    record = agent.deployment.accept(package["deployment_id"], expected_display="OK")
+    assert record["verification"]["ok"]
+    assert record["acceptance"]["status"] == "failed"
+    assert [c["name"] for c in record["acceptance"]["checks"] if c["status"] == "fail"] == ["solution_verified_by_run"]
+
+
+def test_model_hash_change_invalidates_evidence(tmp_path, monkeypatch):
+    agent, p, sol, _, _ = _setup(tmp_path)
+    model = agent.vision.registry.get("builtin-anomaly-v1")
+    monkeypatch.setattr(type(model), "model_hash", lambda self: "changed")
+    check = agent.deployment.check(p.id, solution_id=sol.id)
+    assert next(c for c in check["checks"] if c["name"] == "solution_verified")["status"] == "warn"
+
+def test_accept_rejects_changed_verification_samples(tmp_path):
+    agent, p, sol, _, ws = _setup(tmp_path)
+    package = agent.deployment.package(p.id, solution_id=sol.id)
+    Image.new("RGB", (160, 160), (129, 129, 129)).save(ws / "ok.png")
+    accepted = agent.deployment.accept(package["deployment_id"], expected_display="OK")
+    assert accepted["verification"]["ok"] is True
+    assert accepted["acceptance"]["status"] == "failed"
+    assert not json.loads(agent.tool_map["solution_preview"].handler({"solution_id": sol.id}))["verified"]

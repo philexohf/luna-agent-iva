@@ -20,7 +20,7 @@ from .runs import RunStore
 from .solution import SolutionStore
 from .standalone import STANDALONE_SCRIPT
 from .util import atomic_write_json, atomic_write_text, file_sha256, now_iso, read_json, safe_segment
-from .vision.runner import ULTRALYTICS_FRAMEWORKS
+from .vision.runner import ULTRALYTICS_FRAMEWORKS, matches_evidence, normalize_params, verified_run
 
 _VERIFY_SCRIPT = '''#!/usr/bin/env python
 """部署包目标机自检脚本：检查依赖、模型哈希，并运行检测脚本核对结果。
@@ -119,7 +119,7 @@ def main() -> int:
         "model": model,
         "workspace": str(Path(args.workspace).resolve()),
         "checks": checks,
-        "results": [{"file": r.get("file"), "verdict": r.get("verdict"), "score": r.get("score")} for r in results],
+        "results": [{"file": r.get("file"), "sha256": r.get("sha256"), "verdict": r.get("verdict"), "score": r.get("score")} for r in results],
     }
     Path(args.output).write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
     print(json.dumps({"ok": ok, "checks": len(checks), "frames": len(results)}, ensure_ascii=False))
@@ -289,10 +289,12 @@ class DeploymentService:
             solution = items[0] if items else None
             add("solution", "pass" if solution else "warn", solution.name if solution else "项目暂无方案")
 
+        ver = None
         spec: dict[str, Any] = {}
         if solution is not None and solution.version > 0:
             try:
-                spec = self.solutions.get_version(solution.id, solution.version, user_id=user_id).spec
+                ver = self.solutions.get_version(solution.id, solution.version, user_id=user_id)
+                spec = ver.spec
             except KeyError:
                 spec = {}
         model_cfg = spec.get("model") if isinstance(spec.get("model"), dict) else {}
@@ -313,10 +315,9 @@ class DeploymentService:
             add("model", "warn", "方案未指定模型 id")
 
         if solution is not None:
-            related = self.runs.by_solution(project_id, solution.id, user_id=user_id)
-            latest = related[0] if related else None
+            latest = verified_run(self.runs, self.registry, project_id, ver, user_id) if ver and model_id else None
             if latest is None:
-                add("solution_verified", "warn", "方案尚无执行记录（未验证）")
+                add("solution_verified", "warn", "没有匹配当前版本、模型与参数的成功执行记录（未验证）")
             else:
                 add("solution_verified", "pass" if latest.status == "succeeded" else "warn",
                     f"最新 RunRecord {latest.id} status={latest.status}")
@@ -367,12 +368,9 @@ class DeploymentService:
         is_ultra = model.framework in ULTRALYTICS_FRAMEWORKS
         if model.framework != "builtin" and not is_ultra:
             raise DeploymentError(f"当前部署脚本仅支持 builtin / ultralytics 模型框架，{model.framework} 暂未支持")
-        from .vision.runner import normalize_params
-
         raw_params = spec.get("params") if isinstance(spec.get("params"), dict) else {}
         params = normalize_params(raw_params, model.framework)
-        related = self.runs.by_solution(project_id, solution.id, user_id=user_id)
-        latest_run = related[0] if related else None
+        latest_run = verified_run(self.runs, self.registry, project_id, ver, user_id, images=images or None)
         config_images = list(images or [])
         if not config_images and latest_run is not None:
             config_images = [item["file"] for item in latest_run.input_manifest]
@@ -407,7 +405,7 @@ class DeploymentService:
             digest = file_sha256(dst)
             model_meta["weights_path"] = f"model/{src.name}"
             weights.append({"file": f"model/{src.name}", "sha256": digest, "source": str(src)})
-            if digest != model.model_hash():
+            if digest != model_meta["model_hash"] or (latest_run and latest_run.model_hash != digest):
                 raise DeploymentError("模型权重哈希校验失败")
 
         cfg = {
@@ -588,9 +586,32 @@ class DeploymentService:
         verification = record.get("verification") or {}
         add("verification", bool(verification.get("ok")), f"returncode={verification.get('returncode')}")
         add("expected_display", bool(str(expected_display or "").strip()), str(expected_display or "未填写预期显示"))
-        add("solution_verified_by_run", bool(manifest.get("verified_by_run")), f"source_run={manifest.get('source_run_id')}")
+        source_id = manifest.get("source_run_id")
+        source_ok = False
+        if source_id and manifest.get("verified_by_run") is True:
+            try:
+                cfg = read_json(out_dir / "config" / "config.json")
+                ver = self.solutions.get_version(record["solution_id"], record["solution_version"], user_id=user_id)
+                run = self.runs.get(source_id, user_id=user_id)
+                model = record["model"]
+                def signatures(rows):
+                    return sorted((row["file"], row["sha256"], row["verdict"]) for row in rows)
 
-        passed = integrity_ok and weights_ok and bool(verification.get("ok")) and bool(str(expected_display or "").strip())
+                source_ok = (
+                    cfg["model"] == model == manifest["model"]
+                    and cfg["params"] == normalize_params(ver.spec.get("params"), model["framework"])
+                    and model["id"] == ver.spec["model"]["id"]
+                    and cfg["spec_hash"] == ver.spec_hash == manifest["spec_hash"]
+                    and manifest["version"] == ver.version and manifest["solution_id"] == ver.solution_id
+                    and run.input_hash == manifest["source_input_hash"]
+                    and signatures(run.results) == signatures(verification.get("results") or [])
+                    and matches_evidence(run, record["project_id"], ver, model["id"], model["model_hash"], cfg["params"])
+                )
+            except (KeyError, ValueError, TypeError, OSError):
+                source_ok = False
+        add("solution_verified_by_run", source_ok, f"source_run={source_id}")
+
+        passed = all(check["status"] == "pass" for check in checks)
         acceptance = {
             "status": "passed" if passed else "failed",
             "expected_display": str(expected_display or ""),

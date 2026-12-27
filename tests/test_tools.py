@@ -136,8 +136,14 @@ def test_full_closed_loop_with_export(tmp_path):
     diff = json.loads(tools["solution_diff"].handler({"solution_id": sid, "v1": 1, "v2": 2}))
     assert any(c["path"] == "params.score_threshold" for c in diff["changes"])
     preview = json.loads(tools["solution_preview"].handler({"solution_id": sid}))
-    assert preview["verified"] is True
+    assert preview["verified"] is False and preview["latest_run"] is None
     assert preview["recent_runs"][0]["run_id"] == run_id
+    old = json.loads(tools["solution_preview"].handler({"solution_id": sid, "version": 1}))
+    assert old["verified"] and old["latest_run"]["id"] == run_id
+    rec = runs.get(runner.run(model_id="builtin-anomaly-v1", images=["ok.png", "ng.png", "ng2.png"],
+                               project_id=p.id, solution_id=sid))
+    assert rec.solution_version == 2 and rec.params["score_threshold"] == 0.6
+    assert json.loads(tools["solution_preview"].handler({"solution_id": sid}))["verified"]
 
     exported = json.loads(tools["solution_export"].handler({"solution_id": sid}))
     assert exported["ok"] is True

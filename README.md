@@ -34,6 +34,8 @@ python cli.py doctor
 
 安装内容包括服务端、视觉和开发依赖。自检中 `mcp: false` 表示未安装可选的 MCP 客户端，首次启动前 `data_dir_exists: false` 也属正常。
 
+`doctor` 的 `render` 字段报告实际 PNG 绘图自检结果和所用解释器。默认先检查当前 Python，Windows 下失败时再检查 Conda 提供的 `CONDA_PYTHON_EXE`。可通过 `LUNA_RENDER_PYTHON` 指定唯一可信解释器的绝对路径。自检仅运行内置示例，用户绘图代码只执行一次。切换环境后请重启服务。
+
 ### 2. 构建 React 工作台（可选）
 
 需要完整工作台时准备 Node.js 和 npm，建议使用 Node.js 22.12+。首次使用或修改前端后执行：
@@ -118,7 +120,7 @@ with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False)
 | --- | --- |
 | [技能](industrial/prompts/skills/) | 内置需求澄清、方案设计、采集排障、YOLO 评估与阈值、部署验收、绘图与示意图六类 SOP。支持全局和项目级技能。 |
 | 知识库 | 检索工艺标准、设备手册和判定依据。默认使用 BM25，可通过 `LUNA_RAG_MODEL` 指定向量检索模型。 |
-| MCP | 注册外部服务工具。安装客户端后配置服务，外部调用按工具权限审批。 |
+| MCP | 注册外部服务工具。安装客户端后配置服务，外部调用按工具权限审批。只读 MCP 工具仅在同一会话、同一配置、同一工具和完全相同参数下复用批准。 |
 
 ## 接入模型与设备
 

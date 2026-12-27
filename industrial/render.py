@@ -8,6 +8,7 @@
 
 import ast
 import inspect
+from functools import lru_cache
 import os
 import shutil
 import subprocess
@@ -29,11 +30,6 @@ TTL_SECONDS = 24 * 3600
 _MAX_OUTPUT_CHARS = 4000
 _PLOT_FILENAME = "plot_code.py"
 _MAX_RENDER_MEMORY = 1536 * 1024 * 1024  # 1.5GB：正常绘图富余，拦截 OOM 攻击
-
-# 绘图硬依赖：包装模板无条件 import 这三个，模型代码又常用 np/pd。
-# render 用 sys.executable 起子进程 ⇒「启动服务用的解释器」直接决定绘图成败：
-# 换成没装 matplotlib 的解释器（如只装了主依赖的 .venv），每一次绘图都失败。
-_PLOT_REQUIRED = ("matplotlib", "numpy", "pandas")
 
 _ALLOWED_ROOT_IMPORTS = {"matplotlib", "numpy", "pandas", "math", "random", "cmath", "scipy", "cv2"}
 # 输入图片扩展名白名单（svg 排除：可内嵌脚本，不进入展示管道）
@@ -255,22 +251,47 @@ if img is None:
 """
 
 
-def _missing_plot_deps(required: tuple[str, ...] = _PLOT_REQUIRED) -> list[str]:
-    """当前解释器里缺失的绘图依赖（子进程同解释器，故此处结果与执行期一致）。
+_PLOT_PROBE = """
+import io
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy, pandas
+plt.plot([0, 1])
+out = io.BytesIO()
+plt.gcf().canvas.print_png(out)
+assert out.getvalue().startswith(bytes.fromhex("89504e470d0a1a0a"))
+"""
 
-    缺依赖时子进程只会回一句裸 ModuleNotFoundError，模型看到「绘图失败: No module
-    named matplotlib」会去改绘图代码——方向全错、白烧几轮。故在起子进程前先自检。
-    """
-    import importlib.util
 
-    missing = []
-    for mod in required:
-        try:
-            if importlib.util.find_spec(mod) is None:
-                missing.append(mod)
-        except (ImportError, ValueError):  # 冗余签名/命名空间包异常一律当缺失
-            missing.append(mod)
-    return missing
+@lru_cache(maxsize=4)
+def _probe_plot_python(executable: str) -> str:
+    """Run trusted probe only. Never retry user plotting code in a second interpreter."""
+    try:
+        proc = subprocess.run(
+            [executable, "-I", "-X", "utf8", "-c", _PLOT_PROBE], stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return str(exc)
+    if proc.returncode:
+        return proc.stderr.strip().splitlines()[-1][:300] if proc.stderr.strip() else f"exit {proc.returncode}"
+    return ""
+
+
+def plot_environment() -> dict[str, Any]:
+    override = os.environ.get("LUNA_RENDER_PYTHON", "").strip()
+    candidates = [override or sys.executable]
+    base = os.environ.get("CONDA_PYTHON_EXE")
+    if not override and os.name == "nt" and base and os.path.isabs(base) and base != sys.executable:
+        candidates.append(base)
+    errors = []
+    for exe in candidates:
+        error = _probe_plot_python(exe) if os.path.isabs(exe) else "需要绝对路径"
+        if not error:
+            return {"ok": True, "python": exe, "errors": errors}
+        errors.append(f"{exe}: {error}")
+    return {"ok": False, "python": None, "errors": errors}
 
 
 # dunder 拦截文案：判定逻辑一字未改，只把「为什么被拒 + 应当怎么改」说清。
@@ -331,7 +352,7 @@ def _validate_plot_code(code: str) -> str | None:
     return None
 
 
-def _run_plot_code(code: str, out_path: str, timeout: int, image_path: str | None = None) -> tuple[bool, str]:
+def _run_plot_code(code: str, out_path: str, timeout: int, image_path: str | None = None, *, executable: str) -> tuple[bool, str]:
     """subprocess 隔离执行绘图代码（临时目录 cwd + 超时 + 输出封顶），PNG 落在 out_path。
 
     image_path 提供时（服务端已校验的项目图片），注入 `img` 变量（cv2 加载的 BGR 数组）。
@@ -346,7 +367,7 @@ def _run_plot_code(code: str, out_path: str, timeout: int, image_path: str | Non
             f.write(wrapped)
         try:
             proc = subprocess.Popen(
-                [sys.executable, _PLOT_FILENAME],
+                [executable, "-I", "-X", "utf8", _PLOT_FILENAME],
                 cwd=tmp,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -546,18 +567,20 @@ def render_handler(
             "不允许文件读写、网络与系统调用。请改写代码后重试。"
         )
 
-    missing = _missing_plot_deps()
-    if missing:
+    environment = plot_environment()
+    if not environment["ok"]:
         return (
-            f"[render] 绘图环境缺依赖: {', '.join(missing)}——当前服务的解释器里没有装。\n"
-            "[指令] 这是环境问题、不是代码问题：请如实说明「绘图组件未安装」，"
-            "并提醒核对启动服务用的解释器（需 matplotlib/numpy/pandas）。不要反复改绘图代码重试。"
+            "[render] 绘图环境自检失败，请检查 matplotlib、numpy、pandas 和 DLL，"
+            "或设置 LUNA_RENDER_PYTHON 指向可用解释器。请运行 python cli.py doctor 查看详情。"
             + image_note
         )
 
     fname = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex}.png"
     out_path = os.path.join(generated_dir, fname)
-    ok, message = _run_plot_code(code, out_path, timeout, image_path=staged and os.path.join(generated_dir, staged))
+    ok, message = _run_plot_code(
+        code, out_path, timeout, image_path=staged and os.path.join(generated_dir, staged),
+        executable=environment["python"],
+    )
     if not ok:
         return (
             f"[render] {message}\n"

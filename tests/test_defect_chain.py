@@ -65,6 +65,7 @@ def test_defect_inspection_chain_full_loop_and_export(tmp_path):
         }}]},
         step_trial,
         step_review,
+        step_trial,
         "缺陷检测方案摘要：模型 builtin-anomaly-v1，按 RunRecord 判定，已定稿 v2。",
     ])
     agent = IndustrialAgent(
@@ -92,9 +93,11 @@ def test_defect_inspection_chain_full_loop_and_export(tmp_path):
     sol = solutions[0]
     assert sol.version == 2
     runs = agent.runs.list(p.id)
-    assert len(runs) == 1 and runs[0].status == "succeeded"
-    assert runs[0].solution_id == sol.id and runs[0].solution_version == 1
-    by_file = {r["file"]: r["verdict"] for r in runs[0].results}
+    assert len(runs) == 2 and all(r.status == "succeeded" and r.solution_id == sol.id for r in runs)
+    versions = {r.solution_version: r for r in runs}
+    assert versions[1].params["score_threshold"] == 0.5
+    assert versions[2].params["score_threshold"] == 0.55
+    by_file = {r["file"]: r["verdict"] for r in versions[2].results}
     assert by_file == {"ok.png": "OK", "ng.png": "NG"}
 
     tools = {t.name: t for t in agent.tools}
@@ -104,5 +107,6 @@ def test_defect_inspection_chain_full_loop_and_export(tmp_path):
     assert "逐图结果" in report and "ng.png" in report
     assert "真值评估" in report and "recall=1.0" in report
     manifest = json.loads((Path(exported["package_dir"]) / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["source_run_id"] == versions[2].id
     assert manifest["truth_metrics"]["precision"] == 1.0
     assert manifest["metrics"]["ng"] == 1

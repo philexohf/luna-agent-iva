@@ -79,7 +79,7 @@ def test_local_search_agent_approval_and_read(service, tmp_path):
     url = result["results"][0]["url"]
     page = json.loads(agent._execute_tool(read, {"url": url, "max_chars": 100}))
     assert page == {"url": url, "text": "x" * 100, "truncated": True}
-    assert approvals == [name, name]
+    assert approvals == [name, name, read]
     assert len(calls) == 2 and calls[1][1]["urls"] == [url]
 
 

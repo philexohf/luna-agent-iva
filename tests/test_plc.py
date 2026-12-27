@@ -323,3 +323,36 @@ def test_publish_only_complete_results(tmp_path, monkeypatch, fault):
         trigger.run_cycle(**kwargs)
         assert writes.index(("result_ready", False)) < writes.index(("reject", False))
         assert writes.index(("reject", False)) < writes.index(("result_ready", True))
+
+def test_cycle_excludes_parallel_capture_and_write(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from luna_industrial.industrial.acquisition import DeviceBusyError
+
+    _, acquisition, _, trigger, p = _setup(tmp_path)
+    plc = trigger._adapter("sim-plc-01")
+    waiting = threading.Event()
+    release = threading.Event()
+
+    def wait(**kwargs):
+        waiting.set()
+        return release.wait(5)
+
+    monkeypatch.setattr(plc, "wait_trigger", wait)
+    args = dict(project_id=p.id, camera_id="sim-camera-01", plc_id="sim-plc-01",
+                model_id="builtin-anomaly-v1")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(trigger.run_cycle, **args)
+        try:
+            assert waiting.wait(3)
+            with pytest.raises(DeviceBusyError):
+                trigger.run_cycle(**args)
+            with pytest.raises(DeviceBusyError):
+                acquisition.capture(project_id=p.id, camera_id=args["camera_id"])
+            with pytest.raises(DeviceBusyError):
+                trigger.write_signal(project_id=p.id, plc_id=args["plc_id"], signal="reject", value=True)
+            with pytest.raises(DeviceBusyError):
+                acquisition.reload()
+        finally:
+            release.set()
+        assert first.result()["ok"]
+    assert trigger.run_cycle(**args)["ok"]

@@ -24,6 +24,7 @@ from .session import SessionStore
 from .skills import SkillStore
 from .solution import SolutionStore
 from .tools import make_tools
+from .util import stable_hash
 from .vision.models import VisionModelRegistry
 from .vision.runner import VisionRunner
 
@@ -225,7 +226,7 @@ class IndustrialAgent(AgentCore):
             include_engine=True,
         )
 
-    def _approval_scope_key(self, name: str) -> str | None:
+    def _approval_scope_key(self, name: str, args: dict[str, Any]) -> str | None:
         if not name.startswith("mcp__"):
             return None
         parts = name.split("__")
@@ -234,7 +235,7 @@ class IndustrialAgent(AgentCore):
         tool = self.tool_map.get(name) if getattr(self, "tool_map", None) else None
         if tool is None or not getattr(tool, "readonly", False):
             return None
-        return "__".join(parts[:2])
+        return stable_hash([self.user_id, self.current_project_id, self.mcp.config_revision, name, args])
 
     def clear_session_approvals(self) -> None:
         self._session_approvals.clear()
@@ -242,7 +243,7 @@ class IndustrialAgent(AgentCore):
     def _confirm_with_risk(self, name: str, args: dict[str, Any]) -> bool:
         from .policy import risk_for
 
-        scope = self._approval_scope_key(name)
+        scope = self._approval_scope_key(name, args)
         if scope and scope in self._session_approvals:
             self._trace_event("approval.reuse", name, {"scope": scope, "session": True})
             return True
@@ -307,31 +308,24 @@ class IndustrialAgent(AgentCore):
         self._tools_sig = None
         return self.tools
 
+    def replace_history(self, messages: list[dict[str, Any]]) -> None:
+        self.clear_session_approvals()
+        self._compaction_summary = ""
+        self._compaction_boundary = 0
+        self._pruned_tools.clear()
+        self.messages = list(messages)
+        self.system_prompt = self._build_system_prompt()
+
     def set_current_project(self, project_id: str) -> None:
         project = self.projects.get(project_id, owner=self.user_id)
         self.current_project_id = project.id
-        self._session_approvals.clear()
-        self._tools_cache = None
-        self._tools_sig = None
-        self.messages.clear()
-        self._compaction_summary = ""
-        self._compaction_boundary = 0
-        restored = self.sessions.load_autosave(project.id, user_id=self.user_id)
-        if restored:
-            self.messages.extend(restored)
-        self.system_prompt = self._build_system_prompt()
+        self.replace_history(self.sessions.load_autosave(project.id, user_id=self.user_id))
         self.refresh_tools()
         self._trace_event("project.switch", project.id, {"name": project.name})
 
     def clear_current_project(self) -> None:
         self.current_project_id = None
-        self._session_approvals.clear()
-        self._tools_cache = None
-        self._tools_sig = None
-        self.messages.clear()
-        self._compaction_summary = ""
-        self._compaction_boundary = 0
-        self.system_prompt = self._build_system_prompt()
+        self.replace_history([])
         self.refresh_tools()
 
     # ---------- 系统提示 ----------

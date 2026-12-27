@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .project import ProjectStore
 from .util import atomic_write_json, now_iso, read_json, safe_segment
@@ -176,17 +176,18 @@ class RunStore:
                     return record
         raise KeyError(f"执行记录不存在: {run_id}")
 
-    def list(self, project_id: str, *, user_id: str = "default", limit: int = 50) -> list[RunRecord]:
+    def iter_recent(self, project_id: str, *, user_id: str = "default", limit: int | None = None) -> Iterator[RunRecord]:
         self.projects.get(project_id, owner=user_id)
         files = sorted(self._runs_dir(project_id).glob("*.json"), key=lambda p: p.stat().st_mtime)
-        items: list[RunRecord] = []
-        for path in reversed(files[-int(limit):]):
+        for path in reversed(files if limit is None else files[-int(limit):]):
             data = read_json(path)
             if isinstance(data, dict):
                 record = RunRecord.from_dict(data)
                 if record.owner == str(user_id):
-                    items.append(record)
-        return items
+                    yield record
+
+    def list(self, project_id: str, *, user_id: str = "default", limit: int = 50) -> list[RunRecord]:
+        return list(self.iter_recent(project_id, user_id=user_id, limit=limit))
 
     def by_solution(
         self,

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import threading
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from ..evaluation import match_labels, norm_verdict, sample_path
 from ..project import ProjectStore
+from ..solution import SolutionVersion
 from ..runs import RunRecord, RunStore
 from ..util import (
     atomic_write_json,
@@ -226,6 +229,52 @@ def _detect_builtin(image_path: Path, params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def matches_evidence(run: RunRecord, project_id: str, version: SolutionVersion, model_id: str,
+                     model_hash: str, params: dict[str, Any]) -> bool:
+    """Only a complete run of the exact release configuration counts as evidence."""
+    return bool(
+        run.status == "succeeded" and run.project_id == project_id
+        and run.solution_id == version.solution_id and run.solution_version == version.version
+        and run.spec_hash == version.spec_hash == stable_hash(version.spec)
+        and run.model_id == model_id and model_hash and run.model_hash == model_hash
+        and run.params == params and run.input_manifest
+        and run.input_hash == stable_hash(run.input_manifest)
+        and len(run.results) == len(run.input_manifest)
+        and all(src.get("file") and src.get("sha256") and src["file"] == result.get("file")
+                and src["sha256"] == result.get("sha256") and result.get("verdict") in ("OK", "NG")
+                for src, result in zip(run.input_manifest, run.results))
+    )
+
+
+def verified_run(runs: RunStore, registry: VisionModelRegistry, project_id: str, version: SolutionVersion,
+                 user_id: str, default_model: str = "builtin-anomaly-v1",
+                 images: list[str] | None = None) -> RunRecord | None:
+    spec = version.spec
+    cfg = spec.get("model") if isinstance(spec.get("model"), dict) else {}
+    try:
+        model = registry.get(str(cfg.get("id") or default_model))
+        if not model.available():
+            return None
+        params = normalize_params(spec.get("params"), model.framework)
+        digest = model.model_hash()
+    except (KeyError, ValueError, TypeError, OSError):
+        return None
+    workspace = runs.projects.workspace(project_id, owner=user_id)
+    selected = sorted(images) if images is not None else None
+    for run in runs.iter_recent(project_id, user_id=user_id):
+        if not matches_evidence(run, project_id, version, model.id, digest, params):
+            continue
+        if selected is not None and selected != [item["file"] for item in run.input_manifest]:
+            continue
+        try:
+            if all(file_sha256(resolve_within(workspace, item["file"])) == item["sha256"]
+                   for item in run.input_manifest):
+                return run
+        except (ValueError, OSError):
+            continue
+    return None
+
+
 class VisionRunner:
     def __init__(self, projects: ProjectStore, runs: RunStore, registry: VisionModelRegistry):
         self.projects = projects
@@ -399,6 +448,8 @@ class VisionRunner:
                 raise VisionError("参数错误: 方案不属于当前项目")
             version_num = int(solution_version or solution.version)
             ver = solutions.get_version(solution_id, version_num, user_id=user_id)
+            if params is None:
+                normalized = normalize_params(ver.spec.get("params"), model.framework)
             resolved_spec_hash = ver.spec_hash
             solution_version = version_num
         if not resolved_spec_hash:
@@ -425,6 +476,8 @@ class VisionRunner:
                     return run_id
                 image_path = workspace / item["file"]
                 outcome = self._execute(model, image_path, normalized, device=resolved_device)
+                if file_sha256(image_path) != item["sha256"]:
+                    raise VisionError(f"推理期间样本发生变化: {item['file']}")
                 outcome["verdict"] = _norm_verdict(outcome.get("verdict"))
                 results.append({
                     "file": item["file"],
@@ -460,13 +513,18 @@ class VisionRunner:
         paths: list[str] = []
         for index, result in enumerate(record.results):
             rel = result.get("file")
-            if not rel:
-                continue
-            image_path = workspace / str(rel)
-            if not image_path.is_file():
-                continue
+            if not rel or index >= len(record.input_manifest):
+                raise VisionError("检测记录缺少输入信息")
+            source = record.input_manifest[index]
+            try:
+                image = resolve_within(workspace, str(rel)).read_bytes()
+            except (ValueError, OSError) as exc:
+                raise VisionError(f"原始样本不可用: {rel}") from exc
+            if (rel != source.get("file") or source.get("sha256") != result.get("sha256")
+                    or hashlib.sha256(image).hexdigest() != source.get("sha256")):
+                raise VisionError(f"原始样本内容已变化，无法生成历史叠加图: {rel}")
             target = out_dir / overlay_filename(index, Path(str(rel)).name)
-            draw_overlay(image_path, result, target)
+            draw_overlay(BytesIO(image), result, target)
             paths.append(str(target))
         atomic_write_json(out_dir / "index.json", {"run_id": run_id, "overlays": paths})
         return paths
