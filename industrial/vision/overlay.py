@@ -23,6 +23,10 @@ def draw_overlay(image_path: str | Path | BinaryIO, result: dict[str, Any], out_
         if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
             continue
         x, y, w, h = [int(round(float(v))) for v in bbox]
+        for polygon in defect.get("polygons", []):
+            if len(polygon) >= 3:
+                points = [tuple(p) for p in polygon]
+                draw.line(points + points[:1], fill=(255, 210, 0), width=2)
         draw.rectangle([x, y, x + w, y + h], outline=color, width=max(2, min(canvas.size) // 200))
         label = f"{defect.get('type', 'defect')} {float(defect.get('score', 0)):.2f}"
         draw.text((x + 3, max(0, y - 12)), label, fill=color)

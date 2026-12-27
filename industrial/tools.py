@@ -19,6 +19,7 @@ from .diagnostics import DiagnosticsService
 from .export_scripts import ULTRALYTICS_STANDALONE_SCRIPT
 from .feedback import FeedbackStore
 from .experiments import Experiments
+from .training import TrainingService
 from .knowledge import KnowledgeService
 from .mcp.client import MCPManager
 from .requirements import assess_requirements
@@ -1256,6 +1257,28 @@ def make_tools(
 
     experiments = Experiments(solutions, vision_runner, user_id)
 
+    def training_handler(name):
+        def handle(args):
+            pid = ctx.pid(args)
+            service = TrainingService(projects, pid, user_id)
+            if name == "training_list":
+                return _json(service.history())
+            denied = ctx.approve(name, args)
+            if denied:
+                return denied
+            if name == "dataset_import":
+                return _json(service.from_file(args["manifest"]))
+            if name == "training_start":
+                if not job_manager:
+                    raise ValueError("未配置后台任务")
+                job = service.submit(job_manager, args["dataset_id"], user_id, args.get("backend", "probe"), args.get("epochs"))
+                return _json({"job_id": job.id, "status": job.status})
+            if name == "training_register":
+                model = service.register(args["training_id"])
+                return _json({"model_id": model.id, "sha256": model.sha256})
+            raise ValueError("未知训练操作")
+        return _safe(handle)
+
     def experiment_start(args):
         if job_manager is None:
             return _fail("任务管理器未装配")
@@ -2110,6 +2133,28 @@ def make_tools(
             cost_hint=_FREE,
             approval_tier=ApprovalTier.ALLOW,
             check_fn=lambda: feedback_store is not None,
+        ),
+        Tool(
+            name="dataset_import", description="从项目工作区 JSON 创建分组隔离的二分类训练数据集快照。",
+            parameters={"manifest": {"type": "string", "description": "工作区相对路径，含 name 和 samples，每行含 file、label、split、group，可选训练正例 roi"}},
+            handler=training_handler("dataset_import"), cost_hint=_CHEAP, approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="training_list", description="查看当前项目最近的数据集、训练结果和已注册模型 ID。",
+            parameters={}, handler=training_handler("training_list"), readonly=True,
+            cost_hint=_CHEAP, approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="training_start", description="离线训练二分类、微调、单类检测或实例分割。检测和分割需要全部 NG 的 polygons。",
+            parameters={"dataset_id": {"type": "string", "description": "已归档的数据集 ID"},
+                        "backend": {"type": "string", "description": "probe、finetune、detect 或 segment", "optional": True},
+                        "epochs": {"type": "integer", "description": "训练轮次 1 到 100，probe 固定 1", "optional": True}},
+            handler=training_handler("training_start"), cost_hint=_GPU, approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="training_register", description="确认后将训练权重注册到当前项目用于 vision_run，不部署。",
+            parameters={"training_id": {"type": "string", "description": "训练记录 ID"}},
+            handler=training_handler("training_register"), cost_hint=_CHEAP, approval_tier=ApprovalTier.ASK,
         ),
         Tool(
             name="experiment_start",

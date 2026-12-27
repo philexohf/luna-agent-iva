@@ -135,6 +135,41 @@ with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False)
 - 展开历史评估可查看误判明细。相同运行、来源和真值重复评估复用原记录，修改标签后重新评估会保留两份快照。通过 `GET /api/runs/{run_id}/evaluations` 可读取真值、样本清单和指标。
 - 新采集和推理的原图按项目归档。工作区替换或删除原图后仍可查看历史缩略图和生成叠加图。旧运行只在工作区原图哈希匹配时展示。部署验证仍检查当前工作区。
 
+### 本地模型训练
+
+打开「方案 → 模型训练」，输入项目工作区中的 JSON 清单路径。先把图片放入同一工作区。训练依赖 PyTorch、torchvision、scikit-learn、threadpoolctl、NumPy 和 Pillow。MobileNet 需要本机 torch hub 缓存 `mobilenet_v3_large-8738ca79.pth`。YOLO 需要 Ultralytics 和 OpenCV，本机验证使用 Ultralytics 8.4.255。不自动下载训练权重。
+
+| 后端 | 默认轮次 | 选择依据 |
+| --- | ---: | --- |
+| `probe` | 1 | 冻结 MobileNetV3，比较整图和可选的局部分类 |
+| `finetune` | 8 | 逐步解冻最后 3、7 个特征模块，按验证集准确率与召回率的较小值选轮次 |
+| `detect` | 20 | YOLOv8n 单类检测，320 输入，按验证集框 AP50 选轮次 |
+| `segment` | 12 | YOLOv8n-seg 单类实例分割，640 输入，按验证集掩膜 AP50 选轮次 |
+
+检测与分割从随机权重开始。所有集合的 NG 样本都要提供 `polygons`，例如 `"polygons":[[[0.1,0.2],[0.7,0.2],[0.4,0.8]]]`。每个多边形代表一个目标，每个点按原图宽高归一化，检测框由多边形外接矩形生成。OK 不应提供目标。位置标注用于训练监督和评估，推理时不作为输入。图像级准确率不能代替框或掩膜 AP50。
+
+下面是清单格式示例，仅用于说明字段。实际使用时请提供足够多的独立样本。
+
+```json
+{
+  "name": "外观检测 A",
+  "samples": [
+    {"file":"images/a.png","label":"OK","split":"train","group":"A"},
+    {"file":"images/b.png","label":"NG","split":"train","group":"B","roi":[0.2,0.1,0.6,0.5]},
+    {"file":"images/c.png","label":"OK","split":"val","group":"C"},
+    {"file":"images/d.png","label":"NG","split":"val","group":"D"},
+    {"file":"images/e.png","label":"OK","split":"test","group":"E"},
+    {"file":"images/f.png","label":"NG","split":"test","group":"F"}
+  ]
+}
+```
+
+- 同一工件或受试者使用相同的匿名 `group`。分组不可跨集合，完全相同的图片不可重复。每个集合都需有 OK 和 NG。也可以用归档的 `sample_id` 替代 `file`。
+- 只有训练集 NG 样本能提供可选的 `roi`，按左、上、右、下填写相对图片宽高的坐标。提供区域时同时训练整图及局部候选，缺少区域的训练正例只参与整图训练。验证与推理使用固定滑窗，无需人工输入病灶位置。
+- 确认导入会归档原图并保存数据集版本。选择后端并确认后，后台按验证集选择模型和阈值。测试集只用于复核入选模型，重复使用同一测试集会影响评估独立性。
+- 确认注册后在当前项目的「模型推理」中选择模型，参数 `{}` 使用训练阈值，也可指定 `{"threshold":0.5}`。项目模型目前支持本机推理，未接入离线部署打包。
+- 智能体工具为 `dataset_import`、`training_start`、`training_list`、`training_register`。对应接口为 `GET /api/projects/{pid}/training` 和同路径下的 `POST /import`、`POST /start`、`POST /register`，写操作分别传入 `manifest`、`dataset_id`、`training_id` 和 `confirm: true`。`/start` 可选 `backend` 和 `epochs`，默认 `probe`，除线性分类外支持 1 至 100 轮。
+
 ### 自动调参与多组参数实验
 
 在「方案」中选定方案，打开「参数实验」。先把有可靠标注的 OK、NG 样本加入回归集，确保工作区图片仍与标注时一致。一次实验支持 1 至 500 张图。

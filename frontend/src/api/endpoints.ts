@@ -6,6 +6,7 @@ import type {
   CycleRecord,
   EvaluationRecord,
   Experiment,
+  TrainingHistory,
   FeedbackRecord,
   InfoResponse,
   Job,
@@ -369,6 +370,13 @@ export const endpoints = {
   upsertModel: (payload: Record<string, unknown>) =>
     apiPost<{ ok: boolean; model: Record<string, unknown> }>('/api/models', payload),
   deleteModel: (modelId: string) => apiDelete<{ ok: boolean }>(`/api/models/${encodeURIComponent(modelId)}`),
+  training: (pid: string) => api<TrainingHistory>(`/api/projects/${pid}/training`),
+  importDataset: (pid: string, manifest: string) =>
+    apiPost<{ dataset: { id: string } }>(`/api/projects/${pid}/training/import`, { confirm: true, manifest }),
+  trainDataset: (pid: string, dataset_id: string, backend?: string, epochs?: number) =>
+    apiPost<{ job: Job }>(`/api/projects/${pid}/training/start`, { confirm: true, dataset_id, backend, epochs }),
+  registerTraining: (pid: string, training_id: string) =>
+    apiPost<{ model_id: string }>(`/api/projects/${pid}/training/register`, { confirm: true, training_id }),
   experiments: (sid: string) =>
     api<{ experiments: Experiment[]; active: Job | null }>(`/api/solutions/${sid}/experiments`),
   startExperiment: (sid: string, version: number, candidates?: unknown[]) =>

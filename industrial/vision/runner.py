@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from io import BytesIO
 from pathlib import Path
@@ -58,6 +59,11 @@ def normalize_params(params: dict[str, Any] | None, framework: str | None = None
         params = {}
     if not isinstance(params, dict):
         raise VisionError("参数错误: params 应为对象")
+    if framework in {"mobile_binary", "local_yolo"}:
+        value = params.get("threshold", .5)
+        if set(params) - {"threshold"} or type(value) not in (int, float) or not 0 < value <= 1:
+            raise VisionError("分类阈值 threshold 应在 (0, 1] 内")
+        return dict(params)
     if _is_ultralytics(framework):
         unknown = set(params) - set(ULTRALYTICS_PARAM_DEFAULTS)
         if unknown:
@@ -287,6 +293,8 @@ class VisionRunner:
         self.registry = registry
         self._yolo_cache: dict[str, Any] = {}
         self._yolo_lock = threading.Lock()
+        self._classifier = None
+        self._classifier_lock = threading.Lock()
 
     def models(self) -> list[dict[str, Any]]:
         return self.registry.list_models()
@@ -402,6 +410,17 @@ class VisionRunner:
         params: dict[str, Any],
         device: str = "cpu",
     ) -> dict[str, Any]:
+        if model.framework in {"mobile_binary", "local_yolo"}:
+            if model.framework == "local_yolo":
+                from .spatial import load_classifier
+            else:
+                from .mobile import load_classifier
+            key = (model.framework, model.sha256, device)
+            with self._classifier_lock:
+                if self._classifier is None or self._classifier[0] != key:
+                    self._classifier = key, load_classifier(model.path, device)
+                predict = self._classifier[1]
+            return predict(image_path, params)
         if model.framework == "builtin":
             return _detect_builtin(image_path, params)
         if _is_ultralytics(model.framework):
@@ -425,7 +444,11 @@ class VisionRunner:
     ) -> str:
         self.projects.get(project_id, owner=user_id)
         try:
-            model = self.registry.get(model_id)
+            if re.fullmatch(r"trained_[0-9a-f]{64}", model_id):
+                root = self.projects.workspace(project_id, owner=user_id).parent / "training"
+                model = VisionModelRegistry(root).get(model_id)
+            else:
+                model = self.registry.get(model_id)
         except KeyError as exc:
             raise VisionError(f"参数错误: 视觉模型不存在: {model_id}") from exc
         if not model.available():
@@ -433,7 +456,7 @@ class VisionRunner:
         normalized = normalize_params(params, model.framework)
         resolved_device = str(device or "cpu").strip()
         if resolved_device.lower() in ("", "auto"):
-            if _is_ultralytics(model.framework):
+            if model.framework in {"mobile_binary", "local_yolo"} or _is_ultralytics(model.framework):
                 try:
                     import torch  # type: ignore
 

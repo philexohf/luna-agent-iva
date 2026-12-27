@@ -111,6 +111,18 @@ export interface RunRecord {
   seed: number | null
 }
 
+export interface TrainingHistory {
+  dataset: Array<{
+    id: string; name: string
+    counts: Record<string, { OK: number; NG: number }>
+  }>
+  training: Array<{
+    id: string; dataset_id: string; created_at: string; backend?: string; epochs?: number
+    metrics: { selected: string; test: { accuracy: number; recall: number; fp: number; fn: number; box_ap50?: number; mask_ap50?: number } }
+  }>
+  model_details: Array<{ id: string; name: string; framework: string; available: boolean; training_id: string }>
+}
+
 export interface Experiment {
   id: string
   created_at: string

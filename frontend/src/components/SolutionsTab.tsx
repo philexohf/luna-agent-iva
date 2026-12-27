@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Button, Image, Input, Modal, Table, Tag, message } from 'antd'
 import { endpoints, type PreviewResponse, type SolutionDetail } from '../api/endpoints'
+import { TrainingPanel } from './TrainingPanel'
 import { ExperimentPanel } from './ExperimentPanel'
 import type { Solution } from '../api/types'
 
@@ -14,7 +15,9 @@ interface Props {
 
 const statusColor: Record<string, string> = { draft: 'default', previewing: 'blue', exported: 'green', archived: 'orange' }
 
-export function SolutionsTab({ projectId, models, refreshTick, onRefresh, onUnauthorized }: Props) {
+export function SolutionsTab({ projectId, models: shared, refreshTick, onRefresh, onUnauthorized }: Props) {
+  const [scoped, setScoped] = useState<{ pid: string; items: Props['models'] }>()
+  const models = scoped?.pid === projectId ? [...shared, ...scoped.items] : shared
   const [solutions, setSolutions] = useState<Solution[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [detail, setDetail] = useState<SolutionDetail | null>(null)
@@ -135,9 +138,10 @@ export function SolutionsTab({ projectId, models, refreshTick, onRefresh, onUnau
       setInferFiles(imgs)
       const available = models.filter((m) => m.available)
       const preferred = available.find((m) => m.id === 'yolov12-steel-defect') || available[0]
-      const modelId = inferModel || preferred?.id || ''
+      const chosen = available.find(m => m.id === inferModel) || preferred
+      const modelId = chosen?.id || ''
       setInferModel(modelId)
-      setInferParams(inferParamsFor(preferred?.framework))
+      setInferParams(inferParamsFor(chosen?.framework))
       setInferImages(imgs[0] ? [imgs[0].path] : [])
       setInferSolution(selectedId || '')
       setInferDevice('auto')
@@ -150,6 +154,7 @@ export function SolutionsTab({ projectId, models, refreshTick, onRefresh, onUnau
 
   const inferParamsFor = (framework?: string) => {
     const fw = String(framework || models.find((m) => m.id === inferModel)?.framework || '').toLowerCase()
+    if (fw === 'mobile_binary' || fw === 'local_yolo') return '{}'
     if (['ultralytics', 'yolo', 'yolov8', 'yolov11', 'yolov12'].includes(fw)) {
       return JSON.stringify({ conf: 0.25, iou: 0.45, imgsz: 640, max_det: 300 }, null, 2)
     }
@@ -275,7 +280,9 @@ export function SolutionsTab({ projectId, models, refreshTick, onRefresh, onUnau
   return (
     <div>
       <div className="panel-head">
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+          {projectId && <TrainingPanel key={projectId} pid={projectId} onError={handleErr}
+            onModels={items => setScoped({ pid: projectId, items })} />}
           <Button type="primary" size="small" onClick={() => setCreateOpen(true)} disabled={!projectId}>
             新建方案
           </Button>

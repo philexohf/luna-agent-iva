@@ -50,6 +50,7 @@ from .util import file_sha256, now_iso, resolve_within, safe_segment
 from .vision.models import VisionModel
 from .evaluation import history as evaluation_history
 from .experiments import Experiments
+from .training import TrainingService
 from .samples import SampleStore
 from .vision.runner import ULTRALYTICS_FRAMEWORKS, VisionError
 
@@ -1016,6 +1017,37 @@ def build_app(
             raise HTTPException(status_code=404, detail="执行记录不存在") from exc
         except VisionError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{pid}/training")
+    def training_history(request: Request, pid: str):
+        try:
+            return TrainingService(projects, pid, _uid(request)).history()
+        except KeyError as exc:
+            raise HTTPException(404, "项目不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/projects/{pid}/training/{action}")
+    def training_action(request: Request, pid: str, action: str, body: dict[str, Any] = Body(...)):
+        if body.get("confirm") is not True:
+            raise HTTPException(400, "导入、训练或注册需要显式确认")
+        uid = _uid(request)
+        try:
+            service = TrainingService(projects, pid, uid)
+            if action == "import":
+                return {"dataset": service.from_file(body.get("manifest"))}
+            if action == "start":
+                job = service.submit(_agent_for(uid).jobs, body.get("dataset_id"), uid,
+                                     body.get("backend", "probe"), body.get("epochs"))
+                return {"job": job.to_dict()}
+            if action == "register":
+                model = service.register(body.get("training_id"))
+                return {"model_id": model.id, "sha256": model.sha256}
+            raise HTTPException(404, "未知训练操作")
+        except KeyError as exc:
+            raise HTTPException(404, "项目或样本不存在") from exc
+        except (ValueError, TypeError, OSError) as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.post("/api/projects/{pid}/vision/run")
     def run_vision(request: Request, pid: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
