@@ -122,6 +122,19 @@ with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False)
 | 知识库 | 检索工艺标准、设备手册和判定依据。默认使用 BM25，可通过 `LUNA_RAG_MODEL` 指定向量检索模型。 |
 | MCP | 注册外部服务工具。安装客户端后配置服务，外部调用按工具权限审批。只读 MCP 工具仅在同一会话、同一配置、同一工具和完全相同参数下复用批准。 |
 
+### 追溯原图与评估质量
+
+打开工作台的执行记录详情，选择「评估回归集」，或输入工作区相对路径（如 `labels.json`）后选择「按真值评估」。真值文件示例：
+
+```json
+{"images/ok.png": "OK", "images/ng.png": "NG"}
+```
+
+- 以 NG 为正类。覆盖率为匹配数除以真值条数，准确率只统计已匹配样本。误检率为 FP / (FP + TN)，漏检率为 FN / (FN + TP)。分母为零时显示「—」。
+- 真值文件按路径匹配，建议使用完整相对路径。回归集另校验图片哈希，同名换图或旧条目缺少哈希时计入未匹配，需核实后重新加入回归集。
+- 展开历史评估可查看误判明细。相同运行、来源和真值重复评估复用原记录，修改标签后重新评估会保留两份快照。通过 `GET /api/runs/{run_id}/evaluations` 可读取真值、样本清单和指标。
+- 新采集和推理的原图按项目归档。工作区替换或删除原图后仍可查看历史缩略图和生成叠加图。旧运行只在工作区原图哈希匹配时展示。部署验证仍检查当前工作区。
+
 ## 接入模型与设备
 
 需要查询公开资料时，按 [Luna Search MCP 接入指南](luna-search-mcp/README.md) 启动本地搜索服务，在工作台「MCP」中选择「添加联网搜索」。该服务使用独立的 Tavily 密钥，与对话模型配置分开。
@@ -178,11 +191,14 @@ python cli.py chat --data-dir data --project-id PROJECT_ID --message "评估需�
 | 路径 | 内容 |
 | --- | --- |
 | `projects/<pid>/` | 项目配置、记忆、工作区（`captures/` 采集图片、`drawings/` 绘图产物、`downloads/` 联网下载文件）、上传附件（`uploads/`）、会话、方案、运行记录、检测周期和追踪记录 |
+| `projects/<pid>/samples/` | 样本元数据与按 SHA-256 去重的原图 |
+| `projects/<pid>/evaluations/` | 按运行保存的评估快照 |
 | `devices/cameras.json`、`devices/plcs.json` | 相机与 PLC 配置 |
 | `models/models.json`、`models/<model_id>/` | 视觉模型注册表与权重 |
 | `RAG/`、`skills/`、`mcp/` | 全局知识库、技能和外部服务配置 |
 | `llm_settings.json`、`llm_api_keys.json` | 对话模型设置与运行时密钥 |
 
+- 归档采用应用层只追加写入，数据盘需支持硬链接（如 NTFS）。删除工作区文件不会删除归档，当前没有自动清理策略，请预留磁盘空间并限制数据目录访问。
 - 默认监听本机。多人访问前配置认证和用户隔离，参考 [服务端](industrial/server.py) 的 `build_app` 参数 `auth_password` 和 `auth_users`。
 - 工作区文件操作受项目路径限制。敏感工具需要审批，设备 REST 接口需按接口定义显式确认。不要把对话阶段设置当作 REST 访问控制。
 - 妥善保管密钥和现场样图。默认的 `data/`、`logs/` 和根目录 `api_key.json` 已被 Git 忽略。使用自定义数据目录时另行检查忽略规则。

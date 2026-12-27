@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Button, Image, Modal, Progress, Table, Tag, message } from 'antd'
+import { Button, Image, Input, Modal, Progress, Table, Tag, message } from 'antd'
 import { endpoints } from '../api/endpoints'
-import type { Job, RunRecord } from '../api/types'
+import type { EvaluationRecord, Job, RunRecord } from '../api/types'
 
 interface Props {
   projectId: string | null
@@ -10,6 +10,62 @@ interface Props {
 }
 
 const jobColor: Record<string, string> = { queued: 'default', running: 'blue', succeeded: 'green', failed: 'red', cancelled: 'orange' }
+
+const percent = (n: number | null) => n === null ? '—' : (100 * n).toFixed(1) + '%'
+
+function Evaluations({ id, onError }: { id: string; onError: (e: unknown) => void }) {
+  const [rows, setRows] = useState<EvaluationRecord[]>([])
+  const [path, setPath] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [revision, setRevision] = useState(0)
+
+  useEffect(() => {
+    let active = true
+    endpoints.evaluations(id).then(data => {
+      if (active) setRows(data.evaluations)
+    }).catch(e => { if (active) onError(e) })
+    return () => { active = false }
+  }, [id, revision, onError])
+
+  async function evaluate(regression: boolean) {
+    setBusy(true)
+    try {
+      if (regression) {
+        const result = await endpoints.regressionEval(id)
+        if (!result.labeled) return message.info(String(result.note))
+      } else {
+        await endpoints.evaluateTruth(id, path.trim())
+      }
+      setRevision(n => n + 1)
+    } catch (e) {
+      onError(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section style={{ marginBlock: 16 }}>
+      <strong>质量评估</strong>
+      <div style={{ display: 'flex', gap: 8, marginBlock: 8 }}>
+        <Input placeholder="工作区真值文件，如 labels.json" value={path} onChange={e => setPath(e.target.value)} />
+        <Button disabled={busy || !path.trim()} onClick={() => evaluate(false)}>按真值评估</Button>
+        <Button disabled={busy} onClick={() => evaluate(true)}>评估回归集</Button>
+      </div>
+      {rows.map(({ id, source, truth_path, created_at, truth_hash, metrics: m }) => (
+        <details key={id}>
+          <summary style={{ cursor: 'pointer' }}>
+            {created_at.slice(0, 19).replace('T', ' ')} · {source === 'truth' ? truth_path : '回归集'}
+            {' · '}覆盖 {percent(m.coverage)} · 准确率 {percent(m.accuracy)} · 误检 {percent(m.false_positive_rate)} · 漏检 {percent(m.false_negative_rate)}
+          </summary>
+          <div title={truth_hash}>真值 {truth_hash.slice(0, 12)} · 匹配 {m.matched} · 未匹配 {m.unmatched_truth}</div>
+          {m.stale.length > 0 && <div>图片已变化或缺少哈希，需重新标注：{m.stale.join('、')}</div>}
+          {m.mismatches.map(x => <div key={x.file}>{x.file} · 期望 {x.expected} · 实测 {x.actual}</div>)}
+        </details>
+      ))}
+    </section>
+  )
+}
 
 export function RunsTab({ projectId, refreshTick, onUnauthorized }: Props) {
   const [runs, setRuns] = useState<RunRecord[]>([])
@@ -140,12 +196,13 @@ export function RunsTab({ projectId, refreshTick, onUnauthorized }: Props) {
                 { title: '缺陷数', width: 70, render: (_: unknown, r: RunRecord['results'][number]) => (r.defects || []).length },
               ]}
             />
+            {detail.status === 'succeeded' && <Evaluations key={detail.id} id={detail.id} onError={handleErr} />}
             {projectId && detail.results.length > 0 && (
               <div className="thumb-grid" style={{ marginTop: 10 }}>
                 <Image.PreviewGroup>
-                  {detail.results.slice(0, 12).map((r) => (
+                  {detail.results.slice(0, 12).map((r, i) => (
                     <div key={r.file} className="thumb-card">
-                      <Image src={endpoints.fileUrl(projectId, r.file)} height={110} style={{ objectFit: 'cover' }} />
+                      <Image alt="原始样本不可用" src={endpoints.runSampleUrl(detail.id, i)} height={110} style={{ objectFit: 'cover' }} />
                       <div className="cap">{r.file.split('/').pop()}</div>
                     </div>
                   ))}

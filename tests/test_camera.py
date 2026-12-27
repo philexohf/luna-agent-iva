@@ -85,6 +85,11 @@ def test_acquisition_service_capture_and_vision_chain(tmp_path):
         project_id=p.id,
     )
     rec = runs.get(run_id)
+    from luna_industrial.industrial.samples import SampleStore
+    store = SampleStore(projects, p.id, "default")
+    for frame, result in zip(acq["frames"], rec.results):
+        assert frame["sample_id"] == result["sample_id"]
+        assert store.get(frame["sample_id"]).acquisition_id == acq["acquisition_id"]
     assert [r["verdict"] for r in rec.results] == ["OK", "NG", "OK"]
 
 

@@ -131,11 +131,47 @@ def test_invalid_truth_is_not_ok(tmp_path):
             runner.metrics(rid, truth_path="truth.json")
 
 def test_overlay_requires_original_bytes(tmp_path):
+    projects, p, runs, runner, ws = _setup(tmp_path)
+    rid = runner.run(model_id="builtin-anomaly-v1", images=["ok.png"], project_id=p.id)
+    record = runner.get_run(rid)
+    original = (ws / "ok.png").read_bytes()
+    (ws / "ok.png").write_bytes((ws / "ng.png").read_bytes())
+    assert runner.overlay(rid)
+    (ws / "ok.png").unlink()
+    assert runner.sample_bytes(record, 0, "default") == original
+    from luna_industrial.industrial.samples import SampleStore
+    SampleStore(projects, p.id, "default").source(record.input_manifest[0]).write_bytes(b"bad")
+    with pytest.raises(VisionError, match="内容已变化"):
+        runner.overlay(rid)
+
+
+def test_legacy_overlay_requires_original_bytes(tmp_path):
     _, p, _, runner, ws = _setup(tmp_path)
     rid = runner.run(model_id="builtin-anomaly-v1", images=["ok.png"], project_id=p.id)
+    record = runner.get_run(rid)
+    from luna_industrial.industrial.util import stable_hash
+    record.input_manifest[0].pop("sample_id")
+    record.input_hash = stable_hash(record.input_manifest)
+    record.results[0].pop("sample_id")
+    runner.runs._save(record)
     (ws / "ok.png").write_bytes((ws / "ng.png").read_bytes())
     with pytest.raises(VisionError, match="内容已变化"):
         runner.overlay(rid)
     (ws / "ok.png").unlink()
     with pytest.raises(VisionError, match="不可用"):
         runner.overlay(rid)
+
+
+def test_sample_dedup_and_corruption(tmp_path):
+    from luna_industrial.industrial.samples import SampleStore
+
+    projects, p, _, _, ws = _setup(tmp_path)
+    store = SampleStore(projects, p.id, "default")
+    data = (ws / "ng.png").read_bytes()
+    first = store.archive("ng.png", data)
+    assert store.archive("ng.png", data) == first
+    copy = store.archive("copy.png", data)
+    assert copy.id != first.id and store.path(copy) == store.path(first)
+    store.path(first).write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="校验失败"):
+        store.archive("ng.png", data)

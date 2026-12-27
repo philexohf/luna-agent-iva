@@ -41,6 +41,24 @@ export interface Artifact {
   created_at: string
 }
 
+export interface EvaluationRecord {
+  id: string
+  source: 'truth' | 'regression'
+  truth_path: string | null
+  created_at: string
+  truth_hash: string
+  metrics: {
+    matched: number
+    unmatched_truth: number
+    stale: string[]
+    coverage: number
+    accuracy: number | null
+    false_positive_rate: number | null
+    false_negative_rate: number | null
+    mismatches: Array<{ file: string; expected: string; actual: string }>
+  }
+}
+
 export interface RunRecord {
   id: string
   project_id: string
@@ -51,12 +69,13 @@ export interface RunRecord {
   model_id: string
   model_hash: string
   input_hash: string
-  input_manifest: Array<{ file: string; size: number; sha256: string }>
+  input_manifest: Array<{ file: string; size: number; sha256: string; sample_id?: string }>
   params: Record<string, unknown>
   device: string
   status: string
   results: Array<{
     file: string
+    sample_id?: string
     sha256: string
     score: number
     verdict: string

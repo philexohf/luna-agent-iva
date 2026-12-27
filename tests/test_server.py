@@ -177,3 +177,55 @@ def test_project_and_session_context_remain_consistent(tmp_path):
     assert client.post(url, json=body).status_code == 200
     assert agent.messages == messages
     assert not agent._session_approvals and not agent._compaction_summary
+
+
+def test_evaluation_and_sample_history(tmp_path):
+    from PIL import Image
+
+    client, app = _client(tmp_path)
+    ag = app.state.agent
+    pid = ag.projects.create("samples").id
+    ws = ag.projects.workspace(pid)
+    img = ws / "a.png"
+    Image.new("RGB", (160, 160), "gray").save(img)
+    original = img.read_bytes()
+
+    def run():
+        return ag.vision.run(project_id=pid, images=["a.png"], model_id="builtin-anomaly-v1")
+
+    rid = run()
+    url = f"/api/runs/{rid}"
+    entry = ag.feedback.add_regression(pid, sample="a.png", expected_verdict="NG")
+    sid = entry["sample_id"]
+    assert client.get(f"/api/projects/{pid}/samples/{sid}").json()["sample"]["file"] == "a.png"
+    other = ag.projects.create("other").id
+    assert client.get(f"/api/projects/{other}/samples/{sid}").status_code == 404
+    assert client.get(url + "/samples/-1").status_code == 404
+    Image.new("RGB", (160, 160), "white").save(img)
+    second = run()
+    assert ag.vision.get_run(second).results[0]["sample_id"] != sid
+    stale = client.post(f"/api/runs/{second}/regression-eval").json()
+    assert stale["stale"] == ["a.png"] and stale["matched"] == 0 and stale["accuracy"] is None
+    img.unlink()
+    assert client.get(url + "/samples/0").content == original
+    reg = client.post(url + "/regression-eval").json()
+    assert reg["fn"] == 1 and reg["false_negative_rate"] == 1 and reg["false_positive_rate"] is None
+    path = ws / "labels.json"
+    api = url + "/evaluations"
+
+    def evaluate():
+        return client.post(api, json={"truth_path": path.name})
+
+    for invalid in ('{}', '{"a.png":"NG","a.png":"OK"}', '{"a.png":"OK","./a.png":"NG"}'):
+        path.write_text(invalid)
+        assert evaluate().status_code == 400
+    path.write_text('{"a.png":"OK"}')
+    first = evaluate().json()
+    assert first["accuracy"] == 1 and first["evaluation_id"] == evaluate().json()["evaluation_id"]
+    path.write_text('{"a.png":"NG","b.png":"OK"}')
+    changed = evaluate().json()
+    assert changed["coverage"] == 0.5 and changed["truth_hash"] != first["truth_hash"]
+    path.unlink()
+    history = client.get(api).json()["evaluations"]
+    assert len(history) == 3
+    assert next(r for r in history if r["id"] == first["evaluation_id"])["labels"] == {"a.png": "OK"}

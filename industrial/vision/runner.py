@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import threading
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from ..evaluation import match_labels, norm_verdict, sample_path
+from ..evaluation import evaluate, norm_verdict, sample_path
+from ..samples import SampleStore
 from ..project import ProjectStore
 from ..solution import SolutionVersion
 from ..runs import RunRecord, RunStore
@@ -292,6 +292,7 @@ class VisionRunner:
         if len(images) > MAX_IMAGES_PER_RUN:
             raise VisionError(f"参数错误: 单次最多 {MAX_IMAGES_PER_RUN} 张图")
         workspace = self.projects.workspace(project_id, owner=user_id)
+        samples = SampleStore(self.projects, project_id, user_id)
         manifest: dict[str, dict[str, Any]] = {}
         for raw in images:
             if not isinstance(raw, str) or not raw.strip():
@@ -310,11 +311,10 @@ class VisionRunner:
             if not resolved.is_file():
                 raise VisionError(f"参数错误: 图片不存在: {raw}")
             rel = resolved.relative_to(workspace.resolve()).as_posix()
-            manifest[rel] = {
-                "file": rel,
-                "size": resolved.stat().st_size,
-                "sha256": file_sha256(resolved),
-            }
+            try:
+                manifest[rel] = samples.archive(rel, resolved.read_bytes()).manifest()
+            except (ValueError, OSError, KeyError) as exc:
+                raise VisionError(f"无法归档样本 {rel}: {exc}") from exc
         ordered = [manifest[key] for key in sorted(manifest)]
         return workspace, ordered
 
@@ -437,7 +437,8 @@ class VisionRunner:
                     resolved_device = "cpu"
             else:
                 resolved_device = "cpu"
-        workspace, manifest = self._resolve_images(project_id, images, user_id)
+        _, manifest = self._resolve_images(project_id, images, user_id)
+        samples = SampleStore(self.projects, project_id, user_id)
         resolved_spec_hash = spec_hash or ""
         if solution_id is not None:
             from ..solution import SolutionStore
@@ -474,7 +475,9 @@ class VisionRunner:
                 if cancel_event is not None and cancel_event.is_set():
                     self.runs.fail(project_id, run_id, "用户取消", status="cancelled", user_id=user_id)
                     return run_id
-                image_path = workspace / item["file"]
+                image_path = samples.source(item)
+                if file_sha256(image_path) != item["sha256"]:
+                    raise VisionError("样本库内容校验失败")
                 outcome = self._execute(model, image_path, normalized, device=resolved_device)
                 if file_sha256(image_path) != item["sha256"]:
                     raise VisionError(f"推理期间样本发生变化: {item['file']}")
@@ -482,6 +485,7 @@ class VisionRunner:
                 results.append({
                     "file": item["file"],
                     "sha256": item["sha256"],
+                    "sample_id": item["sample_id"],
                     **outcome,
                 })
             ng = sum(1 for item in results if item.get("verdict") == "NG")
@@ -505,24 +509,29 @@ class VisionRunner:
     def get_run(self, run_id: str, *, user_id: str = "default") -> RunRecord:
         return self.runs.get(run_id, user_id=user_id)
 
+    def sample_bytes(self, record: RunRecord, index: int, user_id: str) -> bytes:
+        if not 0 <= index < min(len(record.results), len(record.input_manifest)):
+            raise VisionError("检测记录缺少输入信息")
+        if stable_hash(record.input_manifest) != record.input_hash:
+            raise VisionError("运行输入清单校验失败")
+        source = record.input_manifest[index]
+        if any(source.get(k) != record.results[index].get(k) for k in ("file", "sha256", "sample_id")):
+            raise VisionError("检测结果与输入不一致")
+        try:
+            return SampleStore(self.projects, record.project_id, user_id).read(source)
+        except ValueError as exc:
+            raise VisionError(str(exc)) from exc
+        except (KeyError, OSError) as exc:
+            raise VisionError("原始样本不可用") from exc
+
     def overlay(self, run_id: str, *, user_id: str = "default") -> list[str]:
         record = self.runs.get(run_id, user_id=user_id)
-        workspace = self.projects.workspace(record.project_id, owner=user_id)
         out_dir = self.projects.base_dir / "projects" / safe_segment(record.project_id, "project_id") / "runs" / "overlays" / safe_segment(run_id, "run_id")
         out_dir.mkdir(parents=True, exist_ok=True)
         paths: list[str] = []
         for index, result in enumerate(record.results):
             rel = result.get("file")
-            if not rel or index >= len(record.input_manifest):
-                raise VisionError("检测记录缺少输入信息")
-            source = record.input_manifest[index]
-            try:
-                image = resolve_within(workspace, str(rel)).read_bytes()
-            except (ValueError, OSError) as exc:
-                raise VisionError(f"原始样本不可用: {rel}") from exc
-            if (rel != source.get("file") or source.get("sha256") != result.get("sha256")
-                    or hashlib.sha256(image).hexdigest() != source.get("sha256")):
-                raise VisionError(f"原始样本内容已变化，无法生成历史叠加图: {rel}")
+            image = self.sample_bytes(record, index, user_id)
             target = out_dir / overlay_filename(index, Path(str(rel)).name)
             draw_overlay(BytesIO(image), result, target)
             paths.append(str(target))
@@ -558,54 +567,33 @@ class VisionRunner:
             raise VisionError(f"参数错误: 真值文件不存在: {truth_path}")
         import json
 
-        raw = json.loads(path.read_text(encoding="utf-8"))
         labels: dict[str, str] = {}
-        if isinstance(raw, dict) and isinstance(raw.get("labels"), dict):
-            raw = raw["labels"]
-        if isinstance(raw, dict):
-            for key, value in raw.items():
-                labels[sample_path(str(key))] = _norm_verdict(value)
-        elif isinstance(raw, list):
-            for item in raw:
-                if not isinstance(item, dict) or not item.get("file"):
-                    raise VisionError("Invalid truth entry")
-                labels[sample_path(str(item["file"]))] = _norm_verdict(item.get("verdict"))
-        else:
-            raise VisionError("参数错误: 真值文件应为 {文件名: OK/NG}、{labels: {...}} 或 [{file, verdict}]")
-        matched_labels = match_labels(record.results, labels)
-        tp = fp = tn = fn = matched = 0
-        for result in record.results:
-            rel = str(result.get("file", ""))
-            truth = matched_labels.get(sample_path(rel))
-            if truth is None:
-                continue
-            matched += 1
-            pred = _norm_verdict(result.get("verdict"))
-            if truth == "NG" and pred == "NG":
-                tp += 1
-            elif truth == "NG" and pred == "OK":
-                fn += 1
-            elif truth == "OK" and pred == "NG":
-                fp += 1
-            else:
-                tn += 1
-        precision = round(tp / (tp + fp), 6) if (tp + fp) else None
-        recall = round(tp / (tp + fn), 6) if (tp + fn) else None
-        accuracy = round((tp + tn) / matched, 6) if matched else None
-        return {
-            **base,
-            "labeled": True,
-            "truth_path": truth_path,
-            "matched": matched,
-            "unmatched_truth": max(0, len(labels) - matched),
-            "tp": tp,
-            "fp": fp,
-            "tn": tn,
-            "fn": fn,
-            "precision": precision,
-            "recall": recall,
-            "accuracy": accuracy,
-        }
+
+        def unique(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise VisionError(f"重复的真值字段: {key}")
+                obj[key] = value
+            return obj
+
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+            if isinstance(raw, dict) and isinstance(raw.get("labels"), dict):
+                raw = raw["labels"]
+            if isinstance(raw, dict):
+                raw = [{"file": key, "verdict": value} for key, value in raw.items()]
+            if not isinstance(raw, list):
+                raise VisionError("真值文件应为字典或数组")
+            for row in raw:
+                name = row.get("file") if isinstance(row, dict) else None
+                if not isinstance(name, str) or not name.strip() or sample_path(name) in labels:
+                    raise VisionError("无效或重复的真值路径")
+                labels[sample_path(name)] = _norm_verdict(row.get("verdict"))
+            metrics = evaluate(self.projects, record, labels, "truth", user_id, truth_path=truth_path)
+        except (ValueError, OSError) as exc:
+            raise VisionError(str(exc)) from exc
+        return {**base, **metrics, "truth_path": truth_path}
 
 
 def _norm_verdict(value: Any) -> str:

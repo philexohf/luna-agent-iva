@@ -4,6 +4,7 @@ import type {
   AuditItem,
   CameraInfo,
   CycleRecord,
+  EvaluationRecord,
   FeedbackRecord,
   InfoResponse,
   Job,
@@ -264,6 +265,11 @@ export const endpoints = {
     api<{ project_id: string; entries: RegressionEntry[] }>(`/api/projects/${pid}/regression`),
   addRegression: (pid: string, payload: Record<string, unknown>) =>
     apiPost<{ ok: boolean; entry: RegressionEntry }>(`/api/projects/${pid}/regression`, payload),
+  runSampleUrl: (runId: string, index: number) => `/api/runs/${runId}/samples/${index}`,
+  evaluations: (runId: string) =>
+    api<{ evaluations: EvaluationRecord[] }>(`/api/runs/${runId}/evaluations`),
+  evaluateTruth: (runId: string, truth_path: string) =>
+    apiPost<{ evaluation_id: string }>(`/api/runs/${runId}/evaluations`, { truth_path }),
   regressionEval: (runId: string) =>
     apiPost<Record<string, unknown>>(`/api/runs/${runId}/regression-eval`, {}),
   deployments: (pid: string) =>

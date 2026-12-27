@@ -16,9 +16,9 @@ from ..engine.tools import tool_cancelled
 from .adapters.camera import AdapterRegistry, CameraAdapter, default_registry
 from .adapters.camera.base import CameraError
 from .project import ProjectStore
+from .samples import SampleStore
 from .util import (
     atomic_write_json,
-    file_sha256,
     now_iso,
     read_json,
     resolve_within,
@@ -258,6 +258,7 @@ class AcquisitionService:
             record["applied_params"] = applied
             if progress:
                 progress(0.0, f"采集 {count} 帧")
+            samples = SampleStore(self.projects, project_id, user_id)
             for index in range(count):
                 if (cancel_event is not None and cancel_event.is_set()) or tool_cancelled():
                     raise AcquisitionError("用户取消")
@@ -267,9 +268,11 @@ class AcquisitionService:
                 target = out_dir / filename
                 target.write_bytes(frame.data)
                 rel_file = target.relative_to(workspace).as_posix()
+                rec = samples.archive(rel_file, frame.data, camera_id=camera_id, acquisition_id=acq_id)
                 record["frames"].append({
                     "file": rel_file,
-                    "sha256": file_sha256(target),
+                    "sha256": rec.sha256,
+                    "sample_id": rec.id,
                     "width": frame.width,
                     "height": frame.height,
                     "timestamp": frame.timestamp or now_iso(),

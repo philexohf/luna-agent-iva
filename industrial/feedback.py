@@ -7,7 +7,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .evaluation import match_labels, norm_verdict, sample_path
+from .samples import SampleStore
+from .evaluation import evaluate, match_labels, norm_verdict, sample_path
 from .project import ProjectStore
 from .runs import RunRecord, RunStore
 from .util import atomic_write_json, now_iso, read_json, resolve_within, safe_segment
@@ -276,9 +277,13 @@ class FeedbackStore:
         if not path.is_file():
             raise ValueError(f"参数错误: 样本文件不存在: {sample}")
         rel = path.relative_to(workspace).as_posix()
+        verdict = norm_verdict(expected_verdict)
+        archived = SampleStore(self.projects, project_id, user_id).archive(rel, path.read_bytes())
         entry = {
             "sample": rel,
-            "expected_verdict": norm_verdict(expected_verdict),
+            "sample_id": archived.id,
+            "sha256": archived.sha256,
+            "expected_verdict": verdict,
             "feedback_id": feedback_id,
             "note": str(note or ""),
             "added_at": now_iso(),
@@ -301,41 +306,7 @@ class FeedbackStore:
         regs = self.list_regression(record.project_id, user_id=user_id)
         if not regs:
             return {"run_id": run_id, "labeled": False, "note": "回归集为空，请先添加回归样本", "total": 0}
-        wanted: dict[str, str] = {}
-        for r in regs:
-            sample = str(r.get("sample") or "")
-            wanted[sample_path(sample)] = norm_verdict(r.get("expected_verdict"))
-        matched_labels = match_labels(record.results, wanted)
-        tp = fp = tn = fn = matched = 0
-        mismatches: list[dict[str, Any]] = []
-        for item in record.results:
-            rel = str(item.get("file", "")).replace("\\", "/")
-            truth = matched_labels.get(sample_path(rel))
-            if truth is None:
-                continue
-            matched += 1
-            pred = norm_verdict(item.get("verdict"))
-            if truth == "NG" and pred == "NG":
-                tp += 1
-            elif truth == "NG" and pred == "OK":
-                fn += 1
-                mismatches.append({"file": rel, "expected": truth, "actual": pred, "kind": "false_negative"})
-            elif truth == "OK" and pred == "NG":
-                fp += 1
-                mismatches.append({"file": rel, "expected": truth, "actual": pred, "kind": "false_positive"})
-            else:
-                tn += 1
-        return {
-            "run_id": run_id,
-            "labeled": True,
-            "total": matched,
-            "regression_size": len(regs),
-            "tp": tp,
-            "fp": fp,
-            "tn": tn,
-            "fn": fn,
-            "precision": round(tp / (tp + fp), 6) if (tp + fp) else None,
-            "recall": round(tp / (tp + fn), 6) if (tp + fn) else None,
-            "accuracy": round((tp + tn) / matched, 6) if matched else None,
-            "mismatches": mismatches,
-        }
+        labels = {sample_path(r["sample"]): norm_verdict(r["expected_verdict"]) for r in regs}
+        bindings = {sample_path(r["sample"]): r.get("sha256") for r in regs}
+        metrics = evaluate(self.projects, record, labels, "regression", user_id, bindings=bindings)
+        return {"run_id": run_id, **metrics, "total": metrics["matched"], "regression_size": len(regs)}

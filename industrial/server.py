@@ -12,11 +12,13 @@ import re
 import threading
 import time
 import uuid
+from dataclasses import asdict
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
 
 from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .acquisition import DeviceBusyError
@@ -46,6 +48,8 @@ from .runs import RunStore
 from .solution import SolutionStore
 from .util import file_sha256, now_iso, resolve_within, safe_segment
 from .vision.models import VisionModel
+from .evaluation import history as evaluation_history
+from .samples import SampleStore
 from .vision.runner import ULTRALYTICS_FRAMEWORKS, VisionError
 
 CONFIRM_TIMEOUT_SECONDS = 60.0
@@ -966,6 +970,52 @@ def build_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="执行记录不存在") from exc
 
+    @app.get("/api/projects/{pid}/samples/{sid}")
+    def sample_metadata(request: Request, pid: str, sid: str):
+        try:
+            return {"sample": asdict(SampleStore(projects, pid, _uid(request)).get(sid))}
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail="样本不可用") from exc
+
+    @app.get("/api/runs/{run_id}/samples/{index}")
+    def run_sample(request: Request, run_id: str, index: int):
+        from PIL import Image
+
+        uid = _uid(request)
+        try:
+            run = runs.get(run_id, user_id=uid)
+            data = _agent_for(uid).vision.sample_bytes(run, index, uid)
+            with Image.open(BytesIO(data)) as image:
+                mime = {"PNG": "image/png", "JPEG": "image/jpeg", "BMP": "image/bmp", "WEBP": "image/webp"}[image.format]
+                image.verify()
+        except (KeyError, VisionError, OSError, SyntaxError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail="原始样本不可用") from exc
+        return Response(data, media_type=mime, headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+
+    @app.get("/api/runs/{run_id}/evaluations")
+    def get_evaluations(request: Request, run_id: str):
+        uid = _uid(request)
+        try:
+            run = runs.get(run_id, user_id=uid)
+            return {"evaluations": evaluation_history(projects, run, uid)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="执行记录不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/runs/{run_id}/evaluations")
+    def evaluate_truth(request: Request, run_id: str, body: dict[str, Any] = Body(...)):
+        uid = _uid(request)
+        path = body.get("truth_path")
+        if not isinstance(path, str) or not path.strip():
+            raise HTTPException(status_code=400, detail="请指定真值文件路径")
+        try:
+            return _agent_for(uid).vision.metrics(run_id, truth_path=path, user_id=uid)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="执行记录不存在") from exc
+        except VisionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/projects/{pid}/vision/run")
     def run_vision(request: Request, pid: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         uid = _uid(request)
@@ -1325,6 +1375,8 @@ def build_app(
         ag = _agent_for(uid)
         try:
             return ag.feedback.evaluate_regression(run_id, user_id=uid)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="执行记录不存在") from exc
 
