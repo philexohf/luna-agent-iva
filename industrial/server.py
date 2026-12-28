@@ -346,6 +346,8 @@ def build_app(
             providers.append(entry)
         return {
             "provider": prov,
+            "edge_mode": getattr(ag.llm, "mode", "off"),
+            "edge_model": getattr(ag.llm, "local_model", ""),
             "model": model_name,
             "base_url": base,
             "has_api_key": has_key,
@@ -447,13 +449,23 @@ def build_app(
     def health() -> dict[str, Any]:
         return {"ok": True, "service": "luna-industrial", "time": now_iso()}
 
+    @app.get("/api/edge/metrics")
+    def edge_metrics(request: Request) -> dict[str, Any]:
+        from ..engine.edge import EdgeLLM
+        llm = _agent_for(_uid(request)).llm
+        if not isinstance(llm, EdgeLLM):
+            return {"mode": "off", "requests": []}
+        return {"mode": llm.mode, "model": llm.local_model, "workers": llm.slots.capacity,
+                "text_only": llm.text_only, "requests": llm.metrics()}
+
     @app.get("/api/info")
     def info(request: Request) -> dict[str, Any]:
         uid = _uid(request)
         ag = _agent_for(uid)
         llm_model = ""
         try:
-            llm_model = str(ag.llm.config.effective_model() or "")
+            llm_model = (ag.llm.local_model if getattr(ag.llm, "mode", None) == "local"
+                         else str(ag.llm.config.effective_model() or ""))
         except Exception:  # noqa: BLE001
             llm_model = ""
         return {

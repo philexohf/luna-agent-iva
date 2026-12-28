@@ -663,7 +663,8 @@ class AgentCore:
         outbound = self._repair_list(list(self._outbound_messages()))
         messages = [{"role": "system", "content": self.system_prompt}, *outbound]
         tools = [t.schema() for t in self.tools] if (allow_tools and self._tools_enabled) else None
-        response = self.llm.chat_stream(messages, tools=tools)
+        options = {"stop": cancel_event} if getattr(self.llm, "mode", None) == "local" else {}
+        response = self.llm.chat_stream(messages, tools=tools, **options)
         tool_calls: dict[int, dict[str, Any]] = {}
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -1100,7 +1101,8 @@ class AgentCore:
             # 首次请求 = 系统 prompt + 工具 schema 的固定开销（对话尚未增长）
             self._prefill_baseline = usage.prompt_tokens
             return False
-        context = int(self.llm.config.resolve_route().context_tokens)
+        context = (self.llm.local_context if getattr(self.llm, "mode", None) == "local"
+                   else int(self.llm.config.resolve_route().context_tokens))
         grow = max(usage.prompt_tokens - self._prefill_baseline, 0)
         budget = max(context - self._prefill_baseline, 1)
         return grow >= budget * 0.8

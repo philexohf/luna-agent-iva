@@ -99,15 +99,17 @@ export function ChatPanel({
 
   const currentModelLabel = useMemo(() => {
     if (llmSettings) {
+      if (llmSettings.edge_mode === 'local') return `本地 · ${llmSettings.edge_model}`
       const provider = llmSettings.providers.find((p) => p.id === llmSettings.provider)
       const item = provider?.models.find((m) => m.id === llmSettings.model)
+      if (llmSettings.edge_mode === 'hybrid') return `混合 · ${item?.label || llmSettings.model}`
       if (item) return item.label || item.id
     }
     return model || '选择模型'
   }, [llmSettings, model])
 
   const currentProviderHasKey = useMemo(() => {
-    if (!llmSettings) return true
+    if (!llmSettings || llmSettings.edge_mode === 'local') return true
     const provider = llmSettings.providers.find((p) => p.id === llmSettings.provider)
     return provider ? provider.has_api_key !== false : true
   }, [llmSettings])
@@ -496,11 +498,13 @@ export function ChatPanel({
                 <button
                   type="button"
                   className={`composer-select model-btn ${currentProviderHasKey ? '' : 'no-key'}`}
+                  disabled={llmSettings?.edge_mode === 'local'}
+                  title={llmSettings?.edge_mode === 'local' ? '本地模型由启动配置指定' : undefined}
                   onClick={() => void openModelMenu()}
                 >
                   <span className={`model-dot ${multimodal ? 'mm' : ''}`} />
                   <span className="model-text">{currentModelLabel}</span>
-                  <span className="chevron">▾</span>
+                  {llmSettings?.edge_mode !== 'local' && <span className="chevron">▾</span>}
                 </button>
                 {modelMenuOpen && llmSettings && (
                   <div className="model-menu">

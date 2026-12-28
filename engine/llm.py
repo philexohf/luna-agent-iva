@@ -372,18 +372,19 @@ class LLMClient:
                             int(getattr(usage, "total_tokens", 0) or 0) if usage else 0)
             self._report_usage(usage, request_type)
 
-    def _report_usage(self, usage, request_type: str) -> None:
+    def _report_usage(self, usage, request_type: str, *, provider=None, model=None, update_last=True) -> None:
         """流结束后上报用量记录；无 usage（provider 不支持或请求被取消）也记一条请求。"""
         route = self.config.resolve_route()
         record = UsageRecord(
-            provider=route.id,
-            model=route.model,
+            provider=provider or route.id,
+            model=model or route.model,
             request_type=request_type,
             prompt_tokens=int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0,
             completion_tokens=int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0,
             total_tokens=int(getattr(usage, "total_tokens", 0) or 0) if usage else 0,
         )
-        self.last_usage = record  # 实测 token 数（压缩触发依据，比字符启发式准确）
+        if update_last:
+            self.last_usage = record  # 后台子任务不能覆盖主会话的上下文计量
         if not self.usage_callback:
             return
         try:

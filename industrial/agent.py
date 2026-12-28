@@ -224,6 +224,7 @@ class IndustrialAgent(AgentCore):
             set_current_project=self.set_current_project,
             project_root=workspace,
             include_engine=True,
+            delegate=getattr(self.llm, "delegate", None),
         )
 
     def _approval_scope_key(self, name: str, args: dict[str, Any]) -> str | None:

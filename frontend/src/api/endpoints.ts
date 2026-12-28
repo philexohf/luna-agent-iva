@@ -215,6 +215,8 @@ export const endpoints = {
 
   settings: () =>
     api<{
+      edge_mode?: 'off' | 'local' | 'hybrid'
+      edge_model?: string
       provider: string
       model: string
       base_url: string

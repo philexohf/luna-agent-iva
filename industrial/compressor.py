@@ -47,6 +47,8 @@ class IndustrialCompressor:
         ]
         if self._chat_fn is not None:
             return str(self._chat_fn(messages) or "").strip()
+        if hasattr(self.llm, "summarize_local"):
+            return self.llm.summarize_local(messages)
         if self.llm is not None and hasattr(self.llm, "chat"):
             return str(self.llm.chat(messages) or "").strip()
         return ""

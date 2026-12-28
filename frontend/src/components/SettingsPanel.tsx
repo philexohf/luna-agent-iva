@@ -24,6 +24,7 @@ export function SettingsPanel({ open, onClose, onSaved, onUnauthorized }: Props)
   const [baseUrl, setBaseUrl] = useState('')
   const [apiKey, setApiKey] = useState('')
   const [hasKey, setHasKey] = useState(false)
+  const [edgeInfo, setEdgeInfo] = useState('')
   const [multimodal, setMultimodal] = useState(false)
   const [busy, setBusy] = useState(false)
 
@@ -37,6 +38,11 @@ export function SettingsPanel({ open, onClose, onSaved, onUnauthorized }: Props)
         setModel(data.model || '')
         setBaseUrl(data.base_url || '')
         setHasKey(data.has_api_key)
+        setEdgeInfo(data.edge_mode === 'local'
+          ? `当前对话仅使用本地模型 ${data.edge_model}。下方主模型设置在退出本地模式后生效。`
+          : data.edge_mode === 'hybrid'
+            ? `本地模型 ${data.edge_model} 处理摘要和并行分析。主模型可接收对话和分析结果。`
+            : '')
         setMultimodal(data.multimodal)
         setApiKey('')
       })
@@ -86,6 +92,7 @@ export function SettingsPanel({ open, onClose, onSaved, onUnauthorized }: Props)
   return (
     <Modal open={open} title="模型设置" okText="保存" confirmLoading={busy} onOk={() => void save()} onCancel={onClose} width={560}>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {edgeInfo && <div role="status">{edgeInfo}</div>}
         <div>
           <label className="muted">Provider</label>
           <select

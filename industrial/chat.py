@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..engine.llm import LLMClient, LLMConfig
+from ..engine.edge import configured_client
 from .agent import IndustrialAgent
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -49,8 +50,10 @@ def make_llm(
     api_key: str | None = None,
     required_key: bool = False,
 ) -> LLMClient:
-    key = api_key if api_key is not None else load_api_key(api_key_file, required=required_key)
-    return LLMClient(LLMConfig(provider=provider, model=model, base_url=base_url, api_key=key))
+    key = api_key
+    if key is None and provider == "deepseek" and os.getenv("LUNA_EDGE_MODE", "").strip().lower() != "local":
+        key = load_api_key(api_key_file, required=required_key)
+    return configured_client(LLMConfig(provider=provider, model=model, base_url=base_url, api_key=key))
 
 
 def auto_confirm(_name: str, _args: dict[str, Any]) -> bool:
@@ -146,6 +149,7 @@ def build_session(
         ask_callback=ask_callback,
         phase=phase,
         log_enabled=log_enabled,
+        tools_enabled=not getattr(llm_client, "text_only", False),
     )
     if chain:
         agent.set_chain_yaml(chain)

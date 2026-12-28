@@ -171,6 +171,7 @@ def make_tools(
     set_current_project: Callable[[str], None] | None = None,
     project_root: str | None = None,
     include_engine: bool = True,
+    delegate: Callable | None = None,
 ) -> list[Tool]:
     ctx = ToolContext(
         projects=projects,
@@ -2300,6 +2301,19 @@ def make_tools(
             todo_list=todo_list,
         ))
     tools.extend(industrial_tools)
+    if delegate is not None:
+        from ..engine.tools import tool_cancelled
+
+        def parallel_review(args):
+            return _json({"results": delegate(args["tasks"], cancelled=tool_cancelled)})
+
+        tools.append(Tool(
+            name="parallel_review",
+            description="并行分配独立的文本分析任务给本地模型。无工具和会话历史。结果会返回当前主模型，禁止传入未授权数据。",
+            parameters={"tasks": {"type": "array", "items": {"type": "string"},
+                                  "description": "1 至 8 条自包含子任务，每条最多 4096 字符"}},
+            handler=_safe(parallel_review), readonly=True, approval_tier=ApprovalTier.ASK,
+        ))
     if mcp_manager is not None:
         try:
             tools.extend(mcp_manager.to_tools())
