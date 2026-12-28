@@ -76,8 +76,9 @@ def probe_search(url: str = URL, timeout: float = 0.8) -> str | None:
         body = response.json()
     except ValueError:
         return "occupied"
-    info = body.get("result", {}).get("serverInfo", {}) if isinstance(body, dict) else {}
-    return "ok" if info.get("name") == "luna-search-mcp" else "occupied"
+    result = body.get("result") if isinstance(body, dict) else None
+    info = result.get("serverInfo") if isinstance(result, dict) else None
+    return "ok" if isinstance(info, dict) and info.get("name") == "luna-search-mcp" else "occupied"
 
 
 class SearchService:
@@ -108,8 +109,7 @@ class SearchService:
         self._on_ready = on_ready
         self._external_check_interval = max(0.0, float(external_check_interval))
         self._last_external_check = 0.0
-        self._lock = threading.Lock()
-        self._status_lock = threading.Lock()
+        self._lock = threading.RLock()
         self._state = "stopped"
         self._detail = ""
         self._proc: Any = None
@@ -151,59 +151,41 @@ class SearchService:
     def stop(self, timeout: float = 5.0) -> None:
         """只终止本实例拉起的子进程；外部实例不动。失败静默。可再次 start。"""
         with self._lock:
-            self._generation += 1  # 作废进行中的启动线程
-            proc = self._proc
-            self._proc = None
+            self._generation += 1
+            proc, self._proc = self._proc, None
             thread = self._thread
-        terminated = False
+            if proc is not None or self._state == "starting":
+                self._set("stopped", "搜索服务已停止")
+        # 旧线程在 spawn 返回时自行清理尚未登记的进程，不能清理新一轮的进程。
         if proc is not None:
             self._terminate(proc, timeout)
-            terminated = True
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
-        # 启动线程若在停止瞬间刚创建子进程，会在代号失效后自行终止；再兜底检查一次
-        with self._lock:
-            leftover = self._proc
-            self._proc = None
-        if leftover is not None:
-            self._terminate(leftover, timeout)
-            terminated = True
-        if not terminated:
-            with self._status_lock:
-                state = self._state
-            if state != "starting":
-                return
-        self._set("stopped", "搜索服务已停止")
 
     def status(self) -> dict[str, Any]:
-        with self._status_lock:
-            state, detail, proc = self._state, self._detail, self._proc
-        if state == "running" and proc is not None and proc.poll() is not None:
-            with self._lock:
-                still_mine = self._proc is proc
-                if still_mine:
-                    self._proc = None
-            if still_mine:  # 未由 stop() 终止却已退出：标记失败并释放句柄
+        with self._lock:
+            generation = self._generation
+            proc = self._proc
+            if self._state == "running" and proc is not None and proc.poll() is not None:
+                self._proc = None
                 release_process_handle(proc)
                 self._set("failed", self._exit_detail())
-            with self._status_lock:
-                state, detail, proc = self._state, self._detail, self._proc
-        elif state == "external" and self._external_check_due():
-            # 外部实例不归本实例管理，没有进程句柄可查，只能节流探活
-            if self._probe() != "ok":
-                self._set("stopped", "外部搜索服务已离线")
-                with self._status_lock:
-                    state, detail, proc = self._state, self._detail, self._proc
-        return {
-            "state": state,
-            "detail": detail,
-            "pid": getattr(proc, "pid", None) if state == "running" else None,
-        }
+            check = self._state == "external" and self._external_check_due()
+        if check and self._probe() != "ok":
+            with self._lock:
+                if self._generation == generation and self._state == "external":
+                    self._set("stopped", "外部搜索服务已离线")
+        with self._lock:
+            return {
+                "state": self._state,
+                "detail": self._detail,
+                "pid": getattr(self._proc, "pid", None) if self._state == "running" else None,
+            }
 
     # ---------- 内部实现 ----------
 
     def _set(self, state: str, detail: str = "") -> None:
-        with self._status_lock:
+        with self._lock:
             self._state = state
             self._detail = detail
 
@@ -215,7 +197,7 @@ class SearchService:
         if self._external_check_interval <= 0:
             return True
         now = time.monotonic()
-        with self._status_lock:
+        with self._lock:
             if now - self._last_external_check < self._external_check_interval:
                 return False
             self._last_external_check = now
@@ -261,27 +243,26 @@ class SearchService:
                 return
             # 1) 已有服务在跑：只标记 external，不重复拉起、也不接管
             found = self._probe()
-            if not self._current(generation):
-                return
-            if found == "ok":
-                self._set("external", "搜索服务已由外部启动")
-                with self._status_lock:
+            with self._lock:
+                if self._generation != generation:
+                    return
+                if found == "occupied":
+                    self._set("failed", "端口 8765 被其他程序占用，无法启动搜索服务")
+                    return
+                if found == "ok":
+                    self._set("external", "搜索服务已由外部启动")
                     self._last_external_check = time.monotonic()
+            if found == "ok":
                 self._notify_ready()
-                return
-            if found == "occupied":
-                self._set("failed", "端口 8765 被其他程序占用，无法启动搜索服务")
                 return
             # 2) 密钥与脚本预检：缺失时不拉起子进程
             key_ok, key_detail = tavily_key_available(self._key_file)
-            if not key_ok:
-                self._set("failed", key_detail)
-                return
-            if not Path(self._script).is_file():
-                self._set("failed", "缺少 luna-search-mcp/server.py")
-                return
-            if not self._current(generation):
-                return
+            with self._lock:
+                if self._generation != generation:
+                    return
+                if not key_ok or not Path(self._script).is_file():
+                    self._set("failed", key_detail or "缺少 luna-search-mcp/server.py")
+                    return
             # 3) 拉起子进程并等待 MCP initialize 就绪
             proc = self._spawn([sys.executable, str(self._script)], PROJECT_ROOT)
             reader = threading.Thread(target=self._read_output, args=(proc,),
@@ -306,24 +287,34 @@ class SearchService:
                         still_mine = self._generation == generation and self._proc is proc
                         if still_mine:
                             self._proc = None
-                    release_process_handle(proc)
                     if still_mine:
-                        self._set("failed", self._exit_detail())
+                        release_process_handle(proc)
+                        with self._lock:
+                            if self._generation == generation:
+                                self._set("failed", self._exit_detail())
                     return
                 if self._probe() == "ok":
-                    self._set("running", "已由工作台启动")
+                    with self._lock:
+                        if self._generation != generation or self._proc is not proc:
+                            return
+                        self._set("running", "已由工作台启动")
                     self._notify_ready()
                     return
                 time.sleep(0.25)
-            self._terminate(proc)
             with self._lock:
                 if self._generation != generation or self._proc is not proc:
                     return
                 self._proc = None
-            self._set("failed", "搜索服务启动超时")
+                self._set("failed", "搜索服务启动超时")
+            self._terminate(proc)
         except Exception as exc:  # noqa: BLE001 - 任何失败只记录状态，不影响主服务
-            if self._current(generation):
+            with self._lock:
+                if self._generation != generation:
+                    return
+                owned_proc, self._proc = self._proc, None
                 self._set("failed", f"{type(exc).__name__}: {exc}")
+            if owned_proc is not None:
+                self._terminate(owned_proc)
 
     def _terminate(self, proc: Any, timeout: float = 3.0) -> None:
         try:

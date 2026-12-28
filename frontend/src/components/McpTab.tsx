@@ -47,14 +47,32 @@ export function McpTab({ onUnauthorized }: { onUnauthorized: () => void }) {
     void load()
   }, [load])
 
-  // 启动中时轮询，直到搜索服务进入终态
+  // 仅查询本地托管状态，避免周期性探测所有远程 MCP。
   useEffect(() => {
-    if (service?.state !== 'starting') return
-    const timer = window.setTimeout(() => {
-      void load()
-    }, 1500)
-    return () => window.clearTimeout(timer)
-  }, [service, load])
+    const state = service?.state
+    if (state !== 'starting' && state !== 'external' && state !== 'running') return
+    let active = true
+    let timer: number
+    const poll = async () => {
+      try {
+        if (!document.hidden) {
+          const next = await endpoints.searchStatus()
+          if (!active) return
+          if (next.state !== state) await load()
+          else setService(next)
+        }
+      } catch (e) {
+        if (active && (e as { status?: number }).status === 401) {
+          onUnauthorized()
+          return
+        }
+      }
+      if (active) timer = window.setTimeout(poll, delay)
+    }
+    const delay = state === 'starting' ? 1500 : 15000
+    timer = window.setTimeout(poll, delay)
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [service?.state, load, onUnauthorized])
 
   const openEdit = (server?: MCPServerInfo) => {
     if (server) {

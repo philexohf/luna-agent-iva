@@ -212,3 +212,78 @@ def test_inspect_frozen_prediction_and_compare_candidate(setup):
     assert client.get(endpoint, params={"file": "../ng.png"}).status_code == 404
     with pytest.raises(KeyError):
         ag.vision.inspect_sample(base, "ng.png", user_id="other")
+
+
+def test_diagnosis_plan_adopt_and_retest(setup):
+    ag, client, sol, ws = setup
+    url = f"/api/solutions/{sol.id}/experiments"
+    (ws / "alias.png").write_bytes((ws / "ng.png").read_bytes())
+    ag.feedback.add_regression(sol.project_id, sample="alias.png", expected_verdict="NG")
+    Image.new("RGB", (48, 48), "black").save(ws / "control.png")
+    ag.feedback.add_regression(sol.project_id, sample="control.png", expected_verdict="NG")
+
+    def launch(**options):
+        current = client.get(url).json()["review"]
+        response = client.post(url, json=dict(confirm=True, version=current["version"],
+                                              context_id=current["context_id"], **options))
+        assert response.status_code == 200, response.text
+        job = ag.jobs.wait(response.json()["job"]["id"], timeout=15)
+        assert job.status == "succeeded", job.error
+        return client.get(url).json()
+
+    assert client.post(url, json={"baseline_only": True}).status_code == 400
+    for bad in ({"baseline_only": True, "candidates": [{}]}, {"baseline_only": "false"}):
+        assert client.post(url, json={"confirm": True, **bad}).status_code == 400
+    result = launch(baseline_only=True)
+    assert len(result["experiments"][0]["rows"]) == 1
+    assert result["experiments"][0]["recommended"] is None
+    diagnosis = result["review"]["diagnosis"]
+    assert json.loads(ag.tool_map["experiment_list"].handler({"solution_id": sol.id}))["review"]["diagnosis"] == diagnosis
+    miss, false_alarm = diagnosis["groups"]
+    assert miss["count"] == miss["no_box"] == 1 and miss["total"] == 2 and miss["rate"] == .5
+    assert miss["examples"][0]["gray_mean"] == 45 and miss["control"]["file"] == "control.png"
+    assert false_alarm["rate"] == 0 and len(result["review"]["errors"]) == 2
+    assert {"dark_threshold": 55} in diagnosis["patches"]
+    trial = launch(candidates=diagnosis["patches"])["experiments"][0]
+    assert trial["recommended"] and ag.solutions.get(sol.id).version == 1
+    assert client.post(f"{url}/{trial['id']}/adopt", json={"confirm": True}).status_code == 200
+    final = launch(baseline_only=True)["review"]
+    assert final["version"] == 2 and not final["errors"] and "diagnosis" not in final
+    assert sorted(final["gate"]["fixed"]) == ["alias.png", "ng.png"]
+
+
+def test_yolo_diagnosis_limits_representatives_and_handles_missing_class():
+    from types import SimpleNamespace
+    from luna_industrial.industrial.diagnosis import diagnose
+
+    def unavailable(index):
+        raise ValueError("missing snapshot")
+
+    run = SimpleNamespace(params={"conf": .25}, results=[
+        dict(file=str(i), sha256=str(i), verdict="NG", score=score, defects=[{"type": "mark"}] * 2)
+        for i, score in enumerate([.65, .35, .95])])
+    labels = {row["file"]: "OK" for row in run.results}
+    diagnosis = diagnose(run, labels, "yolo", unavailable)
+    miss, fp = diagnosis["groups"]
+    assert miss["rate"] is None and fp["rate"] == 1 and fp["types"] == [("mark", 3)]
+    assert [row["file"] for row in fp["examples"]] == ["1", "2"]
+    assert all(row["unavailable"] for row in fp["examples"])
+    assert diagnosis["patches"] == [{"conf": .35}]
+    run.params["conf"] = 1
+    assert not diagnose(run, labels, "yolo", unavailable)["patches"]
+
+
+def test_builtin_diagnosis_separates_area_and_image_score():
+    from types import SimpleNamespace
+    from luna_industrial.industrial.diagnosis import diagnose
+
+    def unavailable(index):
+        raise OSError()
+
+    run = SimpleNamespace(params=normalize_params({}), results=[
+        dict(file="miss", sha256="x", verdict="OK", score=.1, anomaly_ratio=.004, defects=[]),
+        dict(file="alarm", sha256="y", verdict="NG", score=.5, anomaly_ratio=.025, defects=[])])
+    diagnosis = diagnose(run, {"miss": "NG", "alarm": "OK"}, "builtin", unavailable)
+    assert {"min_area": 8} in diagnosis["patches"] and {"min_area": 32} not in diagnosis["patches"]
+    assert {"score_threshold": .6} in diagnosis["patches"]
+    assert len(candidates(run.params, "builtin", diagnosis["patches"])) == len(diagnosis["patches"]) + 1

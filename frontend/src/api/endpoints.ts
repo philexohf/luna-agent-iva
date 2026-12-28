@@ -388,8 +388,8 @@ export const endpoints = {
     apiPost<{ model_id: string }>(`/api/projects/${pid}/training/register`, { confirm: true, training_id }),
   experiments: (sid: string) =>
     api<{ experiments: Experiment[]; active: Job | null; review: ExperimentReview }>(`/api/solutions/${sid}/experiments`),
-  startExperiment: (sid: string, version: number, candidates?: unknown[], context_id?: string) =>
-    apiPost<{ job: Job }>(`/api/solutions/${sid}/experiments`, { confirm: true, version, candidates, context_id }),
+  startExperiment: (sid: string, version: number, candidates?: unknown[], context_id?: string, baseline_only?: boolean) =>
+    apiPost<{ job: Job }>(`/api/solutions/${sid}/experiments`, { confirm: true, version, candidates, context_id, baseline_only }),
   adoptExperiment: (sid: string, eid: string) =>
     apiPost<{ version: SolutionVersion }>(`/api/solutions/${sid}/experiments/${eid}/adopt`, { confirm: true }),
   experimentJob: (id: string) => api<{ job: Job }>(`/api/jobs/${id}`),
@@ -443,6 +443,7 @@ export const endpoints = {
   restoreDeviceSnapshot: (snapshot_id: string, project_id: string) =>
     apiPost<{ ok: boolean; snapshot_id: string; restored: string[] }>('/api/devices/restore', { snapshot_id, project_id, confirm: true }),
 
+  searchStatus: () => api<SearchServiceStatus>('/api/mcp/search/status'),
   mcpServers: () => api<{ servers: MCPServerInfo[]; service?: SearchServiceStatus }>('/api/mcp'),
   saveMcpServer: (payload: Record<string, unknown>) => apiPost<{ server: MCPServerInfo }>('/api/mcp', payload),
   testMcpServer: (sid: string) =>

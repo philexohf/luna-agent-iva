@@ -340,6 +340,7 @@ def test_mcp_endpoint_reports_search_service_status(tmp_path):
     app = build_app(data_dir=tmp_path / "data", llm=FakeLLM([]))
     client = TestClient(app)
     payload = client.get("/api/mcp").json()
+    assert client.get("/api/mcp/search/status").json() == payload["service"]
     assert payload["servers"] == []
     assert payload["service"] == {"state": "stopped", "detail": "", "pid": None}
 
@@ -410,3 +411,37 @@ def test_remote_search_config_never_starts_local_service(tmp_path):
     assert client.post("/api/mcp", json=remote).status_code == 200
     assert recording.started == 0
     assert recording.stopped == 1
+
+
+@pytest.mark.parametrize("body", [{"result": None}, {"result": {"serverInfo": []}}, [], {"result": 1}])
+def test_probe_rejects_malformed_initialize(monkeypatch, body):
+    import httpx
+    monkeypatch.setattr(httpx.Client, "post", lambda *a, **kw: httpx.Response(200, json=body))
+    assert probe_search() == "occupied"
+
+
+def test_late_probe_cannot_resurrect_stopped_service(tmp_path):
+    entered, resume = threading.Event(), threading.Event()
+    calls, ready = [], []
+    proc = FakeProc()
+
+    def probe():
+        calls.append(1)
+        if len(calls) == 1:
+            return None
+        entered.set()
+        resume.wait(3)
+        return "ok"
+
+    svc = SearchService(probe=probe, spawn=lambda *_: proc, key_file=_key_file(tmp_path),
+                        on_ready=lambda: ready.append(True))
+    svc.auto_start()
+    assert entered.wait(2)
+    svc.stop(timeout=0.01)
+    resume.set()
+    svc.wait(3)
+    assert proc.terminated and not ready
+    assert svc.status()["state"] == "stopped"
+    svc.auto_start()
+    svc.wait(3)
+    assert svc.status()["state"] == "external" and ready == [True]

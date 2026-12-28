@@ -4,7 +4,7 @@ import { endpoints } from '../api/endpoints'
 import type { ReviewTarget } from '../api/inspection'
 import { SampleReview } from './SampleReview'
 import { JobProgress } from './JobProgress'
-import type { Experiment, ExperimentReview, Job } from '../api/types'
+import type { DiagnosisSample, Experiment, ExperimentReview, Job } from '../api/types'
 
 interface Props {
   sid: string
@@ -15,9 +15,18 @@ interface Props {
 
 type Trial = Experiment['rows'][number]
 const percent = (n: number | null) => n === null ? '—' : (n * 100).toFixed(1) + '%'
-const changes = (row: Trial) => Object.entries(row.changes).map(([k, v]) => k + ' = ' + v).join('，')
+const changes = (row: Pick<Trial, 'changes'>) => Object.entries(row.changes).map(([k, v]) => k + ' = ' + v).join('，')
 
 function ReviewCard({ review, inspect }: { review: ExperimentReview; inspect: (target: ReviewTarget) => void }) {
+  const diagnosis = review.diagnosis
+  function sampleLink(sample: DiagnosisSample, expected: string, label: string) {
+    return <div key={sample.file}>
+      {label} · <Button type="link" size="small" style={{ height: 'auto', whiteSpace: 'normal', maxWidth: '100%' }}
+        onClick={() => inspect({ file: sample.file, run: review.run_id!, expected })}>{sample.file}</Button>
+      得分 {sample.score ?? '—'} · {sample.boxes} 个框 · {sample.gray_range
+        ? '灰度 ' + sample.gray_range.join('–') + '，均值 ' + sample.gray_mean : '原图统计不可用'}
+    </div>
+  }
   const current = review.gate?.candidate
   const previous = review.gate?.baseline
   return <section className="card" style={{ marginBlock: 12, overflowWrap: 'anywhere' }}>
@@ -30,6 +39,21 @@ function ReviewCard({ review, inspect }: { review: ExperimentReview; inspect: (t
       {previous && <>v{previous.version} 漏检 {previous.fn} / 误检 {previous.fp} → </>}
       v{current.version} 漏检 {current.fn} / 误检 {current.fp}
     </p>}
+    {diagnosis && review.run_id && <>
+      <strong>按图片内容去重后的误判分布</strong>
+      {diagnosis.groups.map(group => <div key={group.expected} style={{ marginBlock: 8 }}>
+        <Tag color={group.count ? 'orange' : 'default'}>{group.kind} {group.count} / {group.total} 张 {group.expected}
+          （{group.rate === null ? '无法计算' : percent(group.rate)}）</Tag>
+        {!!group.count && <>
+          无预测框 {group.no_box} 张
+          {group.types.map(([name, count]) => <span key={name}> · {name} {count} 张</span>)}
+          {group.examples.map(sample => sampleLink(sample, group.expected, '误判'))}
+          {group.control && sampleLink(group.control, group.expected, '同类判对')}
+        </>}
+      </div>)}
+      <div className="muted">选取误判得分最低和最高的图片。灰度和预测框仅供排查，不能单独确认根因。</div>
+      <ul>{diagnosis.advice.map(item => <li key={item}>{item}</li>)}</ul>
+    </>}
     {review.run_id && <details>
       <summary>查看当前误判和版本变化（{review.errors.length} 条误判）</summary>
       <div className="mono">{review.run_id}</div>
@@ -75,11 +99,11 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
     return () => { active = false }
   }, [sid, open, version, revision, onError])
 
-  function start() {
+  function start(plan?: Record<string, number>[], baselineOnly = false) {
     const context = review?.context_id
     if (!context || !review.ready || review.version !== version) return
-    let patches: unknown[] | undefined
-    if (custom.trim()) {
+    let patches: unknown[] | undefined = plan
+    if (!baselineOnly && !plan && custom.trim()) {
       try {
         patches = JSON.parse(custom)
         if (!Array.isArray(patches) || !patches.length || patches.length > 8) throw new Error()
@@ -89,12 +113,14 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
       }
     }
     Modal.confirm({
-      title: '在完整回归集上批量试跑？',
-      content: '将运行 v' + version + ' 和' + (patches ? ' ' + patches.length + ' 组候选' : '自动生成的候选') + '，保留运行及评估记录。当前方案不会被修改。',
+      title: baselineOnly ? '仅复测当前版本？' : '在完整回归集上批量试跑？',
+      content: baselineOnly ? <div>仅在完整回归集上运行 v{version} 一次，保存评估结果，不修改方案。</div> : <div>将运行 v{version} 和{patches ? patches.length + ' 组候选' : '自动生成的候选'}，保留运行及评估记录。当前方案不会被修改。
+        {patches && <div className="mono" style={{ overflowWrap: 'anywhere' }}>{JSON.stringify(patches)}</div>}
+      </div>,
       okText: '开始实验', cancelText: '取消',
       async onOk() {
         setBusy(true)
-        try { setJob((await endpoints.startExperiment(sid, version, patches, context)).job) }
+        try { setJob((await endpoints.startExperiment(sid, version, patches, context, baselineOnly)).job) }
         catch (e) { onError(e); setRevision(n => n + 1) }
         finally { setBusy(false) }
       },
@@ -112,7 +138,9 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
         try {
           const data = await endpoints.adoptExperiment(sid, report.id)
           message.success('已生成 v' + data.version.version + '，请重新试跑')
-          setOpen(false)
+          setSelected('')
+          setReview(undefined)
+          setRevision(n => n + 1)
           onApplied()
         } catch (e) { onError(e) }
         finally { setBusy(false) }
@@ -124,8 +152,17 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
     <Button size="small" onClick={() => setOpen(true)}>参数实验</Button>
     <Modal title={'参数实验 · v' + version} open={open} width={780} footer={null} onCancel={() => { setTarget(undefined); setOpen(false) }}>
       <Button size="small" onClick={() => setRevision(n => n + 1)} disabled={busy}>重新检查</Button>
+      <Button size="small" style={{ marginLeft: 8 }} disabled={busy || !!job || !review?.ready || review.version !== version}
+        onClick={() => start(undefined, true)}>仅复测当前版本</Button>
       {review && <ReviewCard review={review} inspect={setTarget} />}
       {review && review.version !== version && <p>方案版本已变化，请刷新方案后再试。</p>}
+      {!!review?.diagnosis?.patches.length && <section className="card">
+        <strong>建议的单参数对照实验</strong>
+        <p>{review.diagnosis.patches.map(patch => <Tag key={JSON.stringify(patch)}>{changes({ changes: patch })}</Tag>)}</p>
+        <Button disabled={busy || !!job || !review.ready || review.version !== version}
+          onClick={() => start(review.diagnosis!.patches)}>确认实验计划…</Button>
+        <span className="muted"> 仅使用上面的建议，逐组与当前版本对照。</span>
+      </section>}
       <p>留空自动搜索，或填写最多 8 组参数补丁。每组都从当前版本开始。</p>
       <Input.TextArea rows={2} disabled={busy || !!job} value={custom} onChange={e => setCustom(e.target.value)}
         placeholder={'例如 [{"min_area":8},{"min_area":32}]，YOLO 可使用 [{"conf":0.35}]'} />
@@ -134,7 +171,7 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
           setSelected('')
           setJob(null)
           setRevision(n => n + 1)
-        }} /> : <Button type="primary" loading={busy} disabled={!review?.ready || review.version !== version} onClick={start}>开始实验</Button>}
+        }} /> : <Button type="primary" loading={busy} disabled={!review?.ready || review.version !== version} onClick={() => start()}>开始实验</Button>}
       </div>
       {report && <>
         <Select style={{ width: '100%' }} value={report.id} onChange={setSelected}

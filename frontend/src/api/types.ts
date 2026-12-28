@@ -141,7 +141,32 @@ export interface SampleInspection {
   regions: Array<{ type: string; bbox: [number, number, number, number]; score: number }>
 }
 
+export interface DiagnosisSample {
+  file: string
+  score: number | null
+  boxes: number
+  gray_mean?: number
+  gray_range?: number[]
+}
+
+export interface Diagnosis {
+  groups: Array<{
+    kind: string
+    expected: string
+    count: number
+    total: number
+    rate: number | null
+    no_box: number
+    types: [string, number][]
+    examples: DiagnosisSample[]
+    control: DiagnosisSample | null
+  }>
+  patches: Record<string, number>[]
+  advice: string[]
+}
+
 export interface ExperimentReview {
+  diagnosis?: Diagnosis
   version: number
   ready: boolean
   context_id: string | null

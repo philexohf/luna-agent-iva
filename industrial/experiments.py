@@ -2,6 +2,7 @@
 
 from datetime import datetime
 
+from .diagnosis import diagnose
 from .evaluation import build_snapshot, norm_verdict, save_snapshot, verify_snapshot
 from .feedback import FeedbackStore
 from .quality import quality_gate
@@ -116,7 +117,7 @@ class Experiments:
             run = verified_run(self.runs, self.registry, sol.project_id, version, self.uid,
                                required_files=set(labels))
             if run is None:
-                steps.append("用当前方案试跑完整回归集，建立基线；也可确认后启动包含基线的参数实验")
+                steps.append("仅复测当前版本以建立基线，也可确认后启动包含基线的参数实验")
                 return report
             snapshot = build_snapshot(run, labels, "regression", bindings=bindings)
         except (ValueError, KeyError, TypeError, OSError):
@@ -132,25 +133,25 @@ class Experiments:
             steps.append("回归标注在检查期间发生变化，请刷新")
             return report
         report.update(gate=gate, errors=snapshot["metrics"]["mismatches"], run_id=run.id)
-        metrics = snapshot["metrics"]
-        if metrics["fn"]:
-            steps.append("优先复核漏检样本的标注与缺陷区域，再对照降低置信度阈值的效果" if framework in ULTRALYTICS_FRAMEWORKS
-                         else "优先复核漏检样本的标注、亮度与缺陷面积，再对照减小最小面积的效果")
-        if metrics["fp"]:
-            steps.append("复核误检区域是否属于正常纹理或反光，对照试跑时同步检查漏检是否增加")
+        if report["errors"]:
+            report["diagnosis"] = diagnose(
+                run, labels, framework, lambda index: self.vision.sample_bytes(run, index, self.uid)
+            )
         if not report["errors"] and gate["status"] == "pass":
             steps.append("回归集未发现误判，保留当前参数并用独立样本复核")
         elif gate["status"] != "pass":
             steps.append(gate["detail"])
         return report
 
-    def submit(self, jobs, sid, patches=None, *, expected_version=None, expected_context=None):
+    def submit(self, jobs, sid, patches=None, *, expected_version=None, expected_context=None, baseline_only=False):
         context, labels, bindings, base, framework = self._inputs(sid)
         if expected_version is not None and expected_version != context["version"]:
             raise ValueError("方案版本已变化，请刷新后再开始实验")
         if expected_context is not None and expected_context != stable_hash(context):
             raise ValueError("预检后方案、模型或回归集已变化，请刷新预检后重新确认")
-        params = candidates(base, framework, patches)
+        if not isinstance(baseline_only, bool) or (baseline_only and patches is not None):
+            raise ValueError("baseline_only 必须为布尔值，单独复测时不能指定候选")
+        params = [base] if baseline_only else candidates(base, framework, patches)
         return jobs.submit(lambda job: self._execute(job, context, labels, bindings, params),
                            owner=self.uid, kind="experiment", reuse_active=True,
                            metadata={**context, "trials": len(params), "params_hash": stable_hash(params)})
@@ -194,7 +195,9 @@ class Experiments:
         rows.sort(key=lambda r: (r["fn"], r["fp"], len(r["changes"]), r["index"]))
         best = next((r for r in rows if r["fn"] <= baseline["fn"] and r["fp"] <= baseline["fp"]
                      and r["fn"] + r["fp"] < baseline["fn"] + baseline["fp"]), None)
-        if len(set(labels.values())) < 2:
+        if len(rows) == 1:
+            note = "仅复测当前版本，请查看回归检查与误判分布"
+        elif len(set(labels.values())) < 2:
             best = None
             note = "缺少 OK 或 NG 样本，仅展示结果，不推荐采用"
         else:

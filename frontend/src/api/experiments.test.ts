@@ -52,3 +52,12 @@ it('rejects different images before fetching any pixels', async () => {
     .rejects.toThrow('运行样本不一致')
   expect(request).toHaveBeenCalledTimes(2)
 })
+
+it('requests exactly one version for a standalone regression check', async () => {
+  const request = vi.fn(async (_url: string, _init: RequestInit) => new Response('{}'))
+  vi.stubGlobal('fetch', request)
+  await endpoints.startExperiment('sol_1', 2, undefined, 'snapshot2', true)
+  expect(JSON.parse(String(request.mock.calls[0][1].body))).toEqual({
+    confirm: true, version: 2, context_id: 'snapshot2', baseline_only: true,
+  })
+})

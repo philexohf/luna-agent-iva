@@ -1190,7 +1190,7 @@ def build_app(
         try:
             job = Experiments(solutions, ag.vision, uid).submit(
                 ag.jobs, sid, body.get("candidates"), expected_version=body.get("version"),
-                expected_context=body.get("context_id")
+                expected_context=body.get("context_id"), baseline_only=body.get("baseline_only", False)
             )
             return {"job": job.to_dict()}
         except KeyError as exc:
@@ -1883,6 +1883,10 @@ def build_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # ---------- MCP ----------
+
+    @app.get("/api/mcp/search/status")
+    def search_status() -> dict[str, Any]:
+        return _search_service().status()
 
     @app.get("/api/mcp")
     def list_mcp() -> dict[str, Any]:
