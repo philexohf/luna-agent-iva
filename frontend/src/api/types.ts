@@ -182,7 +182,21 @@ export interface Experience {
   passed: boolean
 }
 
+export interface JointResult {
+  version: number
+  run_id: string
+  evidence_id: string
+  decision: string
+  roles: Array<{
+    name: string
+    facts: string[]
+    status?: 'ok' | 'timeout' | 'cancelled' | 'empty' | 'error'
+    suggestion?: string
+  }>
+}
+
 export interface ExperimentReview {
+  evidence_id?: string
   experience_preview?: Experience | null
   experiences?: Array<Experience & { reason: string; same_set: boolean }>
   diagnosis?: Diagnosis

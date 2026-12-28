@@ -4,7 +4,7 @@ import { endpoints } from '../api/endpoints'
 import type { ReviewTarget } from '../api/inspection'
 import { SampleReview } from './SampleReview'
 import { JobProgress } from './JobProgress'
-import type { DiagnosisSample, Experience, Experiment, ExperimentReview, Job } from '../api/types'
+import type { DiagnosisSample, Experience, Experiment, ExperimentReview, Job, JointResult } from '../api/types'
 
 interface Props {
   sid: string
@@ -92,6 +92,8 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [job, setJob] = useState<Job | null>(null)
+  const [joint, setJoint] = useState<Job | null>(null)
+  const [localReview, setLocalReview] = useState(false)
   const [review, setReview] = useState<ExperimentReview>()
   const [history, setHistory] = useState<Experiment[]>([])
   const [target, setTarget] = useState<ReviewTarget>()
@@ -111,6 +113,8 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
     endpoints.experiments(sid).then(data => {
       if (!active) return
       setReview(data.review)
+      setJoint(data.joint_review)
+      setLocalReview(data.local_review)
       setHistory(data.experiments)
       setJob(data.active)
     }).catch(e => { if (active) onError(e) }).finally(() => { if (active) setBusy(false) })
@@ -120,6 +124,26 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
   const preview = review?.experience_preview
   const saved = review?.experiences?.some(item => item.id === preview?.id)
   const disabled = busy || !!job || !review?.ready || review.version !== version
+
+  const reviewing = joint?.status === 'queued' || joint?.status === 'running'
+  const result = joint?.status === 'succeeded' ? joint.result as JointResult : null
+
+  function startReview(useModel: boolean) {
+    const id = review?.evidence_id
+    if (!id || disabled || reviewing) return
+    Modal.confirm({
+      title: useModel ? '启用本地模型联合评审？' : '启动四角色规则评审？',
+      content: (useModel ? '四个角色分别向本地模型发送统计摘要，不包含原图、文件名或对话。' : '仅在本机并行核对检测证据，不调用模型。') +
+        '结果保存在任务记录中，不会启动实验或修改方案。',
+      okText: '启动评审', cancelText: '取消',
+      async onOk() {
+        setBusy(true)
+        try { setJoint((await endpoints.startJointReview(sid, id, useModel)).job) }
+        catch (e) { onError(e); setRevision(n => n + 1) }
+        finally { setBusy(false) }
+      },
+    })
+  }
 
   function saveExperience(item: Experience) {
     Modal.confirm({
@@ -193,6 +217,27 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
       <Button size="small" style={{ marginLeft: 8 }} disabled={busy || !!job || !review?.ready || review.version !== version}
         onClick={() => start(undefined, true)}>仅复测当前版本</Button>
       {review && <ReviewCard review={review} inspect={setTarget} />}
+      {review?.evidence_id && <section className="card" style={{ marginBlock: 12, overflowWrap: 'anywhere' }}>
+        <strong>联合评审</strong>
+        {reviewing && joint ? <JobProgress key={joint.id} initial={joint} label="联合评审" onError={onError}
+          onFinish={() => setRevision(n => n + 1)} /> : <>
+          <Button size="small" style={{ marginLeft: 10 }} disabled={disabled} onClick={() => startReview(false)}>规则评审</Button>
+          {localReview && <Button size="small" style={{ marginLeft: 8 }} disabled={disabled}
+            onClick={() => startReview(true)}>规则与本地模型评审</Button>}
+        </>}
+        {result && result.evidence_id === review.evidence_id && <>
+          <p>v{result.version} · {result.run_id}</p>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(min(100%,270px),1fr))', gap: 12 }}>
+            {result.roles.map(role => <div key={role.name}>
+              <strong>{role.name}</strong>
+              {role.facts.map(fact => <div key={fact}>{fact}</div>)}
+              {role.status && <p className="muted">{role.status === 'ok' ? '本地模型建议 · ' + role.suggestion :
+                role.status === 'timeout' ? '本地模型超时，仅显示规则结果' : '本地模型未返回建议，仅显示规则结果'}</p>}
+            </div>)}
+          </div>
+          <p><strong>建议下一步</strong>　{result.decision}</p>
+        </>}
+      </section>}
       {review && review.version !== version && <p>方案版本已变化，请刷新方案后再试。</p>}
       {(preview || !!review?.experiences?.length) && <section className="card" style={{ marginBlock: 12 }}>
         <strong>项目检测经验</strong>

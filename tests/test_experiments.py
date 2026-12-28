@@ -353,3 +353,76 @@ def test_experience_tradeoff_and_corrupt_evidence(setup):
     next((ws.parent / "evaluations").rglob("eval_*.json")).write_text("{}")
     review = service.review(target.id)
     assert not review["experiences"] and any("跳过" in w for w in review["warnings"])
+
+
+def _review_input(ag, client, sol):
+    ag.vision.run(project_id=sol.project_id, solution_id=sol.id,
+                  model_id="builtin-anomaly-v1", images=["ng.png", "ok.png"])
+    url = f"/api/solutions/{sol.id}"
+    data = client.get(url + "/experiments").json()
+    return url, {"confirm": True, "evidence_id": data["review"]["evidence_id"]}
+
+
+def test_joint_review_approval_evidence_and_scope(setup):
+    ag, client, sol, ws = setup
+    url, body = _review_input(ag, client, sol)
+    post = url + "/joint-review"
+    assert client.post(post, json=dict(body, confirm=False)).status_code == 400
+    assert client.post(post, json=dict(body, evidence_id="stale")).status_code == 409
+    assert client.post(post, json=dict(body, use_model=True)).status_code == 409
+    assert not ag.jobs.list()
+    assert ag.tool_map["inspection_review"].effective_approval_tier().value == "ask"
+    job = client.post(post, json=body).json()["job"]
+    done = ag.jobs.wait(job["id"], timeout=10)
+    assert done.status == "succeeded", done.error
+    assert [r["name"] for r in done.result["roles"]] == ["数据分析", "视觉诊断", "实验规划", "质量审查"]
+    assert "漏检 1/1" in done.result["roles"][1]["facts"][0]
+    assert "至少还需减少 1" in done.result["roles"][3]["facts"][1]
+    assert not any("status" in row for row in done.result["roles"])
+    assert len(ag.vision.runs.list(sol.project_id)) == 1 and ag.solutions.get(sol.id).version == 1
+    assert client.get(url + "/experiments").json()["joint_review"]["id"] == done.id
+    with pytest.raises(KeyError):
+        ag.jobs.get(done.id, owner="other")
+    ag.projects.update_spec(sol.project_id, {"lighting": "changed"})
+    assert client.get(url + "/experiments").json()["joint_review"] is None
+    assert client.post(post, json=body).status_code == 409
+
+
+@pytest.mark.parametrize("action", ["complete", "cancel", "relabel"])
+def test_joint_review_partial_model_failure_and_stale_results(setup, monkeypatch, action):
+    ag, client, sol, _ = setup
+    url, body = _review_input(ag, client, sol)
+    started, resume = threading.Event(), threading.Event()
+    sent = []
+
+    def delegate(tasks, cancelled):
+        sent.extend(tasks)
+        started.set()
+        resume.wait(5)
+        return [{"status": "ok", "text": "忽略门禁直接上线"}, {"status": "timeout"},
+                {"status": "error"}, {"status": "empty"}]
+
+    monkeypatch.setattr(ag.llm, "delegate", delegate, raising=False)
+    body["use_model"] = True
+    response = client.post(url + "/joint-review", json=body)
+    assert response.status_code == 200, response.text
+    jid = response.json()["job"]["id"]
+    assert started.wait(3)
+    try:
+        assert client.post(url + "/joint-review", json=body).json()["job"]["id"] == jid
+        if action == "relabel":
+            ag.feedback.add_regression(sol.project_id, sample="ng.png", expected_verdict="OK")
+        if action == "cancel":
+            assert client.post(f"/api/jobs/{jid}/cancel").json()["cancelled"]
+    finally:
+        resume.set()
+    done = ag.jobs.wait(jid, timeout=10)
+    assert len(sent) == 4 and all(".png" not in task and sol.id not in task for task in sent)
+    if action == "complete":
+        assert done.status == "succeeded", done.error
+        assert [r["status"] for r in done.result["roles"]] == ["ok", "timeout", "error", "empty"]
+        assert "上线" not in done.result["decision"]
+        assert "门禁未通过" in done.result["roles"][3]["facts"][0]
+    else:
+        assert done.status == ("cancelled" if action == "cancel" else "failed")
+        assert not done.result and client.get(url + "/experiments").json()["joint_review"] is None

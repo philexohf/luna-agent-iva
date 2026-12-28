@@ -73,3 +73,15 @@ it('separates saving evidence from running an approved historical comparison', a
     confirm: true, version: 1, context_id: 'current', baseline_only: false, experience_id: 'note',
   })
 })
+
+it('pins joint review to the displayed evidence and opts into model use separately', async () => {
+  const request = vi.fn(async (_url: string, _init: RequestInit) => new Response('{}'))
+  vi.stubGlobal('fetch', request)
+  await endpoints.startJointReview('sol', 'proof')
+  await endpoints.startJointReview('sol', 'proof', true)
+  expect(request.mock.calls[0][0]).toBe('/api/solutions/sol/joint-review')
+  expect(request.mock.calls.map(call => JSON.parse(String(call[1].body)))).toEqual([
+    { confirm: true, evidence_id: 'proof', use_model: false },
+    { confirm: true, evidence_id: 'proof', use_model: true },
+  ])
+})

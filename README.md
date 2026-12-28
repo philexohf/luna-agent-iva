@@ -226,6 +226,21 @@ with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False)
 
 接口通过 `review.diagnosis` 返回分组、建议和候选。可将 `patches` 作为 `candidates` 提交。只复测时传 `baseline_only: true` 并省略 `candidates`。两种操作都应带上最新 `review.context_id`。
 
+#### 四角色联合评审
+
+完成当前方案的完整回归复测后，在「方案预览 → 参数实验 → 联合评审」选择「规则评审」。也可以对露娜说“请联合评审这次复测，先告诉我最应该解决的问题”。任务需要确认，支持取消。重新打开面板可继续查看同一份证据上的活动任务或最近一次成功结果。
+
+| 角色 | 核对内容 |
+|---|---|
+| 数据分析 | OK、NG 的样本构成，重复图片与未确认需求 |
+| 视觉诊断 | 去重后的误判分布、缺框情况、代表图相对同类判对图的灰度差 |
+| 实验规划 | 可复验经验数量、单参数对照候选与验证次序 |
+| 质量审查 | 误检和漏检距门禁上限的差距，以及相对基线新增和修复的误判 |
+
+默认模式只运行本机规则。按上文配置本地模型后，可以选择「规则与本地模型评审」。四个角色分别接收本角色的统计摘要，使用同一台本地推理服务，并行度由现有队列限制。角色没有工具权限，不接收图片、文件名或对话历史。图片复核仍需单独选择并确认发送。模型请求失败时保留规则结论，不自动改用云端。通过对话查看任务结果时，结果会进入当前主模型的上下文。
+
+规则决定建议的下一步，模型意见单独展示。评审不会运行新实验、修改参数、保存经验或部署。版本、需求、标注、运行或相关评估依据改变后，旧结果不再作为当前报告展示。历史任务仍可按任务 ID 查阅。
+
 #### 保存和复用项目检测经验
 
 在「方案预览 → 参数实验」中，新版本完成复测后，查看「项目检测经验」。只有同一模型和权重在同一回归集上的两个可比版本、且参数发生变化时，才会生成经验预览。点击「保存本次复测经验」并确认，保存版本、两次运行与评估标识、样本数、参数差异、门禁结果，以及修复和新增误判数。重复确认同一条记录不会产生副本。
@@ -314,6 +329,7 @@ python cli.py chat --data-dir data --project-id PROJECT_ID --message "评估需�
 | 附件与工作区文件 | `POST/GET/DELETE /api/projects/{pid}/uploads`、`GET/DELETE /api/projects/{pid}/files/{rel}`、`GET /api/projects/{pid}/files/{rel}?extract=1`；`POST /api/chat` 支持 `attachments` |
 | 推理与追溯 | `POST /api/projects/{pid}/vision/run`、`GET /api/runs/{run_id}` |
 | 参数实验 | `GET /api/solutions/{sid}/experiments` 查看预检报告与历史，`POST` 同一路径启动，`POST /api/solutions/{sid}/experiments/{eid}/adopt` 采用推荐。两个写操作均要求 `confirm: true` |
+| 联合评审 | `POST /api/solutions/{sid}/joint-review` 传入预检返回的 `review.evidence_id` 和 `confirm: true`。可选 `use_model: true` 启用本地模型。通过 `GET /api/jobs/{job_id}` 获取进度和报告 |
 | 项目检测经验 | 预检报告返回经验预览与项目历史。`POST /api/solutions/{sid}/experiences` 携带 `experience_id` 和 `confirm: true` 保存当前预览 |
 | 反馈与回归 | `/api/projects/{pid}/feedback`、`/api/projects/{pid}/regression`、`/api/runs/{run_id}/regression-eval` |
 | 诊断与交付 | `/api/projects/{pid}/diagnostics`、`/api/projects/{pid}/deployments` |

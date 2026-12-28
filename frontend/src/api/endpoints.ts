@@ -388,7 +388,9 @@ export const endpoints = {
   registerTraining: (pid: string, training_id: string) =>
     apiPost<{ model_id: string }>(`/api/projects/${pid}/training/register`, { confirm: true, training_id }),
   experiments: (sid: string) =>
-    api<{ experiments: Experiment[]; active: Job | null; review: ExperimentReview }>(`/api/solutions/${sid}/experiments`),
+    api<{ experiments: Experiment[]; active: Job | null; review: ExperimentReview; joint_review: Job | null; local_review: boolean }>(`/api/solutions/${sid}/experiments`),
+  startJointReview: (sid: string, evidence_id: string, use_model = false) =>
+    apiPost<{ job: Job }>(`/api/solutions/${sid}/joint-review`, { confirm: true, evidence_id, use_model }),
   startExperiment: (sid: string, version: number, candidates?: unknown[], context_id?: string, baseline_only?: boolean, experience_id?: string) =>
     apiPost<{ job: Job }>(`/api/solutions/${sid}/experiments`, { confirm: true, version, candidates, context_id, baseline_only, experience_id }),
   saveExperience: (sid: string, experience_id: string) =>

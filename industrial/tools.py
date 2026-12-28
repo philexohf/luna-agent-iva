@@ -18,6 +18,7 @@ from .deployment import DeploymentService
 from .diagnostics import DiagnosticsService
 from .export_scripts import ULTRALYTICS_STANDALONE_SCRIPT
 from .feedback import FeedbackStore
+from . import joint_review
 from .experiments import Experiments
 from .training import TrainingService
 from .knowledge import KnowledgeService
@@ -1280,6 +1281,16 @@ def make_tools(
             raise ValueError("未知训练操作")
         return _safe(handle)
 
+    def inspection_review(args):
+        if job_manager is None:
+            return _fail("任务管理器未装配")
+        denied = ctx.approve("inspection_review", args)
+        if denied:
+            return denied
+        job = joint_review.submit(experiments, job_manager, args["solution_id"], args["evidence_id"],
+                                  args.get("use_model", False), delegate)
+        return _json({"job_id": job.id, "status": job.status})
+
     def experiment_start(args):
         if job_manager is None:
             return _fail("任务管理器未装配")
@@ -1298,7 +1309,7 @@ def make_tools(
         return _json({"experiments": [{k: v for k, v in row.items() if k != "rows"}
                                       for row in experiments.history(sid)],
                       "active": experiments.active_job(job_manager, sid),
-                      "review": experiments.review(sid, job_manager)})
+                      "local_review": callable(delegate), "review": experiments.review(sid, job_manager)})
 
     def experience_save(args):
         denied = ctx.approve("experience_save", args)
@@ -2175,6 +2186,15 @@ def make_tools(
             name="training_register", description="确认后将训练权重注册到当前项目用于 vision_run，不部署。",
             parameters={"training_id": {"type": "string", "description": "训练记录 ID"}},
             handler=training_handler("training_register"), cost_hint=_CHEAP, approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="inspection_review",
+            description="基于完整回归记录并行评审数据、视觉、实验和质量，只读分析，返回后台 job_id。",
+            parameters={"solution_id": {"type": "string", "description": "方案 ID"},
+                        "evidence_id": {"type": "string", "description": "experiment_list 中的 review.evidence_id"},
+                        "use_model": {"type": "boolean", "optional": True,
+                                      "description": "明确获批且 local_review 可用时才启用本地模型摘要复核"}},
+            handler=_safe(inspection_review), cost_hint=_CHEAP, approval_tier=ApprovalTier.ASK,
         ),
         Tool(
             name="experiment_start",

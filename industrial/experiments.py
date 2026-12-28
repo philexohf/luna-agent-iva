@@ -142,6 +142,10 @@ class Experiments:
             report["diagnosis"] = diagnose(
                 run, labels, framework, lambda index: self.vision.sample_bytes(run, index, self.uid)
             )
+        report["evidence_id"] = stable_hash([
+            report["context_id"], project.spec, run.id, gate, snapshot["id"],
+            report.get("diagnosis"), report["experiences"],
+        ])
         if not report["errors"] and gate["status"] == "pass":
             steps.append("回归集未发现误判，保留当前参数并用独立样本复核")
         elif gate["status"] != "pass":

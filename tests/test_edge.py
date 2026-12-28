@@ -168,3 +168,45 @@ def test_close_and_transport_timeout():
     mock_local(llm, timeout)
     assert llm.delegate(["x"]) == [{"status": "timeout"}]
     assert llm.slots.active == 0
+
+
+def test_joint_review_uses_parallel_local_workers_without_history(tmp_path, monkeypatch):
+    from PIL import Image
+
+    llm = client()
+    monkeypatch.setattr(LLMClient, "_ensure_client", lambda self: pytest.fail("unexpected cloud request"))
+    barrier = threading.Barrier(2)
+    prompts = []
+
+    def handler(request):
+        args = json.loads(request.content)
+        assert len(args["messages"]) == 2 and "tools" not in args
+        prompts.append(args["messages"][-1]["content"])
+        barrier.wait(timeout=3)
+        return fake_stream(request)
+
+    mock_local(llm, handler)
+    app = build_app(data_dir=tmp_path, llm=llm)
+    ag = app.state.agent
+    project = ag.projects.create("private-project")
+    files = ["private-ok.png", "private-ng.png"]
+    for file, label, level in zip(files, ("OK", "NG"), (120, 45)):
+        Image.new("RGB", (48, 48), (level,) * 3).save(ag.projects.workspace(project.id) / file)
+        ag.feedback.add_regression(project.id, sample=file, expected_verdict=label)
+    model = "builtin-anomaly-v1"
+    sol = ag.solutions.create(project.id, "private-solution", {"model": {"id": model}})
+    ag.vision.run(project_id=project.id, solution_id=sol.id, model_id=model, images=files)
+    with TestClient(app) as api:
+        url = f"/api/solutions/{sol.id}"
+        data = api.get(url + "/experiments").json()
+        assert data["local_review"]
+        response = api.post(url + "/joint-review", json={
+            "confirm": True, "evidence_id": data["review"]["evidence_id"], "use_model": True})
+        job = ag.jobs.wait(response.json()["job"]["id"], timeout=12)
+        assert job.status == "succeeded", job.error
+        assert len(set(prompts)) == 4 and all("private-" not in text for text in prompts)
+        assert all(role["status"] == "ok" for role in job.result["roles"])
+        assert api.get(url + "/experiments").json()["joint_review"]["id"] == job.id
+        assert len(llm.metrics()) == 4 and all(row["route"] == "edge" for row in llm.metrics())
+        assert llm.slots.active == 0
+    ag.jobs.shutdown()
