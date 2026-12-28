@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from 'react'
+import { act, type ButtonHTMLAttributes } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { endpoints } from '../api/endpoints'
@@ -7,7 +7,9 @@ import type { Job } from '../api/types'
 import { JobProgress } from './JobProgress'
 
 vi.mock('antd', () => ({
-  Button: 'button', Progress: () => null,
+  Button: ({ loading, disabled, children, onClick }: ButtonHTMLAttributes<HTMLButtonElement> & { loading?: boolean }) =>
+    <button disabled={disabled || loading} onClick={onClick}>{children}</button>,
+  Progress: () => null,
   message: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
 }))
 

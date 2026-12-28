@@ -137,7 +137,11 @@ class Experiments:
             steps.append("回归标注在检查期间发生变化，请刷新")
             return report
         report.update(gate=gate, errors=snapshot["metrics"]["mismatches"], run_id=run.id)
-        report["experience_preview"] = experience.preview(self, context, project.spec, report)
+        try:
+            report["experience_preview"] = experience.preview(self, context, project.spec, report)
+        except (KeyError, ValueError, TypeError, OSError):
+            report["experience_preview"] = None
+            warnings.append("无法核验历史运行记录，已跳过经验预览。请检查记录后重试。")
         if report["errors"]:
             report["diagnosis"] = diagnose(
                 run, labels, framework, lambda index: self.vision.sample_bytes(run, index, self.uid)

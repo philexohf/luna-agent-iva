@@ -27,6 +27,9 @@ def diagnose(run, labels, framework, read):
     """Count each hash once. Decode only score extremes and one same-label control per group."""
     unique = {}
     for index, item in enumerate(run.results):
+        # A run may include unlabelled aliases. Keep the original sample index.
+        if item["file"] not in labels:
+            continue
         previous = unique.setdefault(item["sha256"], (index, item))
         if previous[1]["verdict"] != item["verdict"]:
             return dict(groups=[], patches=[], advice=["相同图片出现不同判定，请先检查推理一致性并复测"])

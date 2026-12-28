@@ -26,6 +26,33 @@ def setup(tmp_path):
     ag.jobs.shutdown()
 
 
+@pytest.mark.parametrize("extra,alias", [("aaa.png", False), ("aaa.png", True), ("zzz.png", True)])
+def test_superset_run_diagnoses_only_labelled_samples(setup, extra, alias):
+    ag, client, sol, ws = setup
+    if alias:
+        (ws / extra).write_bytes((ws / "ng.png").read_bytes())
+    else:
+        Image.new("RGB", (48, 48), (125,) * 3).save(ws / extra)
+    run = client.post(f"/api/projects/{sol.project_id}/vision/run", json={
+        "confirm": True, "solution_id": sol.id, "model_id": "builtin-anomaly-v1",
+        "images": ["ng.png", "ok.png", extra],
+    })
+    assert run.status_code == 200, run.text
+    url = f"/api/solutions/{sol.id}"
+    response = client.get(url + "/experiments")
+    assert response.status_code == 200, response.text
+    review = response.json()["review"]
+    assert review["run_id"] == run.json()["run_id"]
+    miss, alarm = review["diagnosis"]["groups"]
+    assert miss["count"] == miss["total"] == alarm["total"] == 1
+    assert alarm["count"] == 0
+    assert miss["examples"][0]["file"] == "ng.png"
+    assert miss["examples"][0]["gray_mean"] == 45
+    result = client.post(url + "/joint-review", json={"confirm": True, "evidence_id": review["evidence_id"]})
+    assert result.status_code == 200, result.text
+    assert ag.jobs.wait(result.json()["job"]["id"], timeout=10).status == "succeeded"
+
+
 def test_experiment_flow(setup):
     ag, client, sol, ws = setup
     url = f"/api/solutions/{sol.id}/experiments"
@@ -298,6 +325,28 @@ def _compare_versions(ag, sol, threshold=55):
         ag.vision.run(project_id=sol.project_id, solution_id=sol.id,
                       model_id="builtin-anomaly-v1", images=["ng.png", "ok.png"])
     return Experiments(ag.solutions, ag.vision, "default")
+
+
+@pytest.mark.parametrize("error", [KeyError, ValueError, TypeError, OSError])
+def test_unavailable_experience_preview_preserves_review(setup, monkeypatch, error):
+    ag, client, sol, _ = setup
+    _compare_versions(ag, sol, 130)
+    url = f"/api/solutions/{sol.id}/experiments"
+    original = client.get(url).json()["review"]
+    assert original["experience_preview"]
+
+    def unavailable(*args, **kwargs):
+        raise error("private details")
+
+    monkeypatch.setattr(ag.vision, "get_run", unavailable)
+    response = client.get(url)
+    assert response.status_code == 200, response.text
+    review = response.json()["review"]
+    assert review["experience_preview"] is None
+    assert any("跳过经验预览" in w for w in review["warnings"])
+    assert "private details" not in response.text
+    for key in ("gate", "diagnosis", "errors", "evidence_id"):
+        assert review[key] == original[key]
 
 
 def test_experience_preview_save_recall_and_retest(setup):
