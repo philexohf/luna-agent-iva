@@ -1033,7 +1033,8 @@ def build_app(
     @app.get("/api/projects/{pid}/training")
     def training_history(request: Request, pid: str):
         try:
-            return TrainingService(projects, pid, _uid(request)).history()
+            uid = _uid(request)
+            return TrainingService(projects, pid, uid).history(_agent_for(uid).jobs)
         except KeyError as exc:
             raise HTTPException(404, "项目不存在") from exc
         except ValueError as exc:
@@ -1118,10 +1119,8 @@ def build_app(
         uid = _uid(request)
         ag = _agent_for(uid)
         try:
-            history = Experiments(solutions, ag.vision, uid).history(sid)
-            active = next((job.to_dict() for job in ag.jobs.list(owner=uid, kind="experiment")
-                           if job.metadata.get("solution_id") == sid and job.status in ("queued", "running")), None)
-            return {"experiments": history, "active": active}
+            service = Experiments(solutions, ag.vision, uid)
+            return {"experiments": service.history(sid), "active": service.active_job(ag.jobs, sid)}
         except KeyError as exc:
             raise HTTPException(404, "方案不存在") from exc
         except ValueError as exc:
@@ -1875,6 +1874,11 @@ def build_app(
     def chat(request: Request, body: dict[str, Any] = Body(...)) -> Any:
         uid = _uid(request)
         ag = _agent_for(uid)
+        # Older clients omit project_id. Pin their request to the project at receipt too.
+        project_id = ag.current_project_id
+        mismatch = "当前项目已变化，请核对项目后重新发送。"
+        if body.get("project_id", project_id) != project_id:
+            raise HTTPException(status_code=409, detail=mismatch)
         message = str((body or {}).get("message") or "").strip()
         raw_images = (body or {}).get("images") or []
         if not isinstance(raw_images, list):
@@ -1893,7 +1897,7 @@ def build_app(
             return JSONResponse({"error": "单次最多发送 8 个附件"}, status_code=400)
         attachment_ids = [str(x).strip() for x in raw_attachments if str(x).strip()]
         if attachment_ids:
-            pid = getattr(ag, "current_project_id", None)
+            pid = project_id
             if not pid:
                 return JSONResponse({"error": "发送附件前请先打开项目"}, status_code=400)
             try:
@@ -1933,6 +1937,9 @@ def build_app(
 
         async def event_stream():
             def thread_setup() -> None:
+                # Called inside the agent's turn lock, before touching history or tools.
+                if ag.current_project_id != project_id:
+                    raise RuntimeError(mismatch)
                 broker.bind(owner, put)
 
             def pump() -> None:
@@ -1947,6 +1954,7 @@ def build_app(
                     merged.put(("__end__", None))
 
             threading.Thread(target=pump, daemon=True, name="industrial-agent-stream").start()
+            ok = True
             try:
                 while True:
                     if await request.is_disconnected():
@@ -1958,8 +1966,10 @@ def build_app(
                         continue
                     if kind == "__end__":
                         break
+                    if kind == "error":
+                        ok = False
                     yield sse_pack(kind, payload)
-                yield sse_pack("done", {"ok": True})
+                yield sse_pack("done", {"ok": ok, "project_id": ag.current_project_id})
             finally:
                 pending.reject_all(owner)
                 cancel.set()

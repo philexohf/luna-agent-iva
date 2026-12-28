@@ -1263,7 +1263,7 @@ def make_tools(
             pid = ctx.pid(args)
             service = TrainingService(projects, pid, user_id)
             if name == "training_list":
-                return _json(service.history())
+                return _json(service.history(job_manager))
             denied = ctx.approve(name, args)
             if denied:
                 return denied
@@ -1294,7 +1294,8 @@ def make_tools(
         if args.get("experiment_id"):
             return _json(experiments.get(sid, args["experiment_id"]))
         return _json({"experiments": [{k: v for k, v in row.items() if k != "rows"}
-                                      for row in experiments.history(sid)]})
+                                      for row in experiments.history(sid)],
+                      "active": experiments.active_job(job_manager, sid)})
 
     def experiment_adopt(args):
         denied = ctx.approve("experiment_adopt", args)
@@ -2141,7 +2142,7 @@ def make_tools(
             handler=training_handler("dataset_import"), cost_hint=_CHEAP, approval_tier=ApprovalTier.ASK,
         ),
         Tool(
-            name="training_list", description="查看当前项目最近的数据集、训练结果和已注册模型 ID。",
+            name="training_list", description="查看当前项目的活动训练任务、最近的数据集、训练结果和已注册模型 ID。",
             parameters={}, handler=training_handler("training_list"), readonly=True,
             cost_hint=_CHEAP, approval_tier=ApprovalTier.ALLOW,
         ),

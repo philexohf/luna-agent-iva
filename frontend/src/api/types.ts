@@ -112,6 +112,7 @@ export interface RunRecord {
 }
 
 export interface TrainingHistory {
+  active: Job[]
   dataset: Array<{
     id: string; name: string
     counts: Record<string, { OK: number; NG: number }>
@@ -141,6 +142,8 @@ export interface Experiment {
 }
 
 export interface Job {
+  cancel_requested?: boolean
+  finalizing?: boolean
   id: string
   owner: string
   kind: string

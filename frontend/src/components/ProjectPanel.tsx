@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react'
 import { Input, Modal, Popconfirm, Tag, message } from 'antd'
 import { endpoints } from '../api/endpoints'
 import type { Project } from '../api/types'
-import { resetActiveChat } from '../hooks/useChatStream'
 import { useChatStore } from '../store/chat'
 
 interface Props {
@@ -86,28 +85,24 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
       setCreateOpen(false)
       setNewName('')
       message.success(`已创建项目 ${data.project.name}`)
-      onRefresh()
-      resetActiveChat()
-      await endpoints.switchProject(data.project.id)
-      useChatStore.getState().reset()
-      onRefresh()
-      const hist = await endpoints.history()
-      useChatStore.getState().loadMessages(hist.messages as Array<{ role: string; content: unknown }>)
+      await switchProject(data.project.id)
     } catch (e) {
       handleErr(e)
     }
   }
 
   const switchProject = async (pid: string) => {
-    try {
-      resetActiveChat()
-      await endpoints.switchProject(pid)
-      useChatStore.getState().reset()
+    if (useChatStore.getState().busy) {
+      message.warning('对话进行中，请先停止或等待完成再切换项目')
       onRefresh()
-      const hist = await endpoints.history()
-      useChatStore.getState().loadMessages(hist.messages as Array<{ role: string; content: unknown }>)
+      return
+    }
+    try {
+      await endpoints.switchProject(pid)
     } catch (e) {
       handleErr(e)
+    } finally {
+      onRefresh()
     }
   }
 
@@ -157,10 +152,6 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
   const deleteProject = async (pid: string) => {
     try {
       await endpoints.deleteProject(pid)
-      if (pid === currentProjectId) {
-        resetActiveChat()
-        useChatStore.getState().reset()
-      }
       message.success('项目已删除')
       onRefresh()
     } catch (e) {

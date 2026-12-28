@@ -93,7 +93,9 @@ export function ChatPanel({
     observer.observe(content)
     return () => observer.disconnect()
   }, [])
-  const { send, stop, pendingConfirm, resolveConfirm, pendingAsk, resolveAsk } = useChatStream({ onUnauthorized })
+  const { send, stop, pendingConfirm, resolveConfirm, pendingAsk, resolveAsk } = useChatStream({
+    projectId, onRefresh, onUnauthorized,
+  })
 
   const confirmInfo = useMemo(() => (pendingConfirm ? parseDetail(pendingConfirm.detail) : {}), [pendingConfirm])
 

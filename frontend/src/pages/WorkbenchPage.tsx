@@ -6,6 +6,7 @@ import { stateColor } from '../lib/agentState'
 import { ApiError, getToken, setToken } from '../api/client'
 import type { InfoResponse, Project, Solution } from '../api/types'
 import { useChatStore } from '../store/chat'
+import { resetActiveChat } from '../hooks/useChatStream'
 import { ChatPanel } from '../components/ChatPanel'
 import { ProjectPanel } from '../components/ProjectPanel'
 import { SolutionsTab } from '../components/SolutionsTab'
@@ -44,6 +45,7 @@ export function WorkbenchPage() {
   const [mcpOpen, setMcpOpen] = useState(false)
   const [rightOpen, setRightOpen] = useState(true)
   const [agentState, setAgentState] = useState('idle')
+  const refreshSeq = useRef(0)
   const projectLoadSeq = useRef(0)
   const loadedPidRef = useRef<string | null>(null)
 
@@ -89,17 +91,23 @@ export function WorkbenchPage() {
   }, [handleErr])
 
   const refreshAll = useCallback(async () => {
+    const seq = ++refreshSeq.current
     try {
       const [infoData, projData] = await Promise.all([endpoints.info(), endpoints.projects()])
+      if (seq !== refreshSeq.current) return
+      const pid = projData.current_project_id
+      if (loadedPidRef.current !== pid) {
+        resetActiveChat()
+        setSessionsOpen(false)
+      }
       setInfo(infoData)
       setAgentState(infoData.state || 'idle')
       setProjects(projData.projects)
-      const pid = projData.current_project_id || infoData.current_project_id || null
       setCurrentProjectId(pid)
       await loadProjectScoped(pid)
-      setRefreshTick((n) => n + 1)
+      if (seq === refreshSeq.current) setRefreshTick((n) => n + 1)
     } catch (e) {
-      handleErr(e)
+      if (seq === refreshSeq.current) handleErr(e)
     }
   }, [handleErr, loadProjectScoped])
 
@@ -129,23 +137,28 @@ export function WorkbenchPage() {
 
   useEffect(() => {
     void refreshAll()
-    void endpoints
-      .history()
-      .then((data) => {
-        if (useChatStore.getState().entries.length === 0) {
-          useChatStore.getState().loadMessages(data.messages as Array<{ role: string; content: unknown }>)
-        }
-      })
-      .catch((e) => {
-        if (e instanceof ApiError && e.status === 401) setNeedsLogin(true)
-      })
   }, [refreshAll])
+
+  useEffect(() => {
+    if (!info?.user_id) return
+    let active = true
+    void endpoints.history().then((data) => {
+      const store = useChatStore.getState()
+      if (active && data.current_project_id === currentProjectId && !store.busy && !store.entries.length) {
+        store.loadMessages(data.messages as Array<{ role: string; content: unknown }>)
+      }
+    }).catch((error) => {
+      if (active) handleErr(error)
+    })
+    return () => { active = false }
+  }, [info?.user_id, currentProjectId, handleErr])
 
   const doLogin = async () => {
     if (!loginPass.trim()) return message.warning('请输入密码')
     setLoginBusy(true)
     try {
       const data = await endpoints.login(loginUser.trim() || 'default', loginPass)
+      resetActiveChat()
       setToken(data.token)
       setNeedsLogin(false)
       setLoginPass('')
@@ -165,6 +178,11 @@ export function WorkbenchPage() {
       /* ignore */
     }
     setToken('')
+    refreshSeq.current++
+    resetActiveChat()
+    setProjects([])
+    setCurrentProjectId(null)
+    await loadProjectScoped(null)
     setInfo(null)
     setNeedsLogin(true)
     message.info('已退出登录')
@@ -274,6 +292,7 @@ export function WorkbenchPage() {
         </header>
         <div className="main-content">
           <ChatPanel
+            key={JSON.stringify([info?.user_id, currentProjectId])}
             projectId={currentProjectId}
             model={info?.model}
             multimodal={info?.multimodal}

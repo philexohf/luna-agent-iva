@@ -152,3 +152,69 @@ def test_invalid_regions(fixture, polygon):
     rows[1]["polygons"] = [polygon]
     with pytest.raises(ValueError, match="多边形"):
         TrainingService(ag.projects, pid, "default").create("bad", rows)
+
+def test_training_reconnect_and_duplicate_submission(fixture, monkeypatch):
+    import threading
+    ag, pid, rows, client = fixture
+    service = TrainingService(ag.projects, pid, "default")
+    dataset = service.create("test", rows)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def train(samples, read, progress):
+        calls.append(1)
+        entered.set()
+        assert release.wait(5)
+        return b"candidate", {"selected": "full"}
+
+    monkeypatch.setattr(mobile, "fit", train)
+    url = f"/api/projects/{pid}/training"
+    data = {"confirm": True, "dataset_id": dataset["id"]}
+    job = client.post(url + "/start", json=data).json()["job"]
+    try:
+        assert entered.wait(3)
+        again = client.post(url + "/start", json=data).json()["job"]
+        assert job["id"] == again["id"]
+        assert [j["id"] for j in client.get(url).json()["active"]] == [job["id"]]
+        other = ag.projects.create("other")
+        assert not client.get(f"/api/projects/{other.id}/training").json()["active"]
+        tool = ag.tool_map["training_list"]
+        assert json.loads(tool.handler({"project_id": pid}))["active"][0]["id"] == job["id"]
+        cancel = client.post("/api/jobs/" + job["id"] + "/cancel").json()
+        assert cancel["cancelled"] and cancel["job"]["cancel_requested"]
+        assert not ag.jobs.cancel(job["id"])
+    finally:
+        release.set()
+    assert ag.jobs.wait(job["id"], timeout=5).status == "cancelled"
+    assert not client.get(url).json()["active"]
+    assert not service.history()["training"] and len(calls) == 1
+    retry = service.submit(ag.jobs, dataset["id"], "default")
+    assert retry.id != job["id"]
+    assert ag.jobs.wait(retry.id, timeout=5).status == "succeeded"
+
+
+def test_cannot_cancel_during_training_publication(fixture, monkeypatch):
+    import threading
+    ag, pid, rows, _ = fixture
+    service = TrainingService(ag.projects, pid, "default")
+    dataset = service.create("test", rows)
+    monkeypatch.setattr(mobile, "fit", lambda *args: (b"candidate", {"selected": "full"}))
+    entered, release = threading.Event(), threading.Event()
+    original = service._save
+
+    def save(kind, record):
+        entered.set()
+        assert release.wait(5)
+        return original(kind, record)
+
+    monkeypatch.setattr(service, "_save", save)
+    job = service.submit(ag.jobs, dataset["id"], "default")
+    try:
+        assert entered.wait(3)
+        assert ag.jobs.get(job.id).finalizing
+        assert not ag.jobs.cancel(job.id)
+    finally:
+        release.set()
+    finished = ag.jobs.wait(job.id, timeout=5)
+    assert finished.status == "succeeded" and not finished.finalizing
+    assert service.history()["training"][0]["job_id"] == job.id

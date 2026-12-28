@@ -385,6 +385,8 @@ class AgentCore:
 
     def _current_model_name(self) -> str:
         """当前生效模型名（防御：测试替身 LLM 可能没有 config）。"""
+        if getattr(self.llm, "mode", None) == "local":
+            return self.llm.local_model
         cfg = getattr(self.llm, "config", None)
         if cfg is None:
             return ""
@@ -1260,6 +1262,7 @@ class AgentCore:
         on_image: Callable[[str, list[str]], None] | None = None,
         on_chain: Callable[[dict | None], None] | None = None,
         images: list[str] | None = None,
+        before_turn: Callable[[], None] | None = None,
     ) -> str:
         """单轮用户消息 → 可能多轮工具调用 → 返回最终文本。全程持 _chat_lock。
 
@@ -1269,6 +1272,8 @@ class AgentCore:
             if cancel_event is not None and cancel_event.is_set():
                 self.logger.info("对话已取消：新消息在开始前被取消，不进入本轮。")
                 return ""
+            if before_turn is not None:
+                before_turn()
             from .observability import new_trace_id, reset_trace_id, set_trace_id
 
             turn_trace_id = new_trace_id()
@@ -1711,13 +1716,14 @@ class AgentCore:
         import threading
 
         events: queue.Queue = queue.Queue()
+        if cancel_event is None:
+            cancel_event = threading.Event()
 
         def worker() -> None:
-            if thread_setup is not None:
-                thread_setup()
             try:
                 self.chat(
                     user_message,
+                    before_turn=thread_setup,
                     on_stream=lambda t: events.put(("text", t)),
                     on_tool=lambda tcid, name, args, status: events.put(("tool", {"id": tcid, "name": name, "args": args, "status": status})),
                     on_tool_start=lambda tcid, name, args: events.put(("tool_start", {"id": tcid, "name": name, "args": args})),
@@ -1740,6 +1746,7 @@ class AgentCore:
             if cancel_event is not None and cancel_event.is_set():
                 break
             if deadline is not None and time.monotonic() >= deadline:
+                cancel_event.set()
                 yield ("error", "timeout")
                 break
             try:

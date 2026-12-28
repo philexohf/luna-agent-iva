@@ -81,8 +81,8 @@ class Experiments:
             raise ValueError("方案版本已变化，请刷新后再开始实验")
         params = candidates(base, framework, patches)
         return jobs.submit(lambda job: self._execute(job, context, labels, bindings, params),
-                           owner=self.uid, kind="experiment",
-                           metadata={**context, "trials": len(params)})
+                           owner=self.uid, kind="experiment", reuse_active=True,
+                           metadata={**context, "trials": len(params), "params_hash": stable_hash(params)})
 
     def _score(self, context, rid, labels, bindings, params):
         run = self.vision.get_run(rid, user_id=self.uid)
@@ -126,6 +126,7 @@ class Experiments:
         body = dict(context=context, rows=rows, recommended=best["index"] if best else None,
                     note=note, job_id=job.job_id, created_at=datetime.now().astimezone().isoformat())
         eid = "exp_" + stable_hash(body)
+        job.begin_commit("正在保存实验结果")
         publish_once(self._root(sid) / (eid + ".json"), canonical_json(body).encode())
         return {"experiment_id": eid, "recommended": body["recommended"], "note": note}
 
@@ -135,6 +136,13 @@ class Experiments:
         if not data or "exp_" + stable_hash(data) != eid or data["context"]["solution_id"] != sid:
             raise ValueError("实验不存在或校验失败")
         return {"id": eid, **data}
+
+    def active_job(self, jobs, sid):
+        if jobs is None:
+            return None
+        current = jobs.list(owner=self.uid, kind="experiment", metadata={"solution_id": sid},
+                            active_only=True, limit=1)
+        return current[0].to_dict() if current else None
 
     def history(self, sid):
         paths = sorted(self._root(sid).glob("exp_*.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)

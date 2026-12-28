@@ -229,3 +229,65 @@ def test_evaluation_and_sample_history(tmp_path):
     history = client.get(api).json()["evaluations"]
     assert len(history) == 3
     assert next(r for r in history if r["id"] == first["evaluation_id"])["labels"] == {"a.png": "OK"}
+
+def test_stale_chat_rejected_before_attachment_lookup(tmp_path):
+    client, app = _client(tmp_path)
+    ag = app.state.agent
+    a = ag.projects.create("A").id
+    b = ag.projects.create("B").id
+    ag.set_current_project(b)
+    for stale in (a, None):
+        response = client.post("/api/chat", json={
+            "message": "inspect", "project_id": stale, "attachments": ["missing"],
+        })
+        assert response.status_code == 409
+    assert not ag.llm.calls and not ag.messages
+    response = client.post("/api/chat", json={"message": "inspect", "project_id": b})
+    assert '"ok": true' in response.text and b in response.text
+    assert len(ag.llm.calls) == 1
+
+
+def test_switch_after_acceptance_does_not_run_old_turn(tmp_path, monkeypatch):
+    client, app = _client(tmp_path)
+    ag = app.state.agent
+    a = ag.projects.create("A").id
+    b = ag.projects.create("B").id
+    ag.set_current_project(a)
+    original = ag.stream
+
+    def switch_then_stream(*args, **kwargs):
+        ag.set_current_project(b)
+        yield from original(*args, **kwargs)
+
+    monkeypatch.setattr(ag, "stream", switch_then_stream)
+    response = client.post("/api/chat", json={"message": "inspect A", "project_id": a})
+    assert "event: error" in response.text and '"ok": false' in response.text
+    assert not ag.llm.calls and not ag.messages
+    assert ag.current_project_id == b
+
+
+def test_stream_setup_runs_under_lock_and_failure_ends_stream(tmp_path):
+    _, app = _client(tmp_path)
+    ag = app.state.agent
+
+    def guard():
+        assert ag._chat_lock.locked()
+        raise RuntimeError("context changed")
+
+    assert list(ag.stream("test", thread_setup=guard, timeout=2)) == [("error", "context changed")]
+    assert not ag._chat_lock.locked()
+    assert not ag.messages and not ag.llm.calls
+
+
+def test_busy_switch_preserves_project_history(tmp_path):
+    client, app = _client(tmp_path)
+    ag = app.state.agent
+    a = ag.projects.create("A").id
+    b = ag.projects.create("B").id
+    ag.set_current_project(a)
+    ag.chat("inspect")
+    history = list(ag.messages)
+    with ag._chat_lock:
+        response = client.post("/api/projects/switch", json={"project_id": b})
+    assert response.status_code == 409
+    assert ag.current_project_id == a and ag.messages == history

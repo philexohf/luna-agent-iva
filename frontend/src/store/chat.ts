@@ -144,7 +144,11 @@ export const useChatStore = create<ChatState>((set) => ({
     }
   },
   removeNote: (id) => set((s) => ({ entries: s.entries.filter((e) => !(e.kind === 'note' && e.id === id)) })),
-  setBusy: (busy) => set({ busy }),
+  setBusy: (busy) => set((s) => ({
+    busy,
+    entries: busy ? s.entries : s.entries.map((entry) =>
+      entry.kind === 'tool' && entry.status === 'pending' ? { ...entry, status: 'interrupted' as const } : entry),
+  })),
   reset: () => set({ entries: [], todos: [], busy: false }),
   loadMessages: (messages) =>
     set({

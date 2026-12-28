@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
-import { Button, Input, Modal, Progress, Select, Table, Tag, message } from 'antd'
+import { Button, Input, Modal, Select, Table, Tag, message } from 'antd'
 import { endpoints } from '../api/endpoints'
+import { JobProgress } from './JobProgress'
 import type { Experiment, Job } from '../api/types'
 
 interface Props {
@@ -36,29 +37,6 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
     }).catch(e => { if (active) onError(e) }).finally(() => { if (active) setBusy(false) })
     return () => { active = false }
   }, [sid, open, revision, onError])
-
-  useEffect(() => {
-    if (!open || !job) return
-    let active = true
-    const timer = setTimeout(async () => {
-      try {
-        const { job: next } = await endpoints.experimentJob(job.id)
-        if (!active) return
-        if (['queued', 'running'].includes(next.status)) {
-          setJob(next)
-          return
-        }
-        if (next.status === 'failed') message.error(next.error || '实验失败')
-        if (next.status === 'cancelled') message.info('实验已取消')
-        setSelected('')
-        setJob(null)
-        setRevision(n => n + 1)
-      } catch (error) {
-        if (active) { setJob(null); onError(error) }
-      }
-    }, 1000)
-    return () => { active = false; clearTimeout(timer) }
-  }, [job, open, onError])
 
   function start() {
     let patches: unknown[] | undefined
@@ -110,10 +88,11 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
       <Input.TextArea rows={2} disabled={busy || !!job} value={custom} onChange={e => setCustom(e.target.value)}
         placeholder={'例如 [{"min_area":8},{"min_area":32}]，YOLO 可使用 [{"conf":0.35}]'} />
       <div style={{ marginBlock: 12 }}>
-        {job ? <>
-          <Progress percent={Math.round(job.progress * 100)} />
-          {job.message || '排队中'} <Button size="small" onClick={() => endpoints.cancelJob(job.id).catch(onError)}>取消实验</Button>
-        </> : <Button type="primary" loading={busy} onClick={start}>开始实验</Button>}
+        {job ? <JobProgress key={job.id} initial={job} label="实验" onError={onError} onFinish={() => {
+          setSelected('')
+          setJob(null)
+          setRevision(n => n + 1)
+        }} /> : <Button type="primary" loading={busy} onClick={start}>开始实验</Button>}
       </div>
       {report && <>
         <Select style={{ width: '100%' }} value={report.id} onChange={setSelected}

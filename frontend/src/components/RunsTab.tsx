@@ -114,8 +114,8 @@ export function RunsTab({ projectId, refreshTick, onUnauthorized }: Props) {
 
   const cancelJob = async (job: Job) => {
     try {
-      await endpoints.cancelJob(job.id)
-      message.success('已请求取消任务')
+      const result = await endpoints.cancelJob(job.id)
+      message.info(result.cancelled ? '已请求取消任务' : '任务已结束、已请求取消或正在保存结果')
       await loadJobs()
     } catch (e) {
       handleErr(e)
@@ -138,11 +138,11 @@ export function RunsTab({ projectId, refreshTick, onUnauthorized }: Props) {
               <div style={{ marginTop: 3 }}>
                 <Tag color={jobColor[j.status] || 'default'}>{j.status}</Tag>
                 {j.status === 'running' && <Progress percent={Math.round((j.progress || 0) * 100)} size="small" style={{ width: 120, display: 'inline-block', marginLeft: 4 }} />}
-                {j.error && <span className="muted">{j.error}</span>}
+                {(j.error || j.finalizing || j.cancel_requested) && <span className="muted">{j.error || j.message}</span>}
               </div>
             </div>
             {(j.status === 'queued' || j.status === 'running') && (
-              <Button size="small" danger onClick={() => void cancelJob(j)}>取消</Button>
+              <Button size="small" danger disabled={j.cancel_requested || j.finalizing} onClick={() => void cancelJob(j)}>取消</Button>
             )}
           </div>
         ))}

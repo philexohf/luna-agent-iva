@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { Button, Input, InputNumber, Modal, Progress, Select, message } from 'antd'
+import { Button, Input, InputNumber, Modal, Select, message } from 'antd'
 import { endpoints } from '../api/endpoints'
+import { JobProgress } from './JobProgress'
 import type { Job, TrainingHistory } from '../api/types'
 
 interface Props {
@@ -25,7 +26,7 @@ export function TrainingPanel({ pid, onError, onModels }: Props) {
   const [path, setPath] = useState('dataset.json')
   const [history, setHistory] = useState<TrainingHistory>()
   const [selected, setSelected] = useState('')
-  const [job, setJob] = useState<Job>()
+  const [jobs, setJobs] = useState<Job[]>([])
   const [revision, refresh] = useState(0)
   const handlers = useRef({ onModels, onError })
   handlers.current = { onModels, onError }
@@ -36,32 +37,11 @@ export function TrainingPanel({ pid, onError, onModels }: Props) {
     endpoints.training(pid).then(data => {
       if (!active) return
       setHistory(data)
+      setJobs(data.active ?? [])
       handlers.current.onModels(data.model_details)
     }).catch(e => { if (active) handlers.current.onError(e) })
     return () => { active = false }
   }, [pid, revision])
-
-  useEffect(() => {
-    if (!job) return
-    let active = true
-    const timer = setTimeout(async () => {
-      try {
-        const { job: next } = await endpoints.experimentJob(job.id)
-        if (!active) return
-        if (['queued', 'running'].includes(next.status)) {
-          setJob(next)
-          return
-        }
-        setJob(undefined)
-        if (next.status === 'succeeded') message.success('模型训练完成')
-        else message.warning(next.error || '训练已停止')
-        refresh(n => n + 1)
-      } catch (e) {
-        if (active) { setJob(undefined); handlers.current.onError(e) }
-      }
-    }, 1200)
-    return () => { active = false; clearTimeout(timer) }
-  }, [job])
 
   function confirm(title: string, content: string, action: () => Promise<void>) {
     Modal.confirm({
@@ -92,25 +72,30 @@ export function TrainingPanel({ pid, onError, onModels }: Props) {
         <p>{Object.entries(dataset.counts).map(([split, c]) =>
           ({ train: '训练', val: '验证', test: '测试' }[split] || split) + ' ' + c.OK + ' OK / ' + c.NG + ' NG').join('　')}</p>
         <div style={{ display: 'flex', gap: 8, marginBottom: 8, alignItems: 'center' }}>
-          <Select style={{ flex: 1 }} disabled={busy || !!job} value={method.value} options={methods}
+          <Select style={{ flex: 1 }} disabled={busy || jobs.length > 0} value={method.value} options={methods}
             onChange={value => {
               const next = methods.find(m => m.value === value)!
               setMethod(next)
               setEpochs(next.epochs)
             }} />
           <InputNumber min={1} max={100} precision={0} value={epochs} onChange={setEpochs}
-            disabled={busy || !!job || method.value === 'probe'} /> 轮
+            disabled={busy || jobs.length > 0 || method.value === 'probe'} /> 轮
         </div>
         {['detect', 'segment'].includes(method.value) &&
           <p>所有集合的 NG 图片都需要 polygons。当前训练从随机权重开始。</p>}
-        {job ? <>
-          <Progress percent={Math.round(job.progress * 100)} />
-          {job.message} <Button size="small" onClick={() => endpoints.cancelJob(job.id).catch(onError)}>取消训练</Button>
-        </> : <Button type="primary" disabled={!epochs} loading={busy} onClick={() => confirm('开始后台训练？',
+        {!jobs.length && <Button type="primary" disabled={!epochs} loading={busy} onClick={() => confirm('开始后台训练？',
           dataset.name + ' · ' + method.label + ' · ' + epochs + ' 轮，将使用本机算力。', async () => {
-            setJob((await endpoints.trainDataset(pid, dataset.id, method.value, epochs ?? method.epochs)).job)
+            setJobs([(await endpoints.trainDataset(pid, dataset.id, method.value, epochs ?? method.epochs)).job])
           })}>开始训练</Button>}
       </>}
+      {jobs.map(job => <div className="card" key={job.id}>
+        <strong>{history?.dataset.find(d => d.id === job.metadata.dataset_id)?.name || String(job.metadata.dataset_id)}
+          {' · '}{methods.find(m => m.value === job.metadata.backend)?.label} · {String(job.metadata.epochs)} 轮</strong>
+        <JobProgress initial={job} label="训练" onError={onError} onFinish={() => {
+          setJobs(items => items.filter(item => item.id !== job.id))
+          refresh(n => n + 1)
+        }} />
+      </div>)}
       <h3 style={{ marginTop: 16 }}>训练记录</h3>
       {history?.training.map(row => {
         const test = row.metrics.test

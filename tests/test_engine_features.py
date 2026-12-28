@@ -196,3 +196,28 @@ def test_background_vision_run_and_job_tools(tmp_path):
     assert status["job"]["status"] == "succeeded"
     listing = json.loads(next(t for t in agent.tools if t.name == "job_list").handler({}))
     assert any(j["id"] == payload["job_id"] for j in listing["jobs"])
+
+def test_queued_cancellation_emits_once_and_survives_restart(tmp_path):
+    import threading
+    import pytest
+    release = threading.Event()
+    events = []
+    jobs = JobManager(max_workers=1, state_dir=tmp_path,
+                      event_callback=lambda name, job: events.append((name, job.id)))
+    jobs.submit(lambda ctx: release.wait(5))
+    try:
+        queued = jobs.submit(lambda ctx: pytest.fail("cancelled work ran"))
+        assert jobs.cancel(queued.id)
+        assert not jobs.cancel(queued.id)
+    finally:
+        release.set()
+        jobs.shutdown(wait=True)
+    assert events.count(("job.cancelled", queued.id)) == 1
+    restored = JobManager(state_dir=tmp_path)
+    try:
+        assert restored.get(queued.id).status == "cancelled"
+        assert not restored.cancel(queued.id)
+        with pytest.raises(KeyError):
+            restored.cancel(queued.id, owner="another")
+    finally:
+        restored.shutdown(wait=True)

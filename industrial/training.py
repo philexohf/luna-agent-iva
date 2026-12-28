@@ -84,8 +84,12 @@ class TrainingService:
         publish_once(self.root / (key + ".json"), canonical_json(body).encode())
         return self._get(kind, key)
 
-    def history(self):
-        result = {}
+    def history(self, jobs=None):
+        result = {"active": []}
+        if jobs is not None:
+            result["active"] = [job.to_dict() for job in jobs.list(
+                owner=self.uid, kind="training", metadata={"project_id": self.pid},
+                active_only=True, limit=None)]
         for kind in ("dataset", "training"):
             paths = sorted(self.root.glob(kind + "_*.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
             result[kind] = [{k: v for k, v in self._get(kind, p.stem).items() if k != "samples"}
@@ -162,7 +166,7 @@ class TrainingService:
             raise ValueError("训练轮次应为 1 至 100，线性分类只支持 1 轮")
         if spec.spatial and any(r["label"] == "NG" and not r.get("polygons") for r in dataset["samples"]):
             raise ValueError("检测和分割要求三个集合中的全部 NG 图片都有 polygons")
-        return jobs.submit(lambda ctx: self.train(ctx, dataset, backend, epochs), owner=uid, kind="training",
+        return jobs.submit(lambda ctx: self.train(ctx, dataset, backend, epochs), owner=uid, kind="training", reuse_active=True,
                            metadata={"project_id": self.pid, "dataset_id": key, "backend": backend, "epochs": epochs})
 
     def train(self, ctx, dataset, backend, epochs):
@@ -181,7 +185,7 @@ class TrainingService:
         else:
             from .vision import spatial
             weights, metrics = spatial.fit(*args, segment=backend == "segment", epochs=epochs)
-        progress(.99, "保存候选模型")
+        ctx.begin_commit("正在保存和校验候选模型")
         digest = hashlib.sha256(weights).hexdigest()
         path = self.root / "weights" / (digest + ".pt")
         publish_once(path, weights)

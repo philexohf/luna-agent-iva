@@ -106,6 +106,9 @@ def test_cancel_never_recommends_partial_result(setup, monkeypatch):
     monkeypatch.setattr(ag.vision, "run", delayed)
     job = service.submit(ag.jobs, sol.id)
     assert entered.wait(5)
+    assert service.submit(ag.jobs, sol.id).id == job.id
+    tool = ag.tool_map["experiment_list"]
+    assert json.loads(tool.handler({"solution_id": sol.id}))["active"]["id"] == job.id
     ag.jobs.cancel(job.id)
     assert ag.jobs.wait(job.id, timeout=10).status == "cancelled"
     assert not service.history(sol.id)

@@ -144,6 +144,7 @@ def test_local_chat_and_settings(monkeypatch, tmp_path):
 
     mock_local(session.llm, record)
     session.llm.update_config(provider="deepseek", api_key="primary-placeholder")
+    assert session.agent._current_model_name() == "demo"
     session.agent.chat("demo")
     assert len(calls) == 1 and "tools" not in calls[0]
     assert calls[0]["model"] == "demo" and session.llm._client is None

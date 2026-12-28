@@ -113,11 +113,13 @@ export async function streamChat(
   handlers: StreamHandlers,
   images?: string[],
   attachments?: string[],
+  projectId?: string | null,
 ): Promise<void> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
   const payload: Record<string, unknown> = { message }
+  if (projectId !== undefined) payload.project_id = projectId
   if (images && images.length) payload.images = images
   if (attachments && attachments.length) payload.attachments = attachments
   const resp = await fetch('/api/chat', {
@@ -138,13 +140,13 @@ export async function streamChat(
     err.status = resp.status
     throw err
   }
-  if (!resp.body) return
+  if (!resp.body) throw new Error('未收到对话响应，请检查连接')
   const reader = resp.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
   while (true) {
     const { done, value } = await reader.read()
-    if (done) break
+    if (done) throw new Error('对话连接中断，回复可能不完整。请先核对任务状态，避免重复执行。')
     buffer += decoder.decode(value, { stream: true })
     let idx: number
     while ((idx = buffer.indexOf('\n\n')) >= 0) {

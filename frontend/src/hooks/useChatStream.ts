@@ -22,7 +22,11 @@ export interface PendingAsk {
   allow_skip: boolean
 }
 
-export function useChatStream(options?: { onUnauthorized?: () => void }) {
+export function useChatStream(options?: {
+  projectId?: string | null
+  onRefresh?: () => void
+  onUnauthorized?: () => void
+}) {
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null)
   const [pendingAsk, setPendingAsk] = useState<PendingAsk | null>(null)
   const abortRef = useRef<AbortController | null>(null)
@@ -84,9 +88,21 @@ export function useChatStream(options?: { onUnauthorized?: () => void }) {
       store.setBusy(true)
       const controller = new AbortController()
       abortRef.current = controller
+      let refresh = false
       try {
-        await streamChat(text, { onEvent: handleEvent, signal: controller.signal }, images, attachments)
+        await streamChat(text, {
+          signal: controller.signal,
+          onEvent(event, payload) {
+            if (abortRef.current !== controller || controller.signal.aborted) return
+            if (event === 'tool' || (event === 'done' && payload && typeof payload === 'object'
+                && 'project_id' in payload && payload.project_id !== options?.projectId)) {
+              refresh = true
+            }
+            handleEvent(event, payload)
+          },
+        }, images, attachments, options?.projectId)
       } catch (e) {
+        if (abortRef.current !== controller) return
         const err = e as Error & { status?: number }
         if (err.name === 'AbortError') {
           if (useChatStore.getState().busy) store.addNote('已停止手动对话', 'info')
@@ -95,10 +111,16 @@ export function useChatStream(options?: { onUnauthorized?: () => void }) {
           options?.onUnauthorized?.()
         } else {
           store.addNote(err.message || '对话失败', 'error')
+          if (err.status === 409) refresh = true
         }
       } finally {
-        store.setBusy(false)
-        abortRef.current = null
+        if (abortRef.current === controller) {
+          setPendingConfirm(null)
+          setPendingAsk(null)
+          store.setBusy(false)
+          abortRef.current = null
+          if (refresh) options?.onRefresh?.()
+        }
       }
     },
     [handleEvent, options],
@@ -106,6 +128,8 @@ export function useChatStream(options?: { onUnauthorized?: () => void }) {
 
   const stop = useCallback(() => {
     abortRef.current?.abort()
+    setPendingConfirm(null)
+    setPendingAsk(null)
   }, [])
 
   const resetChat = useCallback(() => {

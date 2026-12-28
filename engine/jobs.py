@@ -63,6 +63,8 @@ class Job:
     created_at: str = field(default_factory=now_iso)
     started_at: str | None = None
     finished_at: str | None = None
+    cancel_requested: bool = False
+    finalizing: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -82,6 +84,8 @@ class Job:
             created_at=str(data.get("created_at", now_iso())),
             started_at=data.get("started_at"),
             finished_at=data.get("finished_at"),
+            cancel_requested=bool(data.get("cancel_requested")),
+            finalizing=bool(data.get("finalizing")),
         )
 
 
@@ -90,6 +94,10 @@ class JobContext:
         self._manager = manager
         self.job_id = job_id
         self.cancel_event = cancel_event
+
+    def begin_commit(self, message: str) -> None:
+        """Atomically stop accepting cancellation before publishing irreversible results."""
+        self._manager._begin_commit(self.job_id, message)
 
     def update(self, progress: float | None = None, message: str | None = None) -> None:
         self._manager._update(self.job_id, progress=progress, message=message)
@@ -105,6 +113,7 @@ class JobManager:
         max_history: int = 200,
     ):
         self._lock = threading.Lock()
+        self._save_lock = threading.Lock()
         self._jobs: dict[str, Job] = {}
         self._cancels: dict[str, threading.Event] = {}
         self._executor = ThreadPoolExecutor(max_workers=max(1, int(max_workers)), thread_name_prefix="luna-job")
@@ -126,7 +135,9 @@ class JobManager:
         if path is None:
             return
         try:
-            atomic_write_json(path / f"{job.id}.json", job.to_dict())
+            # Serialize snapshot and replace so a slow progress write cannot overwrite a terminal state.
+            with self._save_lock:
+                atomic_write_json(path / f"{job.id}.json", job.to_dict())
         except Exception:  # noqa: BLE001 - 落盘失败不阻断任务
             pass
 
@@ -142,12 +153,17 @@ class JobManager:
                 job = Job.from_dict(data)
             except (KeyError, TypeError, ValueError):
                 continue
+            if file.name != f"{job.id}.json":
+                continue
             if job.status in ("queued", "running"):
+                job.finalizing = False
+                job.message = "进程重启，任务中断"
                 job.status = "failed"
                 job.error = "进程重启，任务中断"
                 job.finished_at = now_iso()
                 self._save(job)
             self._jobs[job.id] = job
+        self._trim_locked()
 
     def _emit(self, event: str, job: Job) -> None:
         if self._event_callback is None:
@@ -164,10 +180,16 @@ class JobManager:
         owner: str = "default",
         kind: str = "",
         metadata: dict[str, Any] | None = None,
+        reuse_active: bool = False,
     ) -> Job:
         job = Job(id=f"job_{uuid.uuid4().hex[:12]}", owner=str(owner), kind=str(kind), metadata=dict(metadata or {}))
         cancel = threading.Event()
         with self._lock:
+            if reuse_active:
+                for current in self._jobs.values():
+                    if (current.status in ("queued", "running") and current.owner == job.owner
+                            and current.kind == job.kind and current.metadata == job.metadata):
+                        return Job.from_dict(current.to_dict())
             self._jobs[job.id] = job
             self._cancels[job.id] = cancel
             self._trim_locked()
@@ -192,10 +214,7 @@ class JobManager:
             if job is None or cancel is None:
                 return
             if cancel.is_set():
-                job.status = "cancelled"
-                job.finished_at = now_iso()
-                self._save(job)
-                self._emit("job.cancelled", job)
+                # cancel() already finalized and notified this queued job.
                 return
             job.status = "running"
             job.started_at = now_iso()
@@ -216,6 +235,8 @@ class JobManager:
                 else:
                     job.status = "failed"
                     job.error = f"{type(exc).__name__}: {exc}"
+                job.message = job.status
+                job.finalizing = False
                 job.finished_at = now_iso()
             self._save(job)
             self._emit(f"job.{job.status}", job)
@@ -227,19 +248,31 @@ class JobManager:
             if cancel.is_set():
                 job.status = "cancelled"
                 job.error = "任务已取消"
+                job.message = "cancelled"
             else:
                 job.status = "succeeded"
                 job.progress = 1.0
                 job.result = result
                 job.message = "done"
+            job.finalizing = False
             job.finished_at = now_iso()
         self._save(job)
         self._emit(f"job.{job.status}", job)
 
+    def _begin_commit(self, job_id: str, message: str) -> None:
+        with self._lock:
+            job = self._jobs[job_id]
+            if job.status != "running" or job.cancel_requested:
+                raise RuntimeError("任务已取消，未提交结果")
+            job.finalizing = True
+            job.message = message
+            job.progress = .99
+        self._save(job)
+
     def _update(self, job_id: str, *, progress: float | None = None, message: str | None = None) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is None or job.status not in ("queued", "running"):
+            if job is None or job.status not in ("queued", "running") or job.cancel_requested or job.finalizing:
                 return
             if progress is not None:
                 try:
@@ -257,32 +290,41 @@ class JobManager:
                 raise KeyError(f"任务不存在: {job_id}")
             return Job.from_dict(job.to_dict())
 
-    def list(self, *, owner: str | None = None, kind: str | None = None, limit: int = 50) -> list[Job]:
+    def list(self, *, owner: str | None = None, kind: str | None = None, limit: int | None = 50,
+             metadata: dict[str, Any] | None = None, active_only: bool = False) -> list[Job]:
         with self._lock:
             items = [
                 Job.from_dict(job.to_dict())
                 for job in self._jobs.values()
                 if (owner is None or job.owner == str(owner)) and (kind is None or job.kind == kind)
+                and (not active_only or job.status in ("queued", "running"))
+                and all(job.metadata.get(k) == v for k, v in (metadata or {}).items())
             ]
         items.sort(key=lambda j: j.created_at + j.id, reverse=True)
-        return items[: max(1, int(limit))]
+        return items if limit is None else items[: max(1, int(limit))]
 
     def cancel(self, job_id: str, *, owner: str | None = None) -> bool:
         with self._lock:
             job = self._jobs.get(job_id)
             cancel = self._cancels.get(job_id)
-            if job is None or cancel is None or (owner is not None and job.owner != str(owner)):
+            if job is None or (owner is not None and job.owner != str(owner)):
                 raise KeyError(f"任务不存在: {job_id}")
-            if job.status in ("succeeded", "failed", "cancelled"):
+            if cancel is None or job.status not in ("queued", "running") or job.finalizing or job.cancel_requested:
                 return False
             cancel.set()
-            if job.status == "queued":
+            job.cancel_requested = True
+            queued = job.status == "queued"
+            if queued:
                 job.status = "cancelled"
                 job.error = "任务已取消"
+                job.message = "cancelled"
                 job.finished_at = now_iso()
-                self._save(job)
-                self._emit("job.cancelled", job)
-            return True
+            else:
+                job.message = "已请求取消，等待当前步骤停止"
+        self._save(job)
+        if queued:
+            self._emit("job.cancelled", job)
+        return True
 
     def wait(self, job_id: str, *, owner: str | None = None, timeout: float | None = None) -> Job:
         deadline = time.monotonic() + timeout if timeout is not None else None
