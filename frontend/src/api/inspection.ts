@@ -1,7 +1,7 @@
 import { getToken } from './client'
 import { endpoints } from './endpoints'
 
-export interface ReviewTarget { file: string; run: string; candidate?: string }
+export interface ReviewTarget { file: string; run: string; candidate?: string; expected?: string; change?: 'fixed' | 'introduced' }
 
 export async function loadInspection({ file, run, candidate }: ReviewTarget, signal: AbortSignal) {
   const results = await Promise.all((candidate ? [run, candidate] : [run]).map(id => endpoints.inspectSample(id, file)))

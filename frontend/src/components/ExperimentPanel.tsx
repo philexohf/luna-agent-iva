@@ -34,7 +34,7 @@ function ReviewCard({ review, inspect }: { review: ExperimentReview; inspect: (t
       <summary>查看当前误判和版本变化（{review.errors.length} 条误判）</summary>
       <div className="mono">{review.run_id}</div>
       {review.errors.map(item => <div key={item.file}>
-        <Button size="small" type="link" onClick={() => inspect({ file: item.file, run: review.run_id! })}>看图复核</Button>
+        <Button size="small" type="link" onClick={() => inspect({ file: item.file, run: review.run_id!, expected: item.expected })}>看图复核</Button>
         {item.kind === 'false_negative' ? '漏检' : '误检'} · {item.file} · 期望 {item.expected}，实际 {item.actual}
       </div>)}
       {previous && <>
@@ -150,7 +150,7 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
                 {key === 'fixed' ? '相对基线修复' : '新增误判'}：
                 {r[key]?.length ? r[key].map(file => <Button key={file} size="small" type="link"
                   style={{ whiteSpace: 'normal', height: 'auto', maxWidth: '100%' }}
-                  disabled={!baseline} onClick={() => setTarget({ file, run: baseline!.run_id, candidate: r.run_id })}>
+                  disabled={!baseline} onClick={() => setTarget({ file, run: baseline!.run_id, candidate: r.run_id, change: key })}>
                   {file}
                 </Button>) : '无'}
               </div>)}
@@ -170,6 +170,6 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
           onClick={adopt}>{stale || version !== report.context.version ? '实验输入已变化，请重新实验' : '采用推荐参数'}</Button>}
       </>}
     </Modal>
-    {target && <SampleReview target={target} close={() => setTarget(undefined)} />}
+    {target && <SampleReview target={target} close={(drafted) => { setTarget(undefined); if (drafted) setOpen(false) }} />}
   </>
 }

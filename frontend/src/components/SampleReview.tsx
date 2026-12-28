@@ -1,9 +1,12 @@
-import { useEffect, useState } from 'react'
-import { Checkbox, Modal, Spin } from 'antd'
+import { useContext, useEffect, useRef, useState } from 'react'
+import { ReviewContext, reviewImage, reviewPrompt } from '../lib/reviewDraft'
+import { Button, Checkbox, Modal, Spin, message } from 'antd'
 import { loadInspection, type ReviewTarget } from '../api/inspection'
 import type { SampleInspection } from '../api/types'
 
-export function SampleReview({ target, close }: { target: ReviewTarget; close: () => void }) {
+export function SampleReview({ target, close }: { target: ReviewTarget; close: (drafted?: boolean) => void }) {
+  const composer = useContext(ReviewContext)
+  const original = useRef<HTMLImageElement>(null)
   const [data, setData] = useState<{ results: SampleInspection[]; url: string }>()
   const [error, setError] = useState('')
   const [boxes, setBoxes] = useState(true)
@@ -21,7 +24,17 @@ export function SampleReview({ target, close }: { target: ReviewTarget; close: (
     }
   }, [target])
   const first = data?.results[0]
-  return <Modal open title="样本复核" width={target.candidate ? 960 : 620} footer={null} onCancel={close}>
+  function draft() {
+    if (!composer?.current || !original.current || !data) return
+    try {
+      composer.current(reviewPrompt(data.results, target), reviewImage(original.current))
+      close(true)
+      message.success('图片和复核问题已放入聊天框，请检查后发送')
+    } catch (e) {
+      message.warning(e instanceof Error ? e.message : '无法准备复核草稿')
+    }
+  }
+  return <Modal open title="样本复核" width={target.candidate ? 960 : 620} footer={null} onCancel={() => close()}>
     <strong style={{ overflowWrap: 'anywhere' }}>{target.file}</strong>
     {error ? <p role="alert">{error}</p> : first && data ? <>
       <p>{first.width} × {first.height} 像素 · 灰度范围 {first.gray_range.join('–')} · 平均灰度 {first.gray_mean}</p>
@@ -32,7 +45,7 @@ export function SampleReview({ target, close }: { target: ReviewTarget; close: (
         {data.results.map((r, i) => <section key={r.run_id}>
           <p><strong>{target.candidate ? (i ? '候选' : '基线') : '当前方案'} · {r.verdict}</strong> · 得分 {r.score}</p>
           <div style={{ position: 'relative' }}>
-            <img src={data.url} alt={target.file} onError={() => setError('无法显示原始样本')}
+            <img ref={i === 0 ? original : undefined} src={data.url} alt={target.file} onError={() => setError('无法显示原始样本')}
               style={{ display: 'block', width: '100%' }} />
             {boxes && first.orientation === 1 && <svg viewBox={'0 0 ' + r.width + ' ' + r.height}
               style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }}>
@@ -50,6 +63,11 @@ export function SampleReview({ target, close }: { target: ReviewTarget; close: (
         </section>)}
       </div>
       <p className="muted">预测框仅表示模型关注的区域，请结合原图和人工标注复核。</p>
+      {first.orientation !== 1 ? <p>请核对图片方向后手动附图，避免预测框坐标错位。</p> :
+        composer ? <>
+          <Button type="primary" onClick={draft}>附图到聊天框，请露娜复核</Button>
+          <p className="muted">仅生成草稿。点击聊天框的发送后，图片和检测信息会发给当前模型。请先检查画面中的敏感信息。</p>
+        </> : <p>切换到多模态模型后可附图复核。</p>}
     </> : <p><Spin /></p>}
   </Modal>
 }

@@ -7,6 +7,7 @@ import { ApiError, getToken, setToken } from '../api/client'
 import type { InfoResponse, Project, Solution } from '../api/types'
 import { useChatStore } from '../store/chat'
 import { resetActiveChat } from '../hooks/useChatStream'
+import { ReviewContext, type ReviewComposer } from '../lib/reviewDraft'
 import { ChatPanel } from '../components/ChatPanel'
 import { ProjectPanel } from '../components/ProjectPanel'
 import { SolutionsTab } from '../components/SolutionsTab'
@@ -25,6 +26,7 @@ import { SessionsModal } from '../components/SessionsModal'
 import { AuditTab } from '../components/AuditTab'
 
 export function WorkbenchPage() {
+  const reviewComposer = useRef<ReviewComposer>(null)
   const [info, setInfo] = useState<InfoResponse | null>(null)
   const [projects, setProjects] = useState<Project[]>([])
   const [currentProjectId, setCurrentProjectId] = useState<string | null>(null)
@@ -292,6 +294,7 @@ export function WorkbenchPage() {
         </header>
         <div className="main-content">
           <ChatPanel
+            reviewComposer={reviewComposer}
             key={JSON.stringify([info?.user_id, currentProjectId])}
             projectId={currentProjectId}
             model={info?.model}
@@ -323,13 +326,15 @@ export function WorkbenchPage() {
                   key: 'solutions',
                   label: '方案预览',
                   children: (
-                    <SolutionsTab
-                      projectId={currentProjectId}
-                      models={info.models || []}
-                      refreshTick={refreshTick}
-                      onRefresh={onProjectRefresh}
-                      onUnauthorized={() => setNeedsLogin(true)}
-                    />
+                    <ReviewContext.Provider value={info.multimodal ? reviewComposer : null}>
+                      <SolutionsTab
+                        projectId={currentProjectId}
+                        models={info.models || []}
+                        refreshTick={refreshTick}
+                        onRefresh={onProjectRefresh}
+                        onUnauthorized={() => setNeedsLogin(true)}
+                      />
+                    </ReviewContext.Provider>
                   ),
                 },
                 {

@@ -1,10 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useImperativeHandle, type Ref, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Button, Input, Modal, Tag, message } from 'antd'
 import { PaperClipOutlined } from '@ant-design/icons'
 import { useChatStore, type ChatAttachment } from '../store/chat'
 import { useChatStream } from '../hooks/useChatStream'
 import { renderMarkdownHtml } from '../lib/markdown'
 import { endpoints, uploadAttachment } from '../api/endpoints'
+import type { ReviewComposer } from '../lib/reviewDraft'
 import { VoiceInput } from './VoiceInput'
 
 function parseDetail(detail: string): {
@@ -29,6 +30,7 @@ function parseDetail(detail: string): {
 }
 
 interface ChatPanelProps {
+  reviewComposer?: Ref<ReviewComposer>
   projectId?: string | null
   model?: string
   multimodal?: boolean
@@ -45,6 +47,7 @@ interface ChatPanelProps {
 type LlmSettings = Awaited<ReturnType<typeof endpoints.settings>>
 
 export function ChatPanel({
+  reviewComposer,
   projectId,
   model,
   multimodal,
@@ -134,6 +137,14 @@ export function ChatPanel({
   useEffect(() => {
     setAskAnswer('')
   }, [pendingAsk?.id])
+
+  useImperativeHandle(reviewComposer, () => (prompt: string, image: string) => {
+    if (!multimodal) throw new Error('当前模型不支持图片输入')
+    if (busy || uploadingAttach) throw new Error('请等待当前对话或上传完成')
+    if (text.trim() || images.length || attachments.length) throw new Error('请先处理聊天框中的草稿或附件')
+    setText(prompt)
+    setImages([image])
+  }, [multimodal, busy, uploadingAttach, text, images, attachments])
 
   const submit = () => {
     const value = text.trim()
