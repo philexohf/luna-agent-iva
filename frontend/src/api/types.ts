@@ -124,7 +124,41 @@ export interface TrainingHistory {
   model_details: Array<{ id: string; name: string; framework: string; available: boolean; training_id: string }>
 }
 
+export interface SampleInspection {
+  run_id: string
+  file: string
+  index: number
+  sha256: string
+  width: number
+  height: number
+  orientation: number
+  gray_mean: number
+  gray_range: number[]
+  verdict: string
+  score: number
+  params: Record<string, number>
+  region_count: number
+  regions: Array<{ type: string; bbox: [number, number, number, number]; score: number }>
+}
+
+export interface ExperimentReview {
+  version: number
+  ready: boolean
+  context_id: string | null
+  model?: string
+  unique_images?: number
+  ok?: number
+  ng?: number
+  missing: string[]
+  steps: string[]
+  warnings: string[]
+  run_id?: string
+  errors: Array<{ file: string; expected: string; actual: string; kind: string }>
+  gate: QualityGate | null
+}
+
 export interface Experiment {
+  context_id: string
   id: string
   created_at: string
   context: { version: number; size: number; model_id: string; truth_hash: string }
@@ -133,6 +167,8 @@ export interface Experiment {
   rows: Array<{
     index: number
     changes: Record<string, number>
+    fixed?: string[]
+    introduced?: string[]
     run_id: string
     fp: number
     fn: number

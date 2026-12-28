@@ -552,6 +552,33 @@ class VisionRunner:
         except (KeyError, OSError) as exc:
             raise VisionError("原始样本不可用") from exc
 
+    def inspect_sample(self, run_id: str, file: str, *, user_id: str = "default") -> dict[str, Any]:
+        """Inspect one immutable input without re-running inference or exporting pixels."""
+        from PIL import Image, ImageStat
+
+        run = self.get_run(run_id, user_id=user_id)
+        matches = [(i, item) for i, item in enumerate(run.results) if item["file"] == file]
+        if len(matches) != 1:
+            raise VisionError("运行记录中没有唯一匹配的样本")
+        index, item = matches[0]
+        data = self.sample_bytes(run, index, user_id)
+        with Image.open(BytesIO(data)) as image:
+            width, height = image.size
+            if (width, height) != (item.get("width"), item.get("height")):
+                raise VisionError("检测记录与样本尺寸不一致")
+            orientation = image.getexif().get(274, 1)
+            gray = image.convert("RGB").convert("L")
+            stats = ImageStat.Stat(gray)
+        defects = item.get("defects") or []
+        regions = sorted(defects, key=lambda box: box["score"], reverse=True)[:20]
+        return dict(run_id=run_id, file=file, index=index, sha256=item["sha256"],
+                    width=width, height=height, orientation=orientation,
+                    gray_mean=round(stats.mean[0], 2), gray_range=list(gray.getextrema()),
+                    verdict=item["verdict"], score=item["score"], params=run.params,
+                    region_count=len(defects), regions=[
+                        {key: box[key] for key in ("type", "bbox", "score")} for box in regions
+                    ])
+
     def overlay(self, run_id: str, *, user_id: str = "default") -> list[str]:
         record = self.runs.get(run_id, user_id=user_id)
         out_dir = self.projects.base_dir / "projects" / safe_segment(record.project_id, "project_id") / "runs" / "overlays" / safe_segment(run_id, "run_id")

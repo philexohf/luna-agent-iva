@@ -23,7 +23,7 @@ steps:
 
   - id: s3
     step: trial
-    tools: [vision_run, vision_overlay, vision_metrics]
+    tools: [vision_run, vision_inspect_sample, vision_overlay, vision_metrics]
     prompt: |
       当前环节：试跑。必须调用 vision_run；依据 RunRecord 说明哪些图 NG、
       判据是什么、哪些结论尚未验证。

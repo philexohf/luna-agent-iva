@@ -1006,6 +1006,14 @@ def build_app(
             raise HTTPException(status_code=404, detail="原始样本不可用") from exc
         return Response(data, media_type=mime, headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
 
+    @app.get("/api/runs/{run_id}/inspection")
+    def inspect_sample(request: Request, run_id: str, file: str = Query(..., min_length=1)):
+        uid = _uid(request)
+        try:
+            return _agent_for(uid).vision.inspect_sample(run_id, file, user_id=uid)
+        except (KeyError, VisionError, OSError, ValueError) as exc:
+            raise HTTPException(404, "运行记录或原始样本不可用") from exc
+
     @app.get("/api/runs/{run_id}/evaluations")
     def get_evaluations(request: Request, run_id: str):
         uid = _uid(request)
@@ -1120,7 +1128,8 @@ def build_app(
         ag = _agent_for(uid)
         try:
             service = Experiments(solutions, ag.vision, uid)
-            return {"experiments": service.history(sid), "active": service.active_job(ag.jobs, sid)}
+            return {"experiments": service.history(sid), "active": service.active_job(ag.jobs, sid),
+                    "review": service.review(sid, ag.jobs)}
         except KeyError as exc:
             raise HTTPException(404, "方案不存在") from exc
         except ValueError as exc:
@@ -1134,7 +1143,8 @@ def build_app(
         ag = _agent_for(uid)
         try:
             job = Experiments(solutions, ag.vision, uid).submit(
-                ag.jobs, sid, body.get("candidates"), expected_version=body.get("version")
+                ag.jobs, sid, body.get("candidates"), expected_version=body.get("version"),
+                expected_context=body.get("context_id")
             )
             return {"job": job.to_dict()}
         except KeyError as exc:

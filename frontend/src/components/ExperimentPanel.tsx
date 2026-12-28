@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
 import { Button, Input, Modal, Select, Table, Tag, message } from 'antd'
 import { endpoints } from '../api/endpoints'
+import type { ReviewTarget } from '../api/inspection'
+import { SampleReview } from './SampleReview'
 import { JobProgress } from './JobProgress'
-import type { Experiment, Job } from '../api/types'
+import type { Experiment, ExperimentReview, Job } from '../api/types'
 
 interface Props {
   sid: string
@@ -15,30 +17,67 @@ type Trial = Experiment['rows'][number]
 const percent = (n: number | null) => n === null ? '—' : (n * 100).toFixed(1) + '%'
 const changes = (row: Trial) => Object.entries(row.changes).map(([k, v]) => k + ' = ' + v).join('，')
 
+function ReviewCard({ review, inspect }: { review: ExperimentReview; inspect: (target: ReviewTarget) => void }) {
+  const current = review.gate?.candidate
+  const previous = review.gate?.baseline
+  return <section className="card" style={{ marginBlock: 12, overflowWrap: 'anywhere' }}>
+    <Tag color={review.ready ? 'blue' : 'orange'}>{review.ready ? '可试跑' : '需要处理'}</Tag>
+    <strong>v{review.version} 回归检查</strong>
+    {review.model && <p>{review.model} · OK {review.ok} · NG {review.ng} · 去重后 {review.unique_images} 张</p>}
+    {review.missing.length > 0 && <p>待确认需求：{review.missing.join('、')}</p>}
+    {review.warnings.map(text => <p className="muted" key={text}>{text}</p>)}
+    {current && <p>
+      {previous && <>v{previous.version} 漏检 {previous.fn} / 误检 {previous.fp} → </>}
+      v{current.version} 漏检 {current.fn} / 误检 {current.fp}
+    </p>}
+    {review.run_id && <details>
+      <summary>查看当前误判和版本变化（{review.errors.length} 条误判）</summary>
+      <div className="mono">{review.run_id}</div>
+      {review.errors.map(item => <div key={item.file}>
+        <Button size="small" type="link" onClick={() => inspect({ file: item.file, run: review.run_id! })}>看图复核</Button>
+        {item.kind === 'false_negative' ? '漏检' : '误检'} · {item.file} · 期望 {item.expected}，实际 {item.actual}
+      </div>)}
+      {previous && <>
+        <div>相比 v{previous.version} 修复：{review.gate?.fixed?.join('、') || '无'}</div>
+        <div>新增误判：{review.gate?.introduced?.join('、') || '无'}</div>
+      </>}
+    </details>}
+    <ol>{review.steps.map(text => <li key={text}>{text}</li>)}</ol>
+  </section>
+}
+
 export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [job, setJob] = useState<Job | null>(null)
+  const [review, setReview] = useState<ExperimentReview>()
   const [history, setHistory] = useState<Experiment[]>([])
+  const [target, setTarget] = useState<ReviewTarget>()
   const [selected, setSelected] = useState('')
   const [custom, setCustom] = useState('')
   const [revision, setRevision] = useState(0)
   const report = history.find(e => e.id === selected) ?? history[0]
+  const baseline = report?.rows.find(r => r.index === 0)
+  const stale = review?.ready && review.context_id !== report?.context_id
   const best = report?.rows.find(r => r.index === report.recommended)
 
   useEffect(() => {
     if (!open) return
     let active = true
     setBusy(true)
+    setReview(undefined)
     endpoints.experiments(sid).then(data => {
       if (!active) return
+      setReview(data.review)
       setHistory(data.experiments)
       setJob(data.active)
     }).catch(e => { if (active) onError(e) }).finally(() => { if (active) setBusy(false) })
     return () => { active = false }
-  }, [sid, open, revision, onError])
+  }, [sid, open, version, revision, onError])
 
   function start() {
+    const context = review?.context_id
+    if (!context || !review.ready || review.version !== version) return
     let patches: unknown[] | undefined
     if (custom.trim()) {
       try {
@@ -55,18 +94,18 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
       okText: '开始实验', cancelText: '取消',
       async onOk() {
         setBusy(true)
-        try { setJob((await endpoints.startExperiment(sid, version, patches)).job) }
-        catch (e) { onError(e) }
+        try { setJob((await endpoints.startExperiment(sid, version, patches, context)).job) }
+        catch (e) { onError(e); setRevision(n => n + 1) }
         finally { setBusy(false) }
       },
     })
   }
 
   function adopt() {
-    if (!best) return
+    if (!best || stale || !review?.ready) return
     Modal.confirm({
       title: '采用推荐参数并生成新版本？',
-      content: changes(best) + '。新版本需要重新试跑并通过部署检查。',
+      content: changes(best) + (best.introduced?.length ? '。新增误判：' + best.introduced.join('、') : '') + '。新版本需要重新试跑并通过部署检查。',
       okText: '确认采用', cancelText: '取消',
       async onOk() {
         setBusy(true)
@@ -83,7 +122,10 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
 
   return <>
     <Button size="small" onClick={() => setOpen(true)}>参数实验</Button>
-    <Modal title={'参数实验 · v' + version} open={open} width={780} footer={null} onCancel={() => setOpen(false)}>
+    <Modal title={'参数实验 · v' + version} open={open} width={780} footer={null} onCancel={() => { setTarget(undefined); setOpen(false) }}>
+      <Button size="small" onClick={() => setRevision(n => n + 1)} disabled={busy}>重新检查</Button>
+      {review && <ReviewCard review={review} inspect={setTarget} />}
+      {review && review.version !== version && <p>方案版本已变化，请刷新方案后再试。</p>}
       <p>留空自动搜索，或填写最多 8 组参数补丁。每组都从当前版本开始。</p>
       <Input.TextArea rows={2} disabled={busy || !!job} value={custom} onChange={e => setCustom(e.target.value)}
         placeholder={'例如 [{"min_area":8},{"min_area":32}]，YOLO 可使用 [{"conf":0.35}]'} />
@@ -92,7 +134,7 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
           setSelected('')
           setJob(null)
           setRevision(n => n + 1)
-        }} /> : <Button type="primary" loading={busy} onClick={start}>开始实验</Button>}
+        }} /> : <Button type="primary" loading={busy} disabled={!review?.ready || review.version !== version} onClick={start}>开始实验</Button>}
       </div>
       {report && <>
         <Select style={{ width: '100%' }} value={report.id} onChange={setSelected}
@@ -100,18 +142,34 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
             ' · v' + e.context.version + ' · ' + e.context.model_id + ' · ' + e.context.size + ' 张 · ' + e.id.slice(4, 12) }))} />
         <p>{report.note}。按漏检、误检升序排列。调参结果需用独立样本复核。</p>
         <Table<Trial> size="small" pagination={false} rowKey="run_id" dataSource={report.rows}
+          expandable={{
+            rowExpandable: r => r.index !== 0 && !!r.fixed && !!r.introduced,
+            expandedRowRender: r => <div style={{ overflowWrap: 'anywhere' }}>
+              <div className="mono">{r.run_id}</div>
+              {(['fixed', 'introduced'] as const).map(key => <div key={key}>
+                {key === 'fixed' ? '相对基线修复' : '新增误判'}：
+                {r[key]?.length ? r[key].map(file => <Button key={file} size="small" type="link"
+                  style={{ whiteSpace: 'normal', height: 'auto', maxWidth: '100%' }}
+                  disabled={!baseline} onClick={() => setTarget({ file, run: baseline!.run_id, candidate: r.run_id })}>
+                  {file}
+                </Button>) : '无'}
+              </div>)}
+            </div>,
+          }}
           columns={[
             { title: '参数变化', render: (_, r) => <span title={r.run_id}>
               {r.index === 0 ? <Tag>基线</Tag> : changes(r)}
               {r.index === report.recommended && <Tag color="green">推荐</Tag>}
+              {!!r.introduced?.length && <Tag color="orange">新增误判 {r.introduced.length}</Tag>}
             </span> },
             { title: '漏检', dataIndex: 'fn' }, { title: '误检', dataIndex: 'fp' },
             { title: '准确率', dataIndex: 'accuracy', render: percent },
             { title: '召回率', dataIndex: 'recall', render: percent },
           ]} />
-        {best && <Button style={{ marginTop: 12 }} disabled={busy || !!job || version !== report.context.version}
-          onClick={adopt}>{version === report.context.version ? '采用推荐参数' : '方案版本已变化'}</Button>}
+        {best && <Button style={{ marginTop: 12 }} disabled={busy || !!job || stale || !review?.ready || review.version !== version || version !== report.context.version}
+          onClick={adopt}>{stale || version !== report.context.version ? '实验输入已变化，请重新实验' : '采用推荐参数'}</Button>}
       </>}
     </Modal>
+    {target && <SampleReview target={target} close={() => setTarget(undefined)} />}
   </>
 }

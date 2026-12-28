@@ -40,6 +40,12 @@ def test_experiment_flow(setup):
     best = report["rows"][0]
     assert best["index"] == report["recommended"] and best["changes"] == {"dark_threshold": 55}
     assert best["fp"] == best["fn"] == 0
+    assert best["fixed"] == ["ng.png"] and best["introduced"] == []
+    review = client.get(url).json()["review"]
+    assert report["context_id"] == review["context_id"]
+    assert review["ready"] and review["gate"]["candidate"]["fn"] == 1
+    assert review["errors"] == [dict(file="ng.png", expected="NG", actual="OK", kind="false_negative")]
+    assert review["run_id"] == next(r["run_id"] for r in report["rows"] if r["index"] == 0)
     assert ag.vision.get_run(best["run_id"]).solution_id is None
     assert ag.solutions.get(sol.id).version == 1
     adopt = url + "/" + report["id"] + "/adopt"
@@ -51,6 +57,10 @@ def test_experiment_flow(setup):
     ag.vision.run(project_id=sol.project_id, solution_id=sol.id, model_id="builtin-anomaly-v1",
                   images=["ok.png", "ng.png"])
     assert ag.deployment.check(sol.project_id, solution_id=sol.id)["quality_gate"]["status"] == "pass"
+    current = client.get(url).json()["review"]
+    assert current["context_id"] != report["context_id"]
+    assert current["version"] == 2 and current["gate"]["status"] == "pass"
+    assert current["gate"]["fixed"] == ["ng.png"] and not current["errors"]
 
 
 @pytest.mark.parametrize("change", ["labels", "image", "snapshot", "version"])
@@ -137,3 +147,68 @@ def test_rejects_stale_start_and_requires_approval(setup):
     assert not tools["experiment_adopt"].readonly
     assert tools["experiment_list"].readonly
     assert not ag.jobs.list(kind="experiment")
+
+def test_preflight_is_readonly_and_scoped(setup):
+    ag, client, sol, _ = setup
+    url = f"/api/solutions/{sol.id}/experiments"
+    report = client.get(url).json()["review"]
+    assert report["ready"] and report["ok"] == report["ng"] == 1
+    assert report["missing"] and report["warnings"] and report["gate"] is None
+    assert report["steps"] and report["unique_images"] == 2
+    tool = ag.tool_map["experiment_list"]
+    assert json.loads(tool.handler({"solution_id": sol.id}))["review"] == report
+    assert not ag.jobs.list() and not ag.vision.runs.list(sol.project_id)
+    with pytest.raises(KeyError):
+        Experiments(ag.solutions, ag.vision, "other").review(sol.id)
+    ag.feedback.add_regression(sol.project_id, sample="ok.png", expected_verdict="NG")
+    bad = client.post(url, json={"confirm": True, "version": 1, "context_id": report["context_id"]})
+    assert bad.status_code == 400 and "预检" in bad.json()["detail"]
+    assert not ag.jobs.list()
+    assert any("缺少 OK" in w for w in client.get(url).json()["review"]["warnings"])
+
+
+def test_invalid_inputs_prevent_trials_without_hiding_history(setup):
+    ag, client, sol, ws = setup
+    url = f"/api/solutions/{sol.id}/experiments"
+    (ws / "copy.png").write_bytes((ws / "ok.png").read_bytes())
+    ag.feedback.add_regression(sol.project_id, sample="copy.png", expected_verdict="NG")
+    review = client.get(url).json()["review"]
+    assert not review["ready"] and "冲突" in review["steps"][0]
+    assert client.post(url, json={"confirm": True}).status_code == 400
+    (ws / "copy.png").unlink()
+    review = client.get(url).json()["review"]
+    assert not review["ready"] and "copy.png" in review["steps"][0]
+    assert not ag.jobs.list()
+
+
+def test_trial_exposes_introduced_errors(setup):
+    ag, _, sol, _ = setup
+    service = Experiments(ag.solutions, ag.vision, "default")
+    job = service.submit(ag.jobs, sol.id, [{"dark_threshold": 130}])
+    result = ag.jobs.wait(job.id, timeout=15)
+    assert result.status == "succeeded"
+    row = next(r for r in service.history(sol.id)[0]["rows"] if r["index"] == 1)
+    assert row["introduced"] == ["ok.png"] and row["fixed"] == ["ng.png"]
+
+
+def test_inspect_frozen_prediction_and_compare_candidate(setup):
+    ag, client, sol, ws = setup
+    url = f"/api/solutions/{sol.id}/experiments"
+    job = client.post(url, json={"confirm": True, "candidates": [{"dark_threshold": 55}]}).json()["job"]
+    assert ag.jobs.wait(job["id"], timeout=15).status == "succeeded"
+    rows = client.get(url).json()["experiments"][0]["rows"]
+    base, trial = [row["run_id"] for row in sorted(rows, key=lambda r: r["index"])]
+    Image.new("RGB", (20, 20), "white").save(ws / "ng.png")
+    endpoint = f"/api/runs/{base}/inspection"
+    evidence = client.get(endpoint, params={"file": "ng.png"}).json()
+    assert evidence["gray_mean"] == 45 and evidence["gray_range"] == [45, 45]
+    assert evidence["verdict"] == "OK" and evidence["regions"] == []
+    assert client.get(f"/api/runs/{base}/samples/{evidence['index']}").status_code == 200
+    tool = ag.tool_map["vision_inspect_sample"]
+    assert json.loads(tool.handler({"run_id": base, "file": "ng.png"})) == evidence
+    candidate = json.loads(tool.handler({"run_id": trial, "file": "ng.png"}))
+    assert candidate["sha256"] == evidence["sha256"] and candidate["verdict"] == "NG"
+    assert candidate["region_count"] == 1 and candidate["regions"][0]["bbox"] == [0, 0, 48, 48]
+    assert client.get(endpoint, params={"file": "../ng.png"}).status_code == 404
+    with pytest.raises(KeyError):
+        ag.vision.inspect_sample(base, "ng.png", user_id="other")

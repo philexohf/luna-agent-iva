@@ -6,6 +6,8 @@ import type {
   CycleRecord,
   EvaluationRecord,
   Experiment,
+  ExperimentReview,
+  SampleInspection,
   TrainingHistory,
   FeedbackRecord,
   InfoResponse,
@@ -272,6 +274,8 @@ export const endpoints = {
     api<{ project_id: string; entries: RegressionEntry[] }>(`/api/projects/${pid}/regression`),
   addRegression: (pid: string, payload: Record<string, unknown>) =>
     apiPost<{ ok: boolean; entry: RegressionEntry }>(`/api/projects/${pid}/regression`, payload),
+  inspectSample: (runId: string, file: string) =>
+    api<SampleInspection>('/api/runs/' + encodeURIComponent(runId) + '/inspection?file=' + encodeURIComponent(file)),
   runSampleUrl: (runId: string, index: number) => `/api/runs/${runId}/samples/${index}`,
   evaluations: (runId: string) =>
     api<{ evaluations: EvaluationRecord[] }>(`/api/runs/${runId}/evaluations`),
@@ -382,9 +386,9 @@ export const endpoints = {
   registerTraining: (pid: string, training_id: string) =>
     apiPost<{ model_id: string }>(`/api/projects/${pid}/training/register`, { confirm: true, training_id }),
   experiments: (sid: string) =>
-    api<{ experiments: Experiment[]; active: Job | null }>(`/api/solutions/${sid}/experiments`),
-  startExperiment: (sid: string, version: number, candidates?: unknown[]) =>
-    apiPost<{ job: Job }>(`/api/solutions/${sid}/experiments`, { confirm: true, version, candidates }),
+    api<{ experiments: Experiment[]; active: Job | null; review: ExperimentReview }>(`/api/solutions/${sid}/experiments`),
+  startExperiment: (sid: string, version: number, candidates?: unknown[], context_id?: string) =>
+    apiPost<{ job: Job }>(`/api/solutions/${sid}/experiments`, { confirm: true, version, candidates, context_id }),
   adoptExperiment: (sid: string, eid: string) =>
     apiPost<{ version: SolutionVersion }>(`/api/solutions/${sid}/experiments/${eid}/adopt`, { confirm: true }),
   experimentJob: (id: string) => api<{ job: Job }>(`/api/jobs/${id}`),

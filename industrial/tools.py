@@ -1286,7 +1286,8 @@ def make_tools(
         denied = ctx.approve("experiment_start", args)
         if denied:
             return denied
-        job = experiments.submit(job_manager, args["solution_id"], args.get("candidates"))
+        job = experiments.submit(job_manager, args["solution_id"], args.get("candidates"),
+                                 expected_context=args.get("context_id"))
         return _json({"job_id": job.id, "status": job.status, "trials": job.metadata["trials"]})
 
     def experiment_list(args):
@@ -1295,7 +1296,8 @@ def make_tools(
             return _json(experiments.get(sid, args["experiment_id"]))
         return _json({"experiments": [{k: v for k, v in row.items() if k != "rows"}
                                       for row in experiments.history(sid)],
-                      "active": experiments.active_job(job_manager, sid)})
+                      "active": experiments.active_job(job_manager, sid),
+                      "review": experiments.review(sid, job_manager)})
 
     def experiment_adopt(args):
         denied = ctx.approve("experiment_adopt", args)
@@ -1513,6 +1515,15 @@ def make_tools(
             handler=_safe(vision_run),
             cost_hint=_GPU,
             approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="vision_inspect_sample",
+            description="按运行记录和相对文件名复核一张原始样本。返回灰度统计、判定、参数及得分最高的前20个预测框（左上角x、y、宽、高，像素），不返回图片。",
+            parameters={"run_id": {"type": "string", "description": "执行记录 ID"},
+                        "file": {"type": "string", "description": "该次运行中完整的相对文件名"}},
+            handler=_safe(lambda args: _json(vision_runner.inspect_sample(
+                args["run_id"], args["file"], user_id=user_id))),
+            readonly=True, cost_hint=_CHEAP, approval_tier=ApprovalTier.ALLOW,
         ),
         Tool(
             name="vision_overlay",
@@ -2162,12 +2173,13 @@ def make_tools(
             name="experiment_start",
             description="用方案当前参数和最多 8 组候选参数后台试跑回归集，返回 job_id。不会修改方案。",
             parameters={"solution_id": {"type": "string", "description": "方案 ID"},
+                        "context_id": {"type": "string", "description": "experiment_list 预检返回的 review.context_id", "optional": True},
                         "candidates": {"type": "array", "description": "参数补丁对象数组，省略时自动生成", "optional": True}},
             handler=_safe(experiment_start), cost_hint=_GPU, approval_tier=ApprovalTier.ASK,
         ),
         Tool(
             name="experiment_list",
-            description="列出最近 20 次已完成实验，指定 experiment_id 查看逐组指标及推荐。",
+            description="不传 experiment_id 时预检当前方案、回归样本、误判、版本对比和后续步骤，列出实验历史。传入实验 ID 查看各候选修复与新增误判。",
             parameters={"solution_id": {"type": "string", "description": "方案 ID"},
                         "experiment_id": {"type": "string", "description": "实验 ID", "optional": True}},
             handler=_safe(experiment_list), readonly=True, cost_hint=_CHEAP, approval_tier=ApprovalTier.ALLOW,

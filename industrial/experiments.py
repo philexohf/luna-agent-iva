@@ -4,9 +4,11 @@ from datetime import datetime
 
 from .evaluation import build_snapshot, norm_verdict, save_snapshot, verify_snapshot
 from .feedback import FeedbackStore
+from .quality import quality_gate
+from .requirements import assess_requirements
 from .samples import publish_once
 from .util import canonical_json, file_sha256, read_json, safe_segment, stable_hash
-from .vision.runner import MAX_IMAGES_PER_RUN, ULTRALYTICS_FRAMEWORKS, normalize_params
+from .vision.runner import MAX_IMAGES_PER_RUN, ULTRALYTICS_FRAMEWORKS, normalize_params, verified_run
 
 
 def candidates(base, framework, patches=None):
@@ -39,6 +41,7 @@ def candidates(base, framework, patches=None):
 class Experiments:
     def __init__(self, solutions, vision, user_id):
         self.solutions, self.vision, self.uid = solutions, vision, user_id
+        self.projects, self.runs, self.registry = vision.projects, vision.runs, vision.registry
         self.feedback = FeedbackStore(vision.projects, vision.runs)
 
     def _root(self, sid):
@@ -59,7 +62,7 @@ class Experiments:
         entries = self.feedback.list_regression(sol.project_id, user_id=self.uid)
         if not 1 <= len(entries) <= MAX_IMAGES_PER_RUN:
             raise ValueError(f"回归集需要 1 至 {MAX_IMAGES_PER_RUN} 个样本")
-        labels, bindings = {}, {}
+        labels, bindings, verdicts = {}, {}, {}
         for entry in entries:
             name = entry.get("sample")
             if not isinstance(name, str) or not name or name in labels or not entry.get("sha256"):
@@ -68,17 +71,85 @@ class Experiments:
             if not path.is_file() or file_sha256(path) != entry["sha256"]:
                 raise ValueError(f"回归样本已变化或缺失：{name}")
             labels[name] = norm_verdict(entry.get("expected_verdict"))
-            bindings[name] = entry["sha256"]
+            digest = bindings[name] = entry["sha256"]
+            if verdicts.setdefault(digest, labels[name]) != labels[name]:
+                raise ValueError(f"同一图片存在冲突标注，请核实：{name}")
         context = dict(solution_id=sid, project_id=sol.project_id, version=sol.version,
                        spec_hash=ver.spec_hash, model_id=model_id, model_hash=model.model_hash(),
                        truth_hash=stable_hash([labels, bindings]), size=len(labels))
         base = normalize_params(ver.spec.get("params"), model.framework)
         return context, labels, bindings, base, model.framework
 
-    def submit(self, jobs, sid, patches=None, *, expected_version=None):
+    def review(self, sid, jobs=None):
+        """Read-only experiment readiness and evidence for the current version."""
+        sol = self.solutions.get(sid, user_id=self.uid)
+        project = self.projects.get(sol.project_id, owner=self.uid)
+        missing = assess_requirements(project.spec)["missing_required"]
+        steps, warnings = [], []
+        report = dict(version=sol.version, ready=False, missing=missing, warnings=warnings,
+                      steps=steps, errors=[], gate=None, context_id=None)
+        if missing:
+            warnings.append("需求尚未补齐，实验结果不能作为验收结论")
+        try:
+            context, labels, bindings, _, framework = self._inputs(sid)
+        except KeyError:
+            steps.append("核对方案绑定的模型是否已注册、回归样本是否仍存在")
+            return report
+        except (ValueError, TypeError, OSError) as exc:
+            steps.append(str(exc) if isinstance(exc, ValueError) else "无法读取实验输入，请检查方案和样本文件")
+            return report
+        if context["version"] != sol.version:
+            steps.append("方案版本已变化，请刷新")
+            return report
+        report.update(ready=True, context_id=stable_hash(context), model=context["model_id"],
+                      ok=sum(v == "OK" for v in labels.values()), ng=sum(v == "NG" for v in labels.values()),
+                      unique_images=len(set(bindings.values())))
+        if len(set(labels.values())) < 2:
+            warnings.append("缺少 OK 或 NG 样本，仅可试跑，请补齐后再选择参数")
+        if report["unique_images"] < len(labels):
+            warnings.append("不同路径含有相同图片，重复计数可能影响指标")
+        active = self.active_job(jobs, sid)
+        if active:
+            steps.append(f"先跟踪任务 {active['id']}，结束后重新核对输入和结果")
+        version = self.solutions.get_version(sid, sol.version, user_id=self.uid)
+        try:
+            run = verified_run(self.runs, self.registry, sol.project_id, version, self.uid,
+                               required_files=set(labels))
+            if run is None:
+                steps.append("用当前方案试跑完整回归集，建立基线；也可确认后启动包含基线的参数实验")
+                return report
+            snapshot = build_snapshot(run, labels, "regression", bindings=bindings)
+        except (ValueError, KeyError, TypeError, OSError):
+            steps.append("历史运行记录无法核验，请重新试跑完整回归集建立基线")
+            return report
+        if snapshot["metrics"]["matched"] != len(labels):
+            report.update(ready=False, context_id=None)
+            steps.append("运行记录与当前回归样本不一致，请重新核对图片和标注")
+            return report
+        gate = quality_gate(self, sol.project_id, version, run, self.uid)
+        if gate.get("candidate") and gate["truth_hash"] != context["truth_hash"]:
+            report.update(ready=False, context_id=None)
+            steps.append("回归标注在检查期间发生变化，请刷新")
+            return report
+        report.update(gate=gate, errors=snapshot["metrics"]["mismatches"], run_id=run.id)
+        metrics = snapshot["metrics"]
+        if metrics["fn"]:
+            steps.append("优先复核漏检样本的标注与缺陷区域，再对照降低置信度阈值的效果" if framework in ULTRALYTICS_FRAMEWORKS
+                         else "优先复核漏检样本的标注、亮度与缺陷面积，再对照减小最小面积的效果")
+        if metrics["fp"]:
+            steps.append("复核误检区域是否属于正常纹理或反光，对照试跑时同步检查漏检是否增加")
+        if not report["errors"] and gate["status"] == "pass":
+            steps.append("回归集未发现误判，保留当前参数并用独立样本复核")
+        elif gate["status"] != "pass":
+            steps.append(gate["detail"])
+        return report
+
+    def submit(self, jobs, sid, patches=None, *, expected_version=None, expected_context=None):
         context, labels, bindings, base, framework = self._inputs(sid)
         if expected_version is not None and expected_version != context["version"]:
             raise ValueError("方案版本已变化，请刷新后再开始实验")
+        if expected_context is not None and expected_context != stable_hash(context):
+            raise ValueError("预检后方案、模型或回归集已变化，请刷新预检后重新确认")
         params = candidates(base, framework, patches)
         return jobs.submit(lambda job: self._execute(job, context, labels, bindings, params),
                            owner=self.uid, kind="experiment", reuse_active=True,
@@ -98,6 +169,7 @@ class Experiments:
     def _execute(self, job, context, labels, bindings, params):
         sid = context["solution_id"]
         rows = []
+        baseline_errors = set()
         for index, trial in enumerate(params):
             if job.cancel_event.is_set():
                 raise ValueError("实验已取消")
@@ -109,7 +181,11 @@ class Experiments:
                                   cancel_event=job.cancel_event)
             run, snapshot = self._score(context, rid, labels, bindings, trial)
             save_snapshot(self.vision.projects, run, self.uid, snapshot)
+            errors = {item["file"] for item in snapshot["metrics"]["mismatches"]}
+            if index == 0:
+                baseline_errors = errors
             rows.append(dict(index=index, params=trial, run_id=rid, evaluation_id=snapshot["id"],
+                             fixed=sorted(baseline_errors - errors), introduced=sorted(errors - baseline_errors),
                              changes={k: v for k, v in trial.items() if params[0][k] != v},
                              **{k: snapshot["metrics"][k] for k in ("fn", "fp", "accuracy", "recall", "precision")}))
         if self._inputs(sid)[0] != context or job.cancel_event.is_set():
@@ -135,7 +211,7 @@ class Experiments:
         data = read_json(path)
         if not data or "exp_" + stable_hash(data) != eid or data["context"]["solution_id"] != sid:
             raise ValueError("实验不存在或校验失败")
-        return {"id": eid, **data}
+        return {"id": eid, **data, "context_id": stable_hash(data["context"])}
 
     def active_job(self, jobs, sid):
         if jobs is None:
