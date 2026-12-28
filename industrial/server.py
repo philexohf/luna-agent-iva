@@ -33,7 +33,7 @@ from ..engine.uploads import (
     build_attachment_block,
     delete_upload,
     extract_text,
-    image_data_url,
+    is_valid_image_upload,
     list_uploads,
     save_upload,
     upload_meta,
@@ -1981,11 +1981,14 @@ def build_app(
                     return JSONResponse({"error": f"附件不存在或已删除：{fid}"}, status_code=400)
                 ext = str(meta.get("ext") or "").lower()
                 if ext in IMAGE_EXTS:
-                    url = image_data_url(str(uploads_dir), fid)
-                    if url:
-                        if len(images) >= 8:
-                            return JSONResponse({"error": "图片与图片附件合计最多 8 张"}, status_code=400)
-                        images.append(url)
+                    if len(images) >= 8:
+                        return JSONResponse({"error": "图片与图片附件合计最多 8 张"}, status_code=400)
+                    if not is_valid_image_upload(str(uploads_dir), fid):
+                        return JSONResponse(
+                            {"error": f"图片附件无效或已损坏：{meta.get('name') or fid}"}, status_code=400
+                        )
+                    # 消息历史只存引用，不存 base64；模型请求前由 IndustrialAgent 解析为 data URL
+                    images.append(f"/api/projects/{pid}/uploads/{fid}/raw")
                     blocks.append(f"[图片附件 {meta.get('name') or fid}]")
                 else:
                     blocks.append(build_attachment_block(str(uploads_dir), fid, max_chars=2000))

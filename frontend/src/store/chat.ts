@@ -11,6 +11,13 @@ export type ToolStatus = 'pending' | 'success' | 'failed' | 'interrupted'
 export interface ChatAttachment {
   file_id: string
   name?: string
+  /** 图片附件的展示地址（/api/.../raw）；仅本地预览用，不发给服务端 */
+  preview?: string
+}
+
+export interface ChatDraftHandle {
+  /** 附件面板「引用到对话」：把附件加入聊天输入栏，返回是否已加入 */
+  addAttachment: (attachment: ChatAttachment) => boolean
 }
 
 export type ChatEntry =
@@ -58,9 +65,24 @@ function nextId(prefix: string): string {
   return `${prefix}_${Date.now()}_${seq}`
 }
 
-function contentToText(content: unknown): string {
-  if (typeof content === 'string') return content
-  return ''
+function contentParts(content: unknown): { text: string; images: string[] } {
+  if (typeof content === 'string') return { text: content, images: [] }
+  if (!Array.isArray(content)) return { text: '', images: [] }
+  const texts: string[] = []
+  const images: string[] = []
+  for (const item of content) {
+    if (!item || typeof item !== 'object') continue
+    const part = item as { type?: string; text?: string; image_url?: { url?: string } | string }
+    if (typeof part.text === 'string') {
+      if (part.text) texts.push(part.text)
+      continue
+    }
+    if (part.type === 'image_url' || part.type === 'input_image' || part.type === 'image') {
+      const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url
+      if (url) images.push(url)
+    }
+  }
+  return { text: texts.join('\n'), images }
 }
 
 export const useChatStore = create<ChatState>((set) => ({
@@ -69,19 +91,24 @@ export const useChatStore = create<ChatState>((set) => ({
   busy: false,
   setTodos: (todos) => set({ todos }),
   addUser: (text, images, attachments) =>
-    set((s) => ({
-      entries: [
-        ...s.entries,
-        {
-          kind: 'message',
-          id: nextId('u'),
-          role: 'user',
-          content: text,
-          images: images && images.length ? images : undefined,
-          attachments: attachments && attachments.length ? attachments : undefined,
-        },
-      ],
-    })),
+    set((s) => {
+      const previews = (attachments || []).map((a) => a.preview).filter((url): url is string => !!url)
+      const displayImages = [...(images || []), ...previews]
+      const meta = (attachments || []).map(({ file_id, name }) => ({ file_id, name }))
+      return {
+        entries: [
+          ...s.entries,
+          {
+            kind: 'message',
+            id: nextId('u'),
+            role: 'user',
+            content: text,
+            images: displayImages.length ? displayImages : undefined,
+            attachments: meta.length ? meta : undefined,
+          },
+        ],
+      }
+    }),
   addAssistant: () =>
     set((s) => ({ entries: [...s.entries, { kind: 'message', id: nextId('a'), role: 'assistant', content: '' }] })),
   appendText: (chunk) =>
@@ -153,12 +180,15 @@ export const useChatStore = create<ChatState>((set) => ({
   loadMessages: (messages) =>
     set({
       entries: messages
-        .filter((m) => (m.role === 'user' || m.role === 'assistant') && contentToText(m.content).trim())
-        .map((m) => ({
+        .filter((m) => m.role === 'user' || m.role === 'assistant')
+        .map((m) => ({ m, ...contentParts(m.content) }))
+        .filter(({ text, images }) => text.trim().length > 0 || images.length > 0)
+        .map(({ m, text, images }) => ({
           kind: 'message' as const,
           id: nextId(m.role === 'user' ? 'u' : 'a'),
           role: m.role as 'user' | 'assistant',
-          content: contentToText(m.content),
+          content: text,
+          images: images.length ? images : undefined,
         })),
     }),
 }))

@@ -1029,6 +1029,8 @@ class AgentCore:
         # 仅保留最近 KEEP_RECENT_IMAGE_MSGS 条含图 user 消息的图片 part，更早的降级为占位。
         # 当前模型无视觉能力时全部图片降级（防止切回文本模型后历史图令请求 400）。
         tail = self._strip_old_images(tail)
+        # canonical 历史只存本地图片引用（如 /api/.../raw），发送前才解析成模型可用 URL。
+        tail = self._resolve_outbound_images(tail)
         return head + tail
 
     # 仅保留最近 N 条含图 user 消息的图片 part（其余图片降级为 [图片] 文本占位）
@@ -1057,6 +1059,52 @@ class AgentCore:
                 out.append(m)
             else:
                 out.append({**m, "content": strip_legacy_images(content, keep_image=False)})
+        return out
+
+    def _resolve_image_url(self, url: str) -> str | None:
+        """把历史中的图片 URL 解析为模型可用的 URL（子类可覆写为本地附件引用解析）。
+
+        默认原样返回；返回 None 表示图片不可用，发送视图中降级为占位文本。
+        """
+        return url
+
+    def _resolve_outbound_images(self, tail: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """发送前解析图片引用：仅对发送视图生效，不改写 canonical 历史。"""
+        out: list[dict[str, Any]] = []
+        for m in tail:
+            content = m.get("content")
+            if not isinstance(content, list) or not any(is_image_part(p) for p in content):
+                out.append(m)
+                continue
+            parts: list[dict[str, Any]] = []
+            changed = False
+            for p in content:
+                if not is_image_part(p):
+                    parts.append(p)
+                    continue
+                image = p.get("image_url")
+                if isinstance(image, dict):
+                    url = image.get("url")
+                elif isinstance(image, str):
+                    url = image
+                else:
+                    url = None
+                resolved = self._resolve_image_url(url) if isinstance(url, str) else None
+                if resolved is None:
+                    parts.append({"type": "text", "text": "[图片]"})
+                    changed = True
+                elif resolved != url:
+                    if is_valid_image_url(resolved):
+                        if isinstance(image, dict):
+                            parts.append({**p, "image_url": {**image, "url": resolved}})
+                        else:
+                            parts.append({**p, "image_url": resolved})
+                    else:
+                        parts.append({"type": "text", "text": "[图片]"})
+                    changed = True
+                else:
+                    parts.append(p)
+            out.append({**m, "content": parts} if changed else m)
         return out
 
     def _outbound_messages(self) -> list[dict[str, Any]]:

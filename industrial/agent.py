@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Callable
 
@@ -10,6 +11,7 @@ from ..engine.agent import AgentCore
 from ..engine.jobs import JobManager
 from ..engine.orchestration import load_chain_yaml
 from ..engine.state import AgentState, TaskStateMachine
+from ..engine.uploads import image_data_url
 from .acquisition import AcquisitionService
 from .compressor import IndustrialCompressor
 from .deployment import DeploymentService
@@ -29,6 +31,7 @@ from .vision.models import VisionModelRegistry
 from .vision.runner import VisionRunner
 
 _PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
+_UPLOAD_IMAGE_REF_RE = re.compile(r"^/api/projects/([^/]+)/uploads/([0-9a-f]{12})/raw$")
 
 
 def _prompt_section(filename: str, fallback: str = "") -> str:
@@ -392,6 +395,20 @@ class IndustrialAgent(AgentCore):
         return "\n".join(parts)
 
     # ---------- AgentCore 接缝 ----------
+
+    def _resolve_image_url(self, url: str) -> str | None:
+        """图片附件历史引用（/api/projects/<pid>/uploads/<fid>/raw）→ base64 data URL。"""
+        if url.startswith("data:"):
+            return url
+        m = _UPLOAD_IMAGE_REF_RE.match(url)
+        if not m:
+            return url
+        pid, fid = m.group(1), m.group(2)
+        try:
+            uploads_dir = self.projects.workspace(pid, owner=self.user_id).parent / "uploads"
+        except (KeyError, OSError):
+            return None
+        return image_data_url(str(uploads_dir), fid)
 
     def _persist_turn(self) -> None:
         if self.current_project_id:

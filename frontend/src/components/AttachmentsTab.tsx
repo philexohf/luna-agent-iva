@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button, Modal, Popconfirm, Tag, message } from 'antd'
 import { endpoints, uploadAttachment } from '../api/endpoints'
 import type { UploadItem } from '../api/endpoints'
+import type { ChatAttachment } from '../store/chat'
 
 interface Props {
   projectId: string | null
   refreshTick: number
   onRefresh: () => void
   onUnauthorized: () => void
+  onReference?: (attachment: ChatAttachment) => boolean
 }
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif'])
@@ -20,7 +22,7 @@ function formatSize(size: number): string {
   return `${(size / 1024 / 1024).toFixed(2)} MB`
 }
 
-export function AttachmentsTab({ projectId, refreshTick, onRefresh, onUnauthorized }: Props) {
+export function AttachmentsTab({ projectId, refreshTick, onRefresh, onUnauthorized, onReference }: Props) {
   const [items, setItems] = useState<UploadItem[]>([])
   const [loading, setLoading] = useState(false)
   const [uploading, setUploading] = useState(false)
@@ -129,7 +131,7 @@ export function AttachmentsTab({ projectId, refreshTick, onRefresh, onUnauthoriz
         <div className="muted">加载中…</div>
       ) : items.length === 0 ? (
         <div className="muted">
-          当前项目还没有上传附件。可在聊天输入栏点 + 上传，或点右上角“上传附件”。
+          当前项目还没有上传附件。可在聊天输入栏点 + 或回形针上传，或点右上角“上传附件”。
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -203,7 +205,23 @@ export function AttachmentsTab({ projectId, refreshTick, onRefresh, onUnauthoriz
                   </div>
                 ) : null}
 
-                <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+                  {onReference && (
+                    <Button
+                      size="small"
+                      title="加入聊天输入栏，随下一条消息一起发送"
+                      onClick={() => {
+                        const ok = onReference({
+                          file_id: item.file_id,
+                          name: item.name,
+                          preview: isImage ? rawUrl : undefined,
+                        })
+                        if (ok) message.success('已加入聊天输入栏')
+                      }}
+                    >
+                      引用到对话
+                    </Button>
+                  )}
                   <Button size="small" onClick={() => void openPreview(item)}>查看</Button>
                   <Button size="small" href={downloadUrl}>下载</Button>
                   <Popconfirm title="删除这个附件？" okText="删除" cancelText="取消" onConfirm={() => void remove(item)}>

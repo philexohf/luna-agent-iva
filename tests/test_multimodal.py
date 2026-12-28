@@ -15,10 +15,14 @@ from luna_industrial.industrial.server import build_app
 from _fakes import FakeLLM
 
 
-def _png_data_url() -> str:
+def _png_bytes() -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", (8, 8), (120, 130, 140)).save(buf, format="PNG")
-    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    return buf.getvalue()
+
+
+def _png_data_url() -> str:
+    return "data:image/png;base64," + base64.b64encode(_png_bytes()).decode("ascii")
 
 
 def test_model_supports_images_rules(monkeypatch):
@@ -70,6 +74,52 @@ def test_chat_accepts_valid_image_and_forwards_image_part(tmp_path):
     assert isinstance(content, list)
     assert any(part.get("type") == "image_url" and part["image_url"]["url"] == url for part in content)
     assert any(part.get("type") == "text" and "缺陷" in part.get("text", "") for part in content)
+
+
+def test_chat_image_attachment_stores_ref_and_resolves_for_model(tmp_path):
+    llm = _multimodal_llm(["看到了图片", "第二张也看到了", "图片不在了"])
+    app = build_app(data_dir=tmp_path / "data", llm=llm)
+    client = TestClient(app)
+    pid = client.post("/api/projects", json={"name": "P", "spec": {}}).json()["project"]["id"]
+    client.post("/api/projects/switch", json={"project_id": pid})
+    up = client.post(
+        f"/api/projects/{pid}/uploads",
+        files={"file": ("缺陷.png", _png_bytes(), "image/png")},
+    )
+    assert up.status_code == 200, up.text
+    fid = up.json()["file_id"]
+    with client.stream("POST", "/api/chat", json={"message": "看下这张图", "attachments": [fid]}) as resp:
+        assert resp.status_code == 200
+        body = "".join(resp.iter_text())
+    assert "看到了图片" in body
+
+    ref_url = f"/api/projects/{pid}/uploads/{fid}/raw"
+    stored = [m for m in app.state.agent.messages if m.get("role") == "user"][-1]["content"]
+    assert isinstance(stored, list)
+    assert any(p.get("type") == "text" and "[图片附件 缺陷.png]" in p.get("text", "") for p in stored)
+    stored_images = [p for p in stored if p.get("type") == "image_url"]
+    assert len(stored_images) == 1 and stored_images[0]["image_url"]["url"] == ref_url
+
+    def _sent_images(call):
+        return [
+            p for m in call["messages"]
+            if m.get("role") == "user" and isinstance(m.get("content"), list)
+            for p in m["content"] if p.get("type") == "image_url"
+        ]
+
+    assert [p["image_url"]["url"] for p in _sent_images(llm.calls[0])] == [_png_data_url()]
+
+    # 多轮后旧图引用仍能解析给模型
+    with client.stream("POST", "/api/chat", json={"message": "再说一次"}) as resp:
+        assert resp.status_code == 200
+        assert "第二张也看到了" in "".join(resp.iter_text())
+    assert [p["image_url"]["url"] for p in _sent_images(llm.calls[1])] == [_png_data_url()]
+
+    # 删除原图后引用降级为占位文本，不阻断后续对话
+    assert client.delete(f"/api/projects/{pid}/uploads/{fid}").status_code == 200
+    with client.stream("POST", "/api/chat", json={"message": "图片还在吗"}) as resp:
+        assert resp.status_code == 200
+    assert _sent_images(llm.calls[2]) == []
 
 
 def test_chat_rejects_invalid_image_and_non_multimodal_model(tmp_path):

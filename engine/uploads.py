@@ -207,6 +207,27 @@ def upload_orig_path(uploads_dir: str, file_id: str) -> Path | None:
     return origs[0] if origs else None
 
 
+def is_valid_image_upload(uploads_dir: str, file_id: str) -> bool:
+    """校验上传的图片附件可用（存在、图片扩展名、未超限、魔数有效）。
+
+    chat 组装图片引用前先校验，避免把损坏/缺失的引用写进会话历史。
+    """
+    orig = upload_orig_path(uploads_dir, file_id)
+    if orig is None:
+        return False
+    ext = orig.suffix.lower()
+    if ext not in IMAGE_EXTS:
+        return False
+    try:
+        if orig.stat().st_size > _MAX_IMAGE_BYTES:
+            return False
+        with orig.open("rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return False
+    return _is_valid_image(head, ext)
+
+
 def upload_meta(uploads_dir: str, file_id: str) -> dict | None:
     """从落盘文件重建元信息（管理区列表用）。"""
     base = Path(uploads_dir)

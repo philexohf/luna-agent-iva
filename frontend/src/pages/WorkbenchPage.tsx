@@ -5,7 +5,7 @@ import { endpoints } from '../api/endpoints'
 import { stateColor } from '../lib/agentState'
 import { ApiError, getToken, setToken } from '../api/client'
 import type { InfoResponse, Project, Solution } from '../api/types'
-import { useChatStore } from '../store/chat'
+import { useChatStore, type ChatDraftHandle } from '../store/chat'
 import { resetActiveChat } from '../hooks/useChatStream'
 import { ReviewContext, type ReviewComposer } from '../lib/reviewDraft'
 import { ChatPanel } from '../components/ChatPanel'
@@ -27,6 +27,7 @@ import { AuditTab } from '../components/AuditTab'
 
 export function WorkbenchPage() {
   const reviewComposer = useRef<ReviewComposer>(null)
+  const chatDraftRef = useRef<ChatDraftHandle>(null)
   const [info, setInfo] = useState<InfoResponse | null>(null)
   const [projects, setProjects] = useState<Project[]>([])
   const [currentProjectId, setCurrentProjectId] = useState<string | null>(null)
@@ -295,6 +296,7 @@ export function WorkbenchPage() {
         <div className="main-content">
           <ChatPanel
             reviewComposer={reviewComposer}
+            draftRef={chatDraftRef}
             key={JSON.stringify([info?.user_id, currentProjectId])}
             projectId={currentProjectId}
             model={info?.model}
@@ -346,6 +348,7 @@ export function WorkbenchPage() {
                       refreshTick={refreshTick}
                       onRefresh={onProjectRefresh}
                       onUnauthorized={() => setNeedsLogin(true)}
+                      onReference={(att) => chatDraftRef.current?.addAttachment(att) ?? false}
                     />
                   ),
                 },

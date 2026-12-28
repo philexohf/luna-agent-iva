@@ -1,7 +1,7 @@
 import { useImperativeHandle, type Ref, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Button, Input, Modal, Tag, message } from 'antd'
 import { PaperClipOutlined } from '@ant-design/icons'
-import { useChatStore, type ChatAttachment } from '../store/chat'
+import { useChatStore, type ChatAttachment, type ChatDraftHandle } from '../store/chat'
 import { useChatStream } from '../hooks/useChatStream'
 import { renderMarkdownHtml } from '../lib/markdown'
 import { endpoints, uploadAttachment } from '../api/endpoints'
@@ -29,8 +29,11 @@ function parseDetail(detail: string): {
   return {}
 }
 
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif'])
+
 interface ChatPanelProps {
   reviewComposer?: Ref<ReviewComposer>
+  draftRef?: Ref<ChatDraftHandle>
   projectId?: string | null
   model?: string
   multimodal?: boolean
@@ -48,6 +51,7 @@ type LlmSettings = Awaited<ReturnType<typeof endpoints.settings>>
 
 export function ChatPanel({
   reviewComposer,
+  draftRef,
   projectId,
   model,
   multimodal,
@@ -64,7 +68,6 @@ export function ChatPanel({
   const todos = useChatStore((s) => s.todos)
   const busy = useChatStore((s) => s.busy)
   const [text, setText] = useState('')
-  const [images, setImages] = useState<string[]>([])
   const [attachments, setAttachments] = useState<ChatAttachment[]>([])
   const [uploadingAttach, setUploadingAttach] = useState(false)
   const [previewImage, setPreviewImage] = useState<string | null>(null)
@@ -138,28 +141,70 @@ export function ChatPanel({
     setAskAnswer('')
   }, [pendingAsk?.id])
 
+  const attachImageDataUrl = async (pid: string, dataUrl: string) => {
+    setUploadingAttach(true)
+    try {
+      const blob = await (await fetch(dataUrl)).blob()
+      const file = new File([blob], 'sample-review.png', { type: blob.type || 'image/png' })
+      const data = await uploadAttachment(pid, file)
+      setAttachments((prev) =>
+        prev.length >= 8
+          ? prev
+          : [
+              ...prev,
+              {
+                file_id: data.file_id,
+                name: data.name || file.name,
+                preview: endpoints.uploadRawUrl(pid, data.file_id),
+              },
+            ],
+      )
+      onRefresh?.()
+    } catch (e) {
+      message.error((e as Error).message || '复核图片上传失败')
+    } finally {
+      setUploadingAttach(false)
+    }
+  }
+
   useImperativeHandle(reviewComposer, () => (prompt: string, image: string) => {
     if (!multimodal) throw new Error('当前模型不支持图片输入')
     if (busy || uploadingAttach) throw new Error('请等待当前对话或上传完成')
-    if (text.trim() || images.length || attachments.length) throw new Error('请先处理聊天框中的草稿或附件')
+    if (!projectId) throw new Error('请先打开项目，再附图复核')
+    if (text.trim() || attachments.length) throw new Error('请先处理聊天框中的草稿或附件')
     setText(prompt)
-    setImages([image])
-  }, [multimodal, busy, uploadingAttach, text, images, attachments])
+    void attachImageDataUrl(projectId, image)
+  }, [multimodal, busy, uploadingAttach, projectId, text, attachments])
+
+  useImperativeHandle(draftRef, () => ({
+    addAttachment: (attachment: ChatAttachment) => {
+      if (attachments.some((a) => a.file_id === attachment.file_id)) {
+        message.info('该附件已在聊天框中')
+        return false
+      }
+      if (attachments.length >= 8) {
+        message.warning('单次最多添加 8 个附件')
+        return false
+      }
+      setAttachments((prev) =>
+        prev.some((a) => a.file_id === attachment.file_id) || prev.length >= 8 ? prev : [...prev, attachment],
+      )
+      return true
+    },
+  }), [attachments])
 
   const submit = () => {
     const value = text.trim()
-    if ((!value && images.length === 0 && attachments.length === 0) || busy) return
+    if ((!value && attachments.length === 0) || busy) return
+    if (uploadingAttach) {
+      message.info('附件上传中，请稍候再发送')
+      return
+    }
     followLatest.current = true
-    const sendingImages = images
     const sendingAttachments = attachments
     setText('')
-    setImages([])
     setAttachments([])
-    void send(
-      value,
-      sendingImages.length ? sendingImages : undefined,
-      sendingAttachments.length ? sendingAttachments.map((a) => a.file_id) : undefined,
-    )
+    void send(value, sendingAttachments.length ? sendingAttachments : undefined)
   }
 
   const pickAttachments = async (files: FileList | File[] | null) => {
@@ -183,8 +228,11 @@ export function ChatPanel({
       }
       try {
         const data = await uploadAttachment(projectId, file)
+        const preview = IMAGE_EXTS.has((data.ext || '').toLowerCase())
+          ? endpoints.uploadRawUrl(projectId, data.file_id)
+          : undefined
         setAttachments((prev) =>
-          prev.length >= 8 ? prev : [...prev, { file_id: data.file_id, name: data.name || file.name }],
+          prev.length >= 8 ? prev : [...prev, { file_id: data.file_id, name: data.name || file.name, preview }],
         )
         added += 1
       } catch (e) {
@@ -199,48 +247,54 @@ export function ChatPanel({
     if (fileRef.current) fileRef.current.value = ''
   }
 
-  const saveImagesToUploads = async (pid: string, files: File[]) => {
-    let saved = 0
-    await Promise.all(
-      files.map(async (file) => {
-        try {
-          await uploadAttachment(pid, file)
-          saved += 1
-        } catch (e) {
-          message.warning(`图片已添加，但存入附件失败：${file.name}（${(e as Error).message || '上传失败'}）`)
-        }
-      }),
-    )
-    if (saved > 0) onRefresh?.()
-  }
-
-  const pickImages = (files: FileList | File[] | null) => {
+  const pickImages = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return
-    const remaining = 8 - images.length
+    if (!projectId) {
+      message.warning('请先打开项目，再添加图片')
+      return
+    }
+    const remaining = 8 - attachments.length
     if (remaining <= 0) {
-      message.warning('单次最多发送 8 张图片')
+      message.warning('单次最多添加 8 个附件')
       return
     }
     const picked = Array.from(files).slice(0, remaining)
-    const accepted: File[] = []
+    setUploadingAttach(true)
+    let added = 0
     for (const file of picked) {
-      if (!file.type.startsWith('image/')) {
-        message.warning(`跳过非图片文件：${file.name}`)
+      const ext = `.${(file.name.split('.').pop() || '').toLowerCase()}`
+      if (!IMAGE_EXTS.has(ext)) {
+        message.warning(`跳过不支持的图片类型：${file.name}`)
         continue
       }
-      if (file.size > 6 * 1024 * 1024) {
-        message.warning(`图片过大（>6MB）：${file.name}`)
+      if (file.size > 20 * 1024 * 1024) {
+        message.warning(`图片过大（>20MB）：${file.name}`)
         continue
       }
-      accepted.push(file)
-      const reader = new FileReader()
-      reader.onload = () => {
-        const url = String(reader.result || '')
-        if (url.startsWith('data:image/')) setImages((prev) => (prev.length >= 8 ? prev : [...prev, url]))
+      try {
+        const data = await uploadAttachment(projectId, file)
+        setAttachments((prev) =>
+          prev.length >= 8
+            ? prev
+            : [
+                ...prev,
+                {
+                  file_id: data.file_id,
+                  name: data.name || file.name,
+                  preview: endpoints.uploadRawUrl(projectId, data.file_id),
+                },
+              ],
+        )
+        added += 1
+      } catch (e) {
+        message.error((e as Error).message || `图片上传失败：${file.name}`)
       }
-      reader.readAsDataURL(file)
     }
-    if (projectId && accepted.length > 0) void saveImagesToUploads(projectId, accepted)
+    if (added > 0) {
+      message.success(`已添加 ${added} 张图片`)
+      onRefresh?.()
+    }
+    setUploadingAttach(false)
     if (imageRef.current) imageRef.current.value = ''
   }
 
@@ -404,36 +458,40 @@ export function ChatPanel({
 
       <div className="composer-wrap">
         <div className="composer-card">
-          {images.length > 0 && (
+          {attachments.some((a) => a.preview) && (
             <div className="composer-thumbs">
-              {images.map((url, idx) => (
-                <div key={idx} className="composer-thumb">
-                  <img src={url} alt={`待发送图片 ${idx + 1}`} />
-                  <button
-                    type="button"
-                    className="thumb-remove"
-                    onClick={() => setImages((prev) => prev.filter((_, i) => i !== idx))}
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
+              {attachments
+                .filter((a) => a.preview)
+                .map((a, idx) => (
+                  <div key={a.file_id} className="composer-thumb" title={a.name || a.file_id}>
+                    <img src={a.preview} alt={`待发送图片 ${idx + 1}`} />
+                    <button
+                      type="button"
+                      className="thumb-remove"
+                      onClick={() => setAttachments((prev) => prev.filter((x) => x.file_id !== a.file_id))}
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
             </div>
           )}
-          {attachments.length > 0 && (
+          {attachments.some((a) => !a.preview) && (
             <div className="composer-attachments">
-              {attachments.map((a) => (
-                <span key={a.file_id} className="attach-chip">
-                  <PaperClipOutlined /> {a.name || a.file_id}
-                  <button
-                    type="button"
-                    aria-label="移除附件"
-                    onClick={() => setAttachments((prev) => prev.filter((x) => x.file_id !== a.file_id))}
-                  >
-                    ×
-                  </button>
-                </span>
-              ))}
+              {attachments
+                .filter((a) => !a.preview)
+                .map((a) => (
+                  <span key={a.file_id} className="attach-chip">
+                    <PaperClipOutlined /> {a.name || a.file_id}
+                    <button
+                      type="button"
+                      aria-label="移除附件"
+                      onClick={() => setAttachments((prev) => prev.filter((x) => x.file_id !== a.file_id))}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
             </div>
           )}
           <Input.TextArea
@@ -458,7 +516,7 @@ export function ChatPanel({
                 accept="image/png,image/jpeg,image/webp,image/gif"
                 multiple
                 style={{ display: 'none' }}
-                onChange={(e) => pickImages(e.target.files)}
+                onChange={(e) => void pickImages(e.target.files)}
               />
               <button
                 type="button"
@@ -466,14 +524,14 @@ export function ChatPanel({
                 title="添加图片"
                 aria-label="添加图片"
                 onClick={() => imageRef.current?.click()}
-                disabled={busy}
+                disabled={busy || uploadingAttach}
               >
                 +
               </button>
               <input
                 ref={fileRef}
                 type="file"
-                accept=".pdf,.docx,.md,.txt,.json,.yaml,.yml,.csv,.log,.xml,.html"
+                accept=".pdf,.docx,.md,.txt,.json,.yaml,.yml,.csv,.log,.xml,.html,.png,.jpg,.jpeg,.webp,.gif"
                 multiple
                 style={{ display: 'none' }}
                 onChange={(e) => void pickAttachments(e.target.files)}
@@ -580,7 +638,7 @@ export function ChatPanel({
                   title="发送 (Enter)"
                   aria-label="发送"
                   onClick={submit}
-                  disabled={!text.trim() && images.length === 0 && attachments.length === 0}
+                  disabled={(!text.trim() && attachments.length === 0) || uploadingAttach}
                 >
                   ↑
                 </button>

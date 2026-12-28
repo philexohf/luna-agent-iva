@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { endpoints, streamChat } from '../api/endpoints'
-import { useChatStore } from '../store/chat'
+import { useChatStore, type ChatAttachment } from '../store/chat'
 
 let activeReset: (() => void) | null = null
 
@@ -76,14 +76,13 @@ export function useChatStream(options?: {
   }, [])
 
   const send = useCallback(
-    async (text: string, images?: string[], attachments?: string[]) => {
+    async (text: string, attachments?: ChatAttachment[]) => {
       const store = useChatStore.getState()
       if (store.busy) {
         store.addNote('当前对话尚未结束，请稍候发送或先停止', 'info')
         return
       }
-      const attachmentMeta = (attachments || []).map((file_id) => ({ file_id }))
-      store.addUser(text, images, attachmentMeta)
+      store.addUser(text, undefined, attachments)
       store.addAssistant()
       store.setBusy(true)
       const controller = new AbortController()
@@ -100,7 +99,7 @@ export function useChatStream(options?: {
             }
             handleEvent(event, payload)
           },
-        }, images, attachments, options?.projectId)
+        }, undefined, attachments?.map((a) => a.file_id), options?.projectId)
       } catch (e) {
         if (abortRef.current !== controller) return
         const err = e as Error & { status?: number }
