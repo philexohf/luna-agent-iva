@@ -287,3 +287,69 @@ def test_builtin_diagnosis_separates_area_and_image_score():
     assert {"min_area": 8} in diagnosis["patches"] and {"min_area": 32} not in diagnosis["patches"]
     assert {"score_threshold": .6} in diagnosis["patches"]
     assert len(candidates(run.params, "builtin", diagnosis["patches"])) == len(diagnosis["patches"]) + 1
+
+
+def _compare_versions(ag, sol, threshold=55):
+    ag.projects.update_spec(sol.project_id, {"workpiece": "housing", "defect_types": ["scratch"],
+                                             "lighting": "ring", "judgement": "any defect"})
+    for version in (1, 2):
+        if version == 2:
+            ag.solutions.apply(sol.id, {"params": {"dark_threshold": threshold}})
+        ag.vision.run(project_id=sol.project_id, solution_id=sol.id,
+                      model_id="builtin-anomaly-v1", images=["ng.png", "ok.png"])
+    return Experiments(ag.solutions, ag.vision, "default")
+
+
+def test_experience_preview_save_recall_and_retest(setup):
+    ag, client, sol, ws = setup
+    service = _compare_versions(ag, sol)
+    url = f"/api/solutions/{sol.id}/experiences"
+    preview = service.review(sol.id)["experience_preview"]
+    assert preview["outcome"] == "improved" and preview["fixed"] == 1 and preview["passed"]
+    body = {"experience_id": preview["id"]}
+    assert not ag.tool_map["experience_save"].readonly
+    assert client.post(url, json=body).status_code == 400
+    assert client.post(url, json=dict(confirm=True, experience_id="old")).status_code == 409
+    assert not (ws.parent / "experiences").exists()
+    for _ in range(2):
+        response = client.post(url, json=dict(body, confirm=True))
+        assert response.status_code == 200 and response.json()["experience"] == preview
+    assert len(list((ws.parent / "experiences").glob("*.json"))) == 1
+    with pytest.raises(KeyError):
+        Experiments(ag.solutions, ag.vision, "other").save_experience(sol.id, preview["id"])
+    assert "当前参数" in service.review(sol.id)["experiences"][0]["reason"]
+    target = ag.solutions.create(sol.project_id, "next", {"model": {"id": "builtin-anomaly-v1"}})
+    history = json.loads(ag.tool_map["experiment_list"].handler({"solution_id": target.id}))["review"]
+    assert history["experiences"][0]["reason"] == "" and history["experiences"][0]["same_set"]
+    Image.new("RGB", (48, 48), (135,) * 3).save(ws / "extra.png")
+    ag.feedback.add_regression(sol.project_id, sample="extra.png", expected_verdict="OK")
+    updated = service.review(target.id)
+    assert not updated["experiences"][0]["same_set"]
+    trial_url = f"/api/solutions/{target.id}/experiments"
+    request = dict(body, confirm=True, context_id=updated["context_id"])
+    assert client.post(trial_url, json=dict(request, candidates=[{}])).status_code == 400
+    result = client.post(trial_url, json=request).json()
+    assert ag.jobs.wait(result["job"]["id"], timeout=15).status == "succeeded"
+    trial = service.history(target.id)[0]
+    assert trial["experience_id"] == preview["id"] and len(trial["rows"]) == 2
+    assert trial["rows"][0]["changes"] == preview["changes"] and ag.solutions.get(target.id).version == 1
+    ag.projects.update_spec(sol.project_id, {"lighting": "backlight"})
+    assert service.review(target.id)["experiences"][0]["reason"] == "项目条件已变化"
+    assert client.post(trial_url, json=request).status_code == 400
+    assert client.post(url, json=dict(body, confirm=True)).status_code == 409
+
+
+def test_experience_tradeoff_and_corrupt_evidence(setup):
+    ag, _, sol, ws = setup
+    service = _compare_versions(ag, sol, 130)
+    note = service.review(sol.id)["experience_preview"]
+    assert note["outcome"] == "tradeoff" and note["introduced"] == 1
+    service.save_experience(sol.id, note["id"])
+    target = ag.solutions.create(sol.project_id, "next", {"model": {"id": "builtin-anomaly-v1"}})
+    review = service.review(target.id)
+    assert review["experiences"][0]["reason"]
+    with pytest.raises(ValueError):
+        service.submit(ag.jobs, target.id, experience_id=note["id"], expected_context=review["context_id"])
+    next((ws.parent / "evaluations").rglob("eval_*.json")).write_text("{}")
+    review = service.review(target.id)
+    assert not review["experiences"] and any("跳过" in w for w in review["warnings"])

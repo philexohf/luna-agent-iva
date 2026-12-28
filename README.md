@@ -226,6 +226,17 @@ with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False)
 
 接口通过 `review.diagnosis` 返回分组、建议和候选。可将 `patches` 作为 `candidates` 提交。只复测时传 `baseline_only: true` 并省略 `candidates`。两种操作都应带上最新 `review.context_id`。
 
+#### 保存和复用项目检测经验
+
+在「方案预览 → 参数实验」中，新版本完成复测后，查看「项目检测经验」。只有同一模型和权重在同一回归集上的两个可比版本、且参数发生变化时，才会生成经验预览。点击「保存本次复测经验」并确认，保存版本、两次运行与评估标识、样本数、参数差异、门禁结果，以及修复和新增误判数。重复确认同一条记录不会产生副本。
+
+- **如何匹配**　每次运行记录工件、缺陷类型、判定口径、相机和光照设置的摘要。请在项目需求中如实填写，光照可用 `lighting` 描述。系统只比较已填写的配置，无法自动感知现场变化。旧运行缺少摘要时，需在相同条件下重新取得两个版本的结果。
+- **哪些经验能试跑**　同项目，工件与缺陷类型已填写，工况、模型权重和起始参数匹配。历史回归集须同时包含 OK 和 NG、无重复，至少一项错误数减少且另一项不增加，通过质量门禁且没有新增误判。退化、无改善、误检漏检此消彼长等记录也可保存，用于复盘。
+- **如何复用**　其他方案打开参数实验时，优先显示可复验的记录，最多展示 5 条。回归集变化会单独标记。点击「在当前回归集对照试跑」并确认，系统在当前样本上重跑基线和一组历史参数。新实验保留来源经验 ID。试跑不会直接修改方案，采用参数仍需另行确认。
+- **存储范围**　记录保存在项目目录的 `experiences/` 下，评估快照保存在 `evaluations/` 下。经验记录不复制图片，也不写入自由文本记忆。缺失或校验失败的证据会被跳过。回归集上的改善不能替代独立样本验收。
+
+在对话中可以问露娜“之前哪次调整减少了漏检？在现在这批样本上能否复验？”露娜通过 `experiment_list` 读取 `review.experiences` 和 `review.experience_preview`。确认后调用 `experience_save` 保存预览，或使用 `experiment_start` 携带历史 `experience_id` 和当前 `context_id` 发起对照，不同时传入其他候选。
+
 #### 看图复核误检和漏检
 
 在「参数实验」展开「查看当前误判和版本变化」，点击「看图复核」查看运行时保存的样本。展开候选行并点击修复或新增误判的文件名，可并排查看基线和候选对同一张图的判定。只有两次运行的样本哈希一致时才展示对比。复核不会重新推理或修改标注。
@@ -303,6 +314,7 @@ python cli.py chat --data-dir data --project-id PROJECT_ID --message "评估需�
 | 附件与工作区文件 | `POST/GET/DELETE /api/projects/{pid}/uploads`、`GET/DELETE /api/projects/{pid}/files/{rel}`、`GET /api/projects/{pid}/files/{rel}?extract=1`；`POST /api/chat` 支持 `attachments` |
 | 推理与追溯 | `POST /api/projects/{pid}/vision/run`、`GET /api/runs/{run_id}` |
 | 参数实验 | `GET /api/solutions/{sid}/experiments` 查看预检报告与历史，`POST` 同一路径启动，`POST /api/solutions/{sid}/experiments/{eid}/adopt` 采用推荐。两个写操作均要求 `confirm: true` |
+| 项目检测经验 | 预检报告返回经验预览与项目历史。`POST /api/solutions/{sid}/experiences` 携带 `experience_id` 和 `confirm: true` 保存当前预览 |
 | 反馈与回归 | `/api/projects/{pid}/feedback`、`/api/projects/{pid}/regression`、`/api/runs/{run_id}/regression-eval` |
 | 诊断与交付 | `/api/projects/{pid}/diagnostics`、`/api/projects/{pid}/deployments` |
 

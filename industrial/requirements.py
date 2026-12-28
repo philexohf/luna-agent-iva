@@ -43,6 +43,12 @@ REQUIREMENT_FIELDS: tuple[dict[str, Any], ...] = (
         "hint": "相机型号、分辨率、触发方式",
     },
     {
+        "key": "lighting",
+        "label": "光照条件",
+        "required": False,
+        "hint": "光源类型、方向、亮度或曝光设置，便于复核历史检测经验",
+    },
+    {
         "key": "delivery",
         "label": "交付形态",
         "required": False,

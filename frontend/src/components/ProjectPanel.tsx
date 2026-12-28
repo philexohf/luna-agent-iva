@@ -25,6 +25,7 @@ export function ProjectPanel({ projects, currentProjectId, project, memory, file
     sample_stats: {},
     cycle_time_ms: 300,
     camera: {},
+    lighting: '',
     delivery: '',
     environment: {},
     decision_deadline: '',

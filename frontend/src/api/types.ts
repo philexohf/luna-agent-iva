@@ -165,7 +165,26 @@ export interface Diagnosis {
   advice: string[]
 }
 
+export interface Experience {
+  id: string
+  solution_id: string
+  model_id: string
+  before: VersionQuality
+  after: VersionQuality
+  ok: number
+  ng: number
+  unique_images: number
+  base_params: Record<string, number>
+  changes: Record<string, number>
+  fixed: number
+  introduced: number
+  outcome: 'improved' | 'worse' | 'tradeoff' | 'unchanged'
+  passed: boolean
+}
+
 export interface ExperimentReview {
+  experience_preview?: Experience | null
+  experiences?: Array<Experience & { reason: string; same_set: boolean }>
   diagnosis?: Diagnosis
   version: number
   ready: boolean
@@ -183,6 +202,7 @@ export interface ExperimentReview {
 }
 
 export interface Experiment {
+  experience_id?: string
   context_id: string
   id: string
   created_at: string

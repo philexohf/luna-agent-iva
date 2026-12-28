@@ -4,7 +4,7 @@ import { endpoints } from '../api/endpoints'
 import type { ReviewTarget } from '../api/inspection'
 import { SampleReview } from './SampleReview'
 import { JobProgress } from './JobProgress'
-import type { DiagnosisSample, Experiment, ExperimentReview, Job } from '../api/types'
+import type { DiagnosisSample, Experience, Experiment, ExperimentReview, Job } from '../api/types'
 
 interface Props {
   sid: string
@@ -16,6 +16,24 @@ interface Props {
 type Trial = Experiment['rows'][number]
 const percent = (n: number | null) => n === null ? '—' : (n * 100).toFixed(1) + '%'
 const changes = (row: Pick<Trial, 'changes'>) => Object.entries(row.changes).map(([k, v]) => k + ' = ' + v).join('，')
+
+const outcomes = { improved: '改善', worse: '退化', tradeoff: '一项改善、一项退化', unchanged: '错误数不变' }
+
+function Comparison({ item }: { item: Experience }) {
+  const { before, after } = item
+  return <div style={{ overflowWrap: 'anywhere' }}>
+    <Tag color={item.passed ? 'green' : 'orange'}>{item.passed ? '回归门禁通过' : '回归门禁未通过'}</Tag>
+    <strong>{outcomes[item.outcome]}</strong> · v{before.version} → v{after.version} · {item.model_id}
+    <div>漏检 {before.fn} → {after.fn}，误检 {before.fp} → {after.fp} · 修复 {item.fixed}，新增 {item.introduced}</div>
+    <div>{Object.entries(item.changes).map(([key, value]) =>
+      <Tag key={key}>{key} {item.base_params[key]} → {value}</Tag>)}</div>
+    <details><summary>OK {item.ok} · NG {item.ng} · 去重后 {item.unique_images} 张 · 查看依据</summary>
+      <div>方案 {item.solution_id}</div>
+      <div>基线 {before.run_id}</div>
+      <div>复测 {after.run_id}</div>
+    </details>
+  </div>
+}
 
 function ReviewCard({ review, inspect }: { review: ExperimentReview; inspect: (target: ReviewTarget) => void }) {
   const diagnosis = review.diagnosis
@@ -99,7 +117,27 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
     return () => { active = false }
   }, [sid, open, version, revision, onError])
 
-  function start(plan?: Record<string, number>[], baselineOnly = false) {
+  const preview = review?.experience_preview
+  const saved = review?.experiences?.some(item => item.id === preview?.id)
+  const disabled = busy || !!job || !review?.ready || review.version !== version
+
+  function saveExperience(item: Experience) {
+    Modal.confirm({
+      title: '保存这次版本对比到当前项目？',
+      content: <><Comparison item={item} /><p>仅记录回归结果与适用条件摘要，不复制原图。记录不会修改方案或触发训练。</p></>,
+      okText: '保存经验', cancelText: '取消',
+      async onOk() {
+        setBusy(true)
+        try {
+          await endpoints.saveExperience(sid, item.id)
+          message.success('已保存到项目检测经验')
+        } catch (e) { onError(e) }
+        finally { setBusy(false); setRevision(n => n + 1) }
+      },
+    })
+  }
+
+  function start(plan?: Record<string, number>[], baselineOnly = false, experience?: Experience) {
     const context = review?.context_id
     if (!context || !review.ready || review.version !== version) return
     let patches: unknown[] | undefined = plan
@@ -120,7 +158,7 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
       okText: '开始实验', cancelText: '取消',
       async onOk() {
         setBusy(true)
-        try { setJob((await endpoints.startExperiment(sid, version, patches, context, baselineOnly)).job) }
+        try { setJob((await endpoints.startExperiment(sid, version, experience ? undefined : patches, context, baselineOnly, experience?.id)).job) }
         catch (e) { onError(e); setRevision(n => n + 1) }
         finally { setBusy(false) }
       },
@@ -156,6 +194,20 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
         onClick={() => start(undefined, true)}>仅复测当前版本</Button>
       {review && <ReviewCard review={review} inspect={setTarget} />}
       {review && review.version !== version && <p>方案版本已变化，请刷新方案后再试。</p>}
+      {(preview || !!review?.experiences?.length) && <section className="card" style={{ marginBlock: 12 }}>
+        <strong>项目检测经验</strong>
+        {preview && !saved && <div style={{ marginBlock: 10 }}>
+          <Comparison item={preview} />
+          <Button size="small" disabled={disabled} onClick={() => saveExperience(preview)}>保存本次复测经验</Button>
+        </div>}
+        {review?.experiences?.map(item => <div key={item.id} style={{ marginBlock: 10 }}>
+          <Comparison item={item} />
+          <Tag>{item.same_set ? '同一回归集' : '回归集不同'}</Tag>
+          {item.reason ? <span className="muted">仅供复盘 · {item.reason}</span> :
+            <Button size="small" disabled={disabled} onClick={() => start([item.changes], false, item)}>在当前回归集对照试跑</Button>}
+        </div>)}
+        <p className="muted">最多显示 5 条，优先展示条件匹配的经验。历史结果不保证新样本的表现。</p>
+      </section>}
       {!!review?.diagnosis?.patches.length && <section className="card">
         <strong>建议的单参数对照实验</strong>
         <p>{review.diagnosis.patches.map(patch => <Tag key={JSON.stringify(patch)}>{changes({ changes: patch })}</Tag>)}</p>
@@ -177,6 +229,7 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
         <Select style={{ width: '100%' }} value={report.id} onChange={setSelected}
           options={history.map(e => ({ value: e.id, label: e.created_at.slice(0, 19).replace('T', ' ') +
             ' · v' + e.context.version + ' · ' + e.context.model_id + ' · ' + e.context.size + ' 张 · ' + e.id.slice(4, 12) }))} />
+        {report.experience_id && <div className="mono" style={{ overflowWrap: 'anywhere' }}>来源经验 {report.experience_id}</div>}
         <p>{report.note}。按漏检、误检升序排列。调参结果需用独立样本复核。</p>
         <Table<Trial> size="small" pagination={false} rowKey="run_id" dataSource={report.rows}
           expandable={{

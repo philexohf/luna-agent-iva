@@ -1190,13 +1190,27 @@ def build_app(
         try:
             job = Experiments(solutions, ag.vision, uid).submit(
                 ag.jobs, sid, body.get("candidates"), expected_version=body.get("version"),
-                expected_context=body.get("context_id"), baseline_only=body.get("baseline_only", False)
+                expected_context=body.get("context_id"), baseline_only=body.get("baseline_only", False),
+                experience_id=body.get("experience_id")
             )
             return {"job": job.to_dict()}
         except KeyError as exc:
             raise HTTPException(404, "方案、模型或回归条目不存在") from exc
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/solutions/{sid}/experiences")
+    def save_experience(request: Request, sid: str, body: dict[str, Any] = Body(...)):
+        if body.get("confirm") is not True or not body.get("experience_id"):
+            raise HTTPException(400, "保存经验需要明确确认和预览标识")
+        uid = _uid(request)
+        try:
+            service = Experiments(solutions, _agent_for(uid).vision, uid)
+            return {"experience": service.save_experience(sid, body["experience_id"])}
+        except KeyError as exc:
+            raise HTTPException(404, "方案或运行记录不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/solutions/{sid}/experiments/{eid}/adopt")
     def adopt_experiment(request: Request, sid: str, eid: str, body: dict[str, Any] = Body(...)):

@@ -27,6 +27,7 @@ _RISK_MATRIX: dict[str, dict[str, Any]] = {
     "training_register": {"level": RISK_PRODUCTION, "confirm": True, "why": "注册项目推理模型"},
     "experiment_start": {"level": RISK_COMPUTE, "confirm": True, "why": "批量试跑回归集并写入实验记录"},
     "experiment_list": {"level": RISK_READ, "confirm": False, "why": "查看实验历史"},
+    "experience_save": {"level": RISK_PARAM, "confirm": True, "why": "保存项目内的版本复测经验"},
     "experiment_adopt": {"level": RISK_PRODUCTION, "confirm": True, "why": "采用实验参数生成方案新版本"},
     "vision_run": {"level": RISK_COMPUTE, "confirm": True, "why": "批量/GPU 推理占用算力并写执行记录"},
     "vision_inspect_sample": {"level": RISK_READ, "confirm": False, "why": "读取已校验样本的检测证据"},

@@ -61,3 +61,15 @@ it('requests exactly one version for a standalone regression check', async () =>
     confirm: true, version: 2, context_id: 'snapshot2', baseline_only: true,
   })
 })
+
+it('separates saving evidence from running an approved historical comparison', async () => {
+  const request = vi.fn(async (_url: string, _init: RequestInit) => new Response('{}'))
+  vi.stubGlobal('fetch', request)
+  await endpoints.saveExperience('source', 'note')
+  expect(request.mock.calls[0][0]).toBe('/api/solutions/source/experiences')
+  expect(JSON.parse(String(request.mock.calls[0][1].body))).toEqual({ confirm: true, experience_id: 'note' })
+  await endpoints.startExperiment('target', 1, undefined, 'current', false, 'note')
+  expect(JSON.parse(String(request.mock.calls[1][1].body))).toEqual({
+    confirm: true, version: 1, context_id: 'current', baseline_only: false, experience_id: 'note',
+  })
+})

@@ -1287,7 +1287,8 @@ def make_tools(
         if denied:
             return denied
         job = experiments.submit(job_manager, args["solution_id"], args.get("candidates"),
-                                 expected_context=args.get("context_id"), baseline_only=args.get("baseline_only", False))
+                                 expected_context=args.get("context_id"), baseline_only=args.get("baseline_only", False),
+                                 experience_id=args.get("experience_id"))
         return _json({"job_id": job.id, "status": job.status, "trials": job.metadata["trials"]})
 
     def experiment_list(args):
@@ -1298,6 +1299,12 @@ def make_tools(
                                       for row in experiments.history(sid)],
                       "active": experiments.active_job(job_manager, sid),
                       "review": experiments.review(sid, job_manager)})
+
+    def experience_save(args):
+        denied = ctx.approve("experience_save", args)
+        if denied:
+            return denied
+        return _json(experiments.save_experience(args["solution_id"], args["experience_id"]))
 
     def experiment_adopt(args):
         denied = ctx.approve("experiment_adopt", args)
@@ -2173,6 +2180,7 @@ def make_tools(
             name="experiment_start",
             description="用方案当前参数和最多 8 组候选参数后台试跑回归集，返回 job_id。不会修改方案。",
             parameters={"solution_id": {"type": "string", "description": "方案 ID"},
+                        "experience_id": {"type": "string", "description": "仅试跑匹配的项目经验，需 context_id，不传 candidates", "optional": True},
                         "baseline_only": {"type": "boolean", "description": "仅复测当前版本，不传 candidates", "optional": True},
                         "context_id": {"type": "string", "description": "experiment_list 预检返回的 review.context_id", "optional": True},
                         "candidates": {"type": "array", "description": "参数补丁对象数组，省略时自动生成", "optional": True}},
@@ -2180,10 +2188,17 @@ def make_tools(
         ),
         Tool(
             name="experiment_list",
-            description="不传 experiment_id 时预检当前方案、回归样本，提供误判分布、代表样本、对照图统计、单参数实验建议和版本对比，列出实验历史。传入实验 ID 查看各候选修复与新增误判。",
+            description="不传 experiment_id 时预检当前方案、回归样本，提供误判分布、代表样本、对照图统计、单参数实验建议、版本对比和项目经验预览与历史，列出实验历史。传入实验 ID 查看各候选修复与新增误判。",
             parameters={"solution_id": {"type": "string", "description": "方案 ID"},
                         "experiment_id": {"type": "string", "description": "实验 ID", "optional": True}},
             handler=_safe(experiment_list), readonly=True, cost_hint=_CHEAP, approval_tier=ApprovalTier.ALLOW,
+        ),
+        Tool(
+            name="experience_save",
+            description="仅在用户确认后保存当前方案的版本对比经验，需预检返回的 experience_preview.id。",
+            parameters={"solution_id": {"type": "string", "description": "方案 ID"},
+                        "experience_id": {"type": "string", "description": "本次经验预览 ID"}},
+            handler=_safe(experience_save), cost_hint=_CHEAP, approval_tier=ApprovalTier.ASK,
         ),
         Tool(
             name="experiment_adopt",

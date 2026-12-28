@@ -8,9 +8,15 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .project import ProjectStore
-from .util import atomic_write_json, now_iso, read_json, safe_segment
+from .util import atomic_write_json, now_iso, read_json, safe_segment, stable_hash
 
 RUN_STATUS = ("queued", "running", "succeeded", "failed", "cancelled")
+
+
+def inspection_scope(spec):
+    """Match acquisition and judgement conditions without copying private config into chat."""
+    return stable_hash({k: spec.get(k) for k in
+                        ("workpiece", "defect_types", "judgement", "camera", "lighting")})
 
 
 @dataclass
@@ -34,6 +40,7 @@ class RunRecord:
     started_at: str = field(default_factory=now_iso)
     finished_at: str | None = None
     seed: int | None = None
+    scope_hash: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -42,6 +49,7 @@ class RunRecord:
     def from_dict(cls, data: dict[str, Any]) -> "RunRecord":
         return cls(
             id=str(data["id"]),
+            scope_hash=str(data.get("scope_hash", "")),
             project_id=str(data["project_id"]),
             owner=str(data.get("owner", "default")),
             solution_id=data.get("solution_id"),
@@ -95,12 +103,13 @@ class RunStore:
         *,
         user_id: str = "default",
     ) -> str:
-        self.projects.get(project_id, owner=user_id)
+        project = self.projects.get(project_id, owner=user_id)
         run_id = f"run_{uuid.uuid4().hex[:12]}"
         record = RunRecord(
             id=run_id,
             project_id=project_id,
             owner=user_id,
+            scope_hash=inspection_scope(project.spec),
             solution_id=meta.get("solution_id"),
             solution_version=meta.get("solution_version"),
             spec_hash=str(meta.get("spec_hash", "")),

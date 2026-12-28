@@ -2,6 +2,7 @@
 
 from datetime import datetime
 
+from . import experience
 from .diagnosis import diagnose
 from .evaluation import build_snapshot, norm_verdict, save_snapshot, verify_snapshot
 from .feedback import FeedbackStore
@@ -92,7 +93,7 @@ class Experiments:
         if missing:
             warnings.append("需求尚未补齐，实验结果不能作为验收结论")
         try:
-            context, labels, bindings, _, framework = self._inputs(sid)
+            context, labels, bindings, base, framework = self._inputs(sid)
         except KeyError:
             steps.append("核对方案绑定的模型是否已注册、回归样本是否仍存在")
             return report
@@ -109,6 +110,9 @@ class Experiments:
             warnings.append("缺少 OK 或 NG 样本，仅可试跑，请补齐后再选择参数")
         if report["unique_images"] < len(labels):
             warnings.append("不同路径含有相同图片，重复计数可能影响指标")
+        report["experiences"], skipped = experience.recall(self, context, project.spec, base)
+        if skipped:
+            warnings.append(f"已跳过 {skipped} 条缺少证据或校验失败的经验")
         active = self.active_job(jobs, sid)
         if active:
             steps.append(f"先跟踪任务 {active['id']}，结束后重新核对输入和结果")
@@ -133,6 +137,7 @@ class Experiments:
             steps.append("回归标注在检查期间发生变化，请刷新")
             return report
         report.update(gate=gate, errors=snapshot["metrics"]["mismatches"], run_id=run.id)
+        report["experience_preview"] = experience.preview(self, context, project.spec, report)
         if report["errors"]:
             report["diagnosis"] = diagnose(
                 run, labels, framework, lambda index: self.vision.sample_bytes(run, index, self.uid)
@@ -143,7 +148,11 @@ class Experiments:
             steps.append(gate["detail"])
         return report
 
-    def submit(self, jobs, sid, patches=None, *, expected_version=None, expected_context=None, baseline_only=False):
+    def save_experience(self, sid, expected_id):
+        return experience.save(self, sid, expected_id)
+
+    def submit(self, jobs, sid, patches=None, *, expected_version=None, expected_context=None,
+               baseline_only=False, experience_id=None):
         context, labels, bindings, base, framework = self._inputs(sid)
         if expected_version is not None and expected_version != context["version"]:
             raise ValueError("方案版本已变化，请刷新后再开始实验")
@@ -151,10 +160,19 @@ class Experiments:
             raise ValueError("预检后方案、模型或回归集已变化，请刷新预检后重新确认")
         if not isinstance(baseline_only, bool) or (baseline_only and patches is not None):
             raise ValueError("baseline_only 必须为布尔值，单独复测时不能指定候选")
+        if experience_id is not None:
+            if not expected_context or patches is not None or baseline_only:
+                raise ValueError("复用经验需要预检标识，不能同时指定其他候选或单独复测")
+            project = self.projects.get(context["project_id"], owner=self.uid)
+            history, _ = experience.recall(self, context, project.spec, base)
+            match = next((r for r in history if r["id"] == experience_id and not r["reason"]), None)
+            if not match:
+                raise ValueError("经验已失效或条件不匹配，请刷新预检")
+            patches = [match["changes"]]
         params = [base] if baseline_only else candidates(base, framework, patches)
-        return jobs.submit(lambda job: self._execute(job, context, labels, bindings, params),
+        return jobs.submit(lambda job: self._execute(job, context, labels, bindings, params, experience_id),
                            owner=self.uid, kind="experiment", reuse_active=True,
-                           metadata={**context, "trials": len(params), "params_hash": stable_hash(params)})
+                           metadata={**context, **({"experience_id": experience_id} if experience_id else {}), "trials": len(params), "params_hash": stable_hash(params)})
 
     def _score(self, context, rid, labels, bindings, params):
         run = self.vision.get_run(rid, user_id=self.uid)
@@ -167,7 +185,7 @@ class Experiments:
             raise ValueError("回归样本未完全匹配，实验无效")
         return run, snapshot
 
-    def _execute(self, job, context, labels, bindings, params):
+    def _execute(self, job, context, labels, bindings, params, experience_id=None):
         sid = context["solution_id"]
         rows = []
         baseline_errors = set()
@@ -204,6 +222,8 @@ class Experiments:
             note = "误检与漏检均未增加，至少一项减少" if best else "无明确改善，保留原方案"
         body = dict(context=context, rows=rows, recommended=best["index"] if best else None,
                     note=note, job_id=job.job_id, created_at=datetime.now().astimezone().isoformat())
+        if experience_id:
+            body["experience_id"] = experience_id
         eid = "exp_" + stable_hash(body)
         job.begin_commit("正在保存实验结果")
         publish_once(self._root(sid) / (eid + ".json"), canonical_json(body).encode())
