@@ -10,12 +10,13 @@ import os
 from typing import Any
 
 JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x00000100
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _JOB_INFO_CLASS_EXTENDED_LIMIT = 9
 
 
-def apply_process_memory_limit(proc: Any, limit_bytes: int) -> None:
-    """Windows 下把子进程挂入内存受限 Job；超限即终止。失败静默（不阻断执行）。"""
-    if os.name != "nt":
+def _assign_job(proc: Any, flags: int, memory_bytes: int | None = None) -> None:
+    """Windows 下把子进程挂入自定义 Job；已挂载或失败时静默返回。"""
+    if os.name != "nt" or getattr(proc, "_memory_job", None):
         return
     try:
         import ctypes
@@ -54,8 +55,9 @@ def apply_process_memory_limit(proc: Any, limit_bytes: int) -> None:
         if not job:
             return
         info = _ExtendedLimit()
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY
-        info.ProcessMemoryLimit = limit_bytes
+        info.BasicLimitInformation.LimitFlags = flags
+        if memory_bytes is not None:
+            info.ProcessMemoryLimit = memory_bytes
         if not kernel32.SetInformationJobObject(
             job, _JOB_INFO_CLASS_EXTENDED_LIMIT, ctypes.byref(info), ctypes.sizeof(info)
         ):
@@ -69,6 +71,21 @@ def apply_process_memory_limit(proc: Any, limit_bytes: int) -> None:
         proc._memory_job = job
     except Exception:  # noqa: BLE001 - 防护失败不阻断执行
         return
+
+
+def apply_process_memory_limit(proc: Any, limit_bytes: int) -> None:
+    """Windows 下把子进程挂入内存受限 Job；超限即终止。失败静默（不阻断执行）。"""
+    _assign_job(proc, JOB_OBJECT_LIMIT_PROCESS_MEMORY, limit_bytes)
+
+
+def attach_kill_on_close(proc: Any) -> None:
+    """Windows 下把子进程挂入 kill-on-close Job（不设内存上限）。
+
+    宿主正常退出时由调用方在释放句柄前终止子进程；宿主被强杀时，OS 关闭最后的
+    Job 句柄会自动终止仍在 Job 内的子进程，避免留下占着端口的孤儿进程。句柄复用
+    proc._memory_job，仍由 release_process_handle 释放；失败静默。
+    """
+    _assign_job(proc, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
 
 
 def terminate_job_tree(proc: Any) -> None:

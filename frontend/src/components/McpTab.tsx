@@ -1,10 +1,28 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Button, Input, Modal, Switch, Table, Tag, message } from 'antd'
 import { endpoints } from '../api/endpoints'
-import type { MCPServerInfo } from '../api/types'
+import type { MCPServerInfo, SearchServiceStatus } from '../api/types'
+
+function serviceTag(state: SearchServiceStatus['state']): { color: string; text: string } {
+  switch (state) {
+    case 'running':
+      return { color: 'green', text: '运行中' }
+    case 'external':
+      return { color: 'green', text: '运行中（外部启动）' }
+    case 'starting':
+      return { color: 'processing', text: '启动中' }
+    case 'failed':
+      return { color: 'red', text: '启动失败' }
+    case 'disabled':
+      return { color: 'default', text: '未自动启动' }
+    default:
+      return { color: 'default', text: '未运行' }
+  }
+}
 
 export function McpTab({ onUnauthorized }: { onUnauthorized: () => void }) {
   const [servers, setServers] = useState<MCPServerInfo[]>([])
+  const [service, setService] = useState<SearchServiceStatus | null>(null)
   const [editOpen, setEditOpen] = useState(false)
   const [form, setForm] = useState({ id: '', name: '', url: '', transport: 'streamable_http', token_ref: '', allow: '', enabled: true })
   const [testing, setTesting] = useState<string | null>(null)
@@ -19,6 +37,7 @@ export function McpTab({ onUnauthorized }: { onUnauthorized: () => void }) {
     try {
       const data = await endpoints.mcpServers()
       setServers(data.servers)
+      setService(data.service ?? null)
     } catch (e) {
       handleErr(e)
     }
@@ -27,6 +46,15 @@ export function McpTab({ onUnauthorized }: { onUnauthorized: () => void }) {
   useEffect(() => {
     void load()
   }, [load])
+
+  // 启动中时轮询，直到搜索服务进入终态
+  useEffect(() => {
+    if (service?.state !== 'starting') return
+    const timer = window.setTimeout(() => {
+      void load()
+    }, 1500)
+    return () => window.clearTimeout(timer)
+  }, [service, load])
 
   const openEdit = (server?: MCPServerInfo) => {
     if (server) {
@@ -116,6 +144,13 @@ export function McpTab({ onUnauthorized }: { onUnauthorized: () => void }) {
           <Button size="small" type="primary" onClick={() => openEdit()}>添加</Button>
         </div>
       </div>
+      {service && (service.state !== 'stopped' || servers.some((s) => s.id === 'luna_search')) && (
+        <div className="muted" style={{ marginBottom: 8 }}>
+          本地搜索服务：<Tag color={serviceTag(service.state).color}>{serviceTag(service.state).text}</Tag>
+          {service.detail}
+          {service.pid ? <span className="mono"> (PID {service.pid})</span> : null}
+        </div>
+      )}
       <Table
         size="small"
         pagination={false}
@@ -148,11 +183,13 @@ export function McpTab({ onUnauthorized }: { onUnauthorized: () => void }) {
       />
       <div className="muted" style={{ marginTop: 8 }}>
         token_ref 仅存引用（如 <span className="mono">env:MCP_TOKEN</span>）；未知工具默认需审批。
+        <br />
+        内置 luna_search 随工作台自动启动、退出时一并停止；启动失败不影响其他功能，可按上方状态与错误信息排查。
       </div>
 
       <Modal open={editOpen} title="MCP 服务器配置" onOk={() => void save()} onCancel={() => setEditOpen(false)} width={560}>
         {form.id === 'luna_search' && (
-          <p>请先在 IVA 所在主机启动 luna-search-mcp/server.py。查询词和网页地址将发往 Tavily。请在搜索服务环境中配置 TAVILY_API_KEY，不要填入此表单。</p>
+          <p>luna_search 由工作台自动启动与停止，无需手动运行 server.py。使用环境变量 TAVILY_API_KEY 或仓库根目录的 api_key_tavily.json；查询词和网页地址将发往 Tavily，请勿在表单中填写密钥。</p>
         )}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <label className="muted">服务器 ID</label>

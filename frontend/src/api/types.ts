@@ -247,6 +247,12 @@ export interface MCPServerInfo {
   available?: boolean
 }
 
+export interface SearchServiceStatus {
+  state: string
+  detail: string
+  pid: number | null
+}
+
 export interface SessionSummary {
   id: string
   name: string

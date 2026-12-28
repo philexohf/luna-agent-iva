@@ -18,6 +18,7 @@ import type {
   QualityGate,
   RegressionEntry,
   RunRecord,
+  SearchServiceStatus,
   SessionSummary,
   Solution,
   SolutionVersion,
@@ -442,7 +443,7 @@ export const endpoints = {
   restoreDeviceSnapshot: (snapshot_id: string, project_id: string) =>
     apiPost<{ ok: boolean; snapshot_id: string; restored: string[] }>('/api/devices/restore', { snapshot_id, project_id, confirm: true }),
 
-  mcpServers: () => api<{ servers: MCPServerInfo[] }>('/api/mcp'),
+  mcpServers: () => api<{ servers: MCPServerInfo[]; service?: SearchServiceStatus }>('/api/mcp'),
   saveMcpServer: (payload: Record<string, unknown>) => apiPost<{ server: MCPServerInfo }>('/api/mcp', payload),
   testMcpServer: (sid: string) =>
     apiPost<{ ok: boolean; tool_count?: number; tools?: string[]; error?: string }>(`/api/mcp/${sid}/test`),

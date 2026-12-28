@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 import base64
 import json
 import mimetypes
@@ -42,6 +42,7 @@ from ..engine.uploads import (
 )
 from .chat import build_session
 from .llm_settings import load_settings, resolve_api_key, save_settings
+from .mcp.client import LocalSearchClient
 from .project import ProjectStore
 from .requirements import assess_requirements
 from .runs import RunStore
@@ -52,6 +53,7 @@ from .evaluation import history as evaluation_history
 from .experiments import Experiments
 from .training import TrainingService
 from .samples import SampleStore
+from .search_service import SearchService
 from .vision.runner import ULTRALYTICS_FRAMEWORKS, VisionError
 
 CONFIRM_TIMEOUT_SECONDS = 60.0
@@ -251,6 +253,7 @@ def build_app(
     auth_secret: str | None = None,
     auth_per_minute: int = 10,
     auth_ttl_seconds: int = 12 * 3600,
+    auto_start_search: bool = False,
 ) -> FastAPI:
     base_dir = Path(data_dir).resolve()
     base_dir.mkdir(parents=True, exist_ok=True)
@@ -312,6 +315,27 @@ def build_app(
     runs = agent.runs
     sessions = agent.sessions
     mcp = agent.mcp
+
+    def _local_search_server() -> Any:
+        # 仅托管内置本机搜索服务；远程地址或已停用的 luna_search 配置不拉起本地进程
+        try:
+            server = mcp.get("luna_search")
+        except KeyError:
+            return None
+        if server.enabled and LocalSearchClient.matches(server):
+            return server
+        return None
+
+    def _refresh_search_mcp() -> None:
+        # 搜索服务就绪后刷新工具缓存与可用状态，下一次对话即可用
+        if _local_search_server() is None:
+            return
+        try:
+            mcp.test_connection("luna_search")
+        except Exception:  # noqa: BLE001 - 刷新失败不影响服务本身
+            pass
+
+    search_service = SearchService(on_ready=_refresh_search_mcp)
     agents: dict[str, Any] = {agent.user_id: agent}
 
     def _uid(request: Request) -> str:
@@ -387,13 +411,35 @@ def build_app(
         agents[uid] = session.agent
         return session.agent
 
-    app = FastAPI(title="露娜工业智能体", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        service = getattr(_app.state, "search_service", None)
+        if auto_start_search and service is not None and _local_search_server() is not None:
+            try:
+                service.auto_start()
+            except Exception:  # noqa: BLE001 - 可选服务失败不影响主流程
+                pass
+        try:
+            yield
+        finally:
+            if service is not None:
+                try:
+                    service.stop(timeout=3.0)
+                except Exception:  # noqa: BLE001 - 收尾失败不阻断退出
+                    pass
+
+    app = FastAPI(title="露娜工业智能体", version="0.1.0", lifespan=lifespan)
     @app.exception_handler(DeviceBusyError)
     async def device_busy_handler(request: Request, exc: DeviceBusyError):
         return JSONResponse({"detail": str(exc)}, status_code=409)
 
     app.state.agent = agent
     app.state.agents = agents
+    app.state.search_service = search_service
+
+    def _search_service() -> SearchService:
+        return app.state.search_service
+
     dist_root = (
         Path(frontend_dist).resolve()
         if frontend_dist
@@ -1845,7 +1891,7 @@ def build_app(
             data = server.to_dict()
             data["available"] = mcp.is_available(server.id) if server.enabled else False
             items.append(data)
-        return {"servers": items}
+        return {"servers": items, "service": _search_service().status()}
 
     @app.post("/api/mcp")
     def upsert_mcp(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -1863,6 +1909,15 @@ def build_app(
             server = mcp.upsert(MCPServer.from_dict(body))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if auto_start_search and server.id == "luna_search":
+            try:
+                service = _search_service()
+                if server.enabled and LocalSearchClient.matches(server):
+                    service.auto_start()
+                else:
+                    service.stop()  # 停用或改为远程地址：释放托管进程
+            except Exception:  # noqa: BLE001 - 可选服务失败不影响保存
+                pass
         return {"server": server.to_dict()}
 
     @app.post("/api/mcp/{sid}/test")
@@ -1876,6 +1931,11 @@ def build_app(
     @app.delete("/api/mcp/{sid}")
     def delete_mcp(sid: str) -> dict[str, Any]:
         mcp.remove(sid)
+        if auto_start_search and sid == "luna_search":
+            try:
+                _search_service().stop()  # 删除配置：释放托管进程（外部实例不动）
+            except Exception:  # noqa: BLE001
+                pass
         return {"ok": True}
 
     # ---------- 对话与审批 ----------
@@ -2241,6 +2301,7 @@ def main(argv: list[str] | None = None) -> int:
         model=args.model,
         base_url=args.base_url,
         phase=args.phase,
+        auto_start_search=True,
     )
     uvicorn.run(app, host=args.host, port=args.port)
     return 0

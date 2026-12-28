@@ -248,7 +248,7 @@ with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False)
 
 ## 接入模型与设备
 
-需要查询公开资料时，按 [Luna Search MCP 接入指南](luna-search-mcp/README.md) 启动本地搜索服务，在工作台「MCP」中选择「添加联网搜索」。该服务使用独立的 Tavily 密钥，与对话模型配置分开。
+需要查询公开资料时，在工作台「MCP」中选择「添加联网搜索」并保存。以 `python industrial_server.py` 启动工作台时，若配置已启用 `luna_search`，会自动拉起内置的本地搜索服务，退出时一并停止；外部已启动的实例不会被接管或终止。启动失败不影响其他功能，可在 MCP 面板查看状态。设置 `LUNA_AUTO_START_SEARCH=0` 可关闭自动启动。该服务使用独立的 Tavily 密钥，与对话模型配置分开，详见 [Luna Search MCP 接入指南](luna-search-mcp/README.md)。
 
 | 能力 | 配置与依赖 |
 | --- | --- |
