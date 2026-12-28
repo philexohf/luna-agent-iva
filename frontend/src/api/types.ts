@@ -182,7 +182,21 @@ export interface Experience {
   passed: boolean
 }
 
+export interface ReviewRoute {
+  id: string
+  reason: string
+  local_calls: number
+  local_model: string
+  primary_calls: number
+  budget: number
+  destination?: string
+  model?: string
+  summary?: Record<string, number | boolean>
+}
+
 export interface JointResult {
+  route?: ReviewRoute
+  primary?: { status: string; suggestion?: string }
   plan?: {
     checks: Array<{ source: string; target: string; evidence: string; action: string }>
     steps: string[]

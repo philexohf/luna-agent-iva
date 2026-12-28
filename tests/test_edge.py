@@ -210,3 +210,45 @@ def test_joint_review_uses_parallel_local_workers_without_history(tmp_path, monk
         assert len(llm.metrics()) == 4 and all(row["route"] == "edge" for row in llm.metrics())
         assert llm.slots.active == 0
     ag.jobs.shutdown()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_review_primary_request_is_bounded_and_isolated(monkeypatch, failure):
+    from luna_industrial.industrial import review_routing
+
+    requests, usage = [], []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(503) if failure else fake_stream(request)
+
+    from types import SimpleNamespace
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(review_routing, "httpx", SimpleNamespace(
+        Client=lambda **kw: httpx.Client(transport=transport, **kw)))
+    llm = LLMClient(LLMConfig(api_key="fake", model="demo", base_url="https://example.invalid/v1",
+                              extra={"tools": ["private"], "max_tokens": 9999}))
+    llm.usage_callback = usage.append
+    assert review_routing.primary_review(llm, llm.config, {}, lambda: True)["status"] == "cancelled"
+    assert not usage and not requests
+    result = review_routing.primary_review(llm, llm.config, {"fn": 1}, lambda: False)
+    assert result["status"] == ("error" if failure else "ok")
+    assert len(requests) == 1 and requests[0]["max_tokens"] == 1024
+    assert len(requests[0]["messages"]) == 2 and "tools" not in requests[0]
+    assert json.loads(requests[0]["messages"][1]["content"]) == {"fn": 1}
+    assert llm.last_usage is None and len(usage) == 1 and usage[0].request_type == "review"
+
+
+def test_auto_review_avoids_unnecessary_model_calls():
+    from luna_industrial.industrial.review_routing import prepare
+
+    llm = client()
+    review = dict(evidence_id="test", request_budget=8, allow_primary=True, ok=1, ng=1,
+                  unique_images=2, errors=[{}], gate={"candidate": {"fn": 1, "fp": 0}})
+    assert prepare(review, llm)[0]["local_calls"] == 4
+    for patch in (dict(errors=[]), dict(unique_images=1), dict(ng=0, unique_images=1),
+                  dict(request_budget=0), dict(gate={"candidate": None})):
+        route, primary = prepare({**review, **patch}, llm)
+        assert primary is None and route["local_calls"] == route["primary_calls"] == 0
+    llm.local.close()

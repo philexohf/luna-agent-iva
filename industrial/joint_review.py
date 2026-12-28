@@ -4,6 +4,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from time import time_ns
 
+from . import review_routing
 from .util import canonical_json
 
 
@@ -205,7 +206,8 @@ def _analyze(review, delegate, job, cross_review, check_current):
                 version=review["version"], evidence_id=review["evidence_id"])
 
 
-def submit(service, jobs, sid, evidence_id, use_model=False, delegate=None, *, cross_review=False):
+def submit(service, jobs, sid, evidence_id, use_model=False, delegate=None, *, cross_review=False,
+           llm=None, route_id=None, approve_primary=False):
     if type(cross_review) is not bool or (cross_review and not use_model):
         raise ValueError("两轮互审须明确启用本地模型")
     if type(use_model) is not bool or (use_model and not callable(delegate)):
@@ -214,14 +216,42 @@ def submit(service, jobs, sid, evidence_id, use_model=False, delegate=None, *, c
     if not evidence_id or review.get("evidence_id") != evidence_id:
         raise ValueError("缺少完整复测证据或依据已变更，请刷新检查")
 
+    route = primary = None
+    if route_id is not None:
+        if use_model or cross_review:
+            raise ValueError("自动路由与手动模式不可同时指定")
+        route, primary = review_routing.prepare(review, llm)
+        if not route or route["id"] != route_id:
+            raise ValueError("评审路由已变化，请刷新后重新确认")
+        if primary and approve_primary is not True:
+            raise ValueError("发送统计摘要给主模型需要单独确认")
+        use_model = route["local_calls"] > 0
+        cross_review = route["local_calls"] == 8
+        delegate = getattr(llm, "delegate", None)
+
     def check_current():
-        if service.review(sid).get("evidence_id") != evidence_id:
+        current = service.review(sid)
+        if current.get("evidence_id") != evidence_id:
             raise ValueError("评审期间证据发生变化，请重新检查")
+        if route and review_routing.prepare(current, llm)[0]["id"] != route_id:
+            raise ValueError("模型配置变化，请重新确认评审路由")
 
     def execute(job):
+        if route:
+            check_current()
         result = _analyze(review, delegate if use_model else None, job, cross_review, check_current)
         if job.cancel_event.is_set():
             return None
+        if route:
+            result["route"] = route
+        if primary:
+            if use_model and any(r.get("status") != "ok" for r in result["roles"]):
+                result["primary"] = dict(status="skipped")
+            else:
+                job.update(.8, "复核主模型授权与统计摘要")
+                check_current()
+                result["primary"] = review_routing.primary_review(
+                    llm, primary, route["summary"], job.cancel_event.is_set)
         job.update(.9, "复核版本及证据是否发生变化")
         check_current()
         result["finished_ns"] = str(time_ns())
@@ -229,7 +259,7 @@ def submit(service, jobs, sid, evidence_id, use_model=False, delegate=None, *, c
 
     return jobs.submit(execute, owner=service.uid, kind="joint_review", reuse_active=True,
                        metadata=dict(solution_id=sid, evidence_id=evidence_id, use_model=use_model,
-                                     cross_review=cross_review))
+                                     cross_review=cross_review, route_id=route_id))
 
 
 def latest(jobs, uid, sid, review):

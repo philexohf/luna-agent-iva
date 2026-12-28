@@ -7,6 +7,7 @@ import type {
   EvaluationRecord,
   Experiment,
   ExperimentReview,
+  ReviewRoute,
   Experience,
   SampleInspection,
   TrainingHistory,
@@ -388,7 +389,9 @@ export const endpoints = {
   registerTraining: (pid: string, training_id: string) =>
     apiPost<{ model_id: string }>(`/api/projects/${pid}/training/register`, { confirm: true, training_id }),
   experiments: (sid: string) =>
-    api<{ experiments: Experiment[]; active: Job | null; review: ExperimentReview; joint_review: Job | null; local_review: boolean }>(`/api/solutions/${sid}/experiments`),
+    api<{ experiments: Experiment[]; active: Job | null; review: ExperimentReview; joint_review: Job | null; local_review: boolean; review_route: ReviewRoute | null }>(`/api/solutions/${sid}/experiments`),
+  startRoutedReview: (sid: string, evidence_id: string, route_id: string, approve_primary: boolean) =>
+    apiPost<{ job: Job }>(`/api/solutions/${sid}/joint-review`, { confirm: true, evidence_id, route_id, approve_primary }),
   startJointReview: (sid: string, evidence_id: string, use_model = false, cross_review?: boolean) =>
     apiPost<{ job: Job }>(`/api/solutions/${sid}/joint-review`, { confirm: true, evidence_id, use_model, cross_review }),
   startExperiment: (sid: string, version: number, candidates?: unknown[], context_id?: string, baseline_only?: boolean, experience_id?: string) =>

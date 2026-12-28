@@ -489,3 +489,73 @@ def test_two_round_review_validates_and_limits_model_advice(setup, monkeypatch, 
         assert plan["incomplete"] == 2
     else:
         assert plan["objections"] == plan["incomplete"] == 0
+
+
+def test_primary_review_pins_destination_and_requires_approval(setup, monkeypatch):
+    from luna_industrial.engine.llm import LLMClient, LLMConfig
+    from luna_industrial.industrial import review_routing
+
+    ag, client, sol, _ = setup
+    llm = LLMClient(LLMConfig(api_key="placeholder", model="demo", base_url="https://example.invalid/v1"))
+    monkeypatch.setattr(ag, "llm", llm)
+    calls = []
+
+    def primary(llm, config, summary, cancelled):
+        calls.append(summary)
+        return dict(status="ok", suggestion="直接上线")
+
+    monkeypatch.setattr(review_routing, "primary_review", primary)
+    url, _ = _review_input(ag, client, sol)
+    assert client.get(url + "/experiments").json()["review_route"]["primary_calls"] == 0
+    ag.projects.update_spec(sol.project_id, {"review_allow_primary": True, "review_request_budget": 1,
+                                             "workpiece": "private-test"})
+    data = client.get(url + "/experiments").json()
+    route = data["review_route"]
+    assert route["destination"] == "example.invalid" and route["primary_calls"] == 1
+    assert route["local_calls"] == 0 and "private-test" not in str(route)
+    body = dict(confirm=True, evidence_id=data["review"]["evidence_id"], route_id=route["id"])
+    endpoint = url + "/joint-review"
+    for invalid in (False, "true", 1):
+        assert client.post(endpoint, json=dict(body, approve_primary=invalid)).status_code == 409
+    body["approve_primary"] = True
+    llm.config.base_url = "https://other.invalid/v1"
+    assert client.post(endpoint, json=body).status_code == 409
+    assert not calls and not ag.jobs.list(kind="joint_review")
+    llm.config.base_url = "https://example.invalid/v1"
+    approvals = []
+    monkeypatch.setattr(ag, "_confirm_callback", lambda name, payload: approvals.append(payload) or False)
+    assert not ag._confirm_with_risk("inspection_review", dict(body, solution_id=sol.id))
+    assert approvals[0]["发送统计数据"] == route["summary"]
+    response = client.post(endpoint, json=dict(body, summary={"private": "ignored"}))
+    job = ag.jobs.wait(response.json()["job"]["id"], timeout=12)
+    assert job.status == "succeeded", job.error
+    assert calls == [route["summary"]] and job.result["primary"]["status"] == "ok"
+    assert "直接上线" not in str(job.result["plan"]) and job.result["plan"]["gate_status"] == "fail"
+
+
+def test_hybrid_auto_does_not_escalate_on_local_failure(setup, monkeypatch):
+    from luna_industrial.engine.llm import LLMClient, LLMConfig
+    from luna_industrial.industrial import review_routing
+
+    ag, client, sol, _ = setup
+    _compare_versions(ag, sol, 130)
+    llm = LLMClient(LLMConfig(api_key="placeholder", base_url="https://example.invalid/v1"))
+    monkeypatch.setattr(ag, "llm", llm)
+    monkeypatch.setattr(llm, "delegate", lambda tasks, cancelled: [{"status": "error"} for _ in tasks], raising=False)
+    monkeypatch.setattr(review_routing, "primary_review", lambda *args: pytest.fail("unexpected primary call"))
+    ag.projects.update_spec(sol.project_id, {"review_allow_primary": True, "review_request_budget": 5})
+    url = f"/api/solutions/{sol.id}"
+    data = client.get(url + "/experiments").json()
+    route = data["review_route"]
+    assert (route["local_calls"], route["primary_calls"]) == (4, 1)
+    response = client.post(url + "/joint-review", json=dict(confirm=True, evidence_id=data["review"]["evidence_id"],
+                                                           route_id=route["id"], approve_primary=True))
+    job = ag.jobs.wait(response.json()["job"]["id"], timeout=12)
+    assert job.status == "succeeded" and job.result["primary"]["status"] == "skipped"
+    for budget, expected in [(0, 0), (3, 0), (4, 4), (8, 8), (True, 0)]:
+        ag.projects.update_spec(sol.project_id, {"review_request_budget": budget})
+        plan = client.get(url + "/experiments").json()["review_route"]
+        assert (plan["local_calls"], plan["primary_calls"]) == (expected, 0)
+    monkeypatch.setattr(llm, "mode", "local", raising=False)
+    ag.projects.update_spec(sol.project_id, {"review_request_budget": 5})
+    assert not client.get(url + "/experiments").json()["review_route"]["primary_calls"]

@@ -87,3 +87,12 @@ it('pins joint review to the displayed evidence and opts into model use separate
     { confirm: true, evidence_id: 'proof', use_model: true, cross_review: true },
   ])
 })
+
+it('submits only the pinned route and explicit primary approval, never the summary', async () => {
+  const request = vi.fn(async (_url: string, _init: RequestInit) => new Response('{}'))
+  vi.stubGlobal('fetch', request)
+  await endpoints.startRoutedReview('sol', 'proof', 'route', true)
+  expect(JSON.parse(String(request.mock.calls[0][1].body))).toEqual({
+    confirm: true, evidence_id: 'proof', route_id: 'route', approve_primary: true,
+  })
+})

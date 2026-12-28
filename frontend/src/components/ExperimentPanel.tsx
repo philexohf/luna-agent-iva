@@ -4,7 +4,7 @@ import { endpoints } from '../api/endpoints'
 import type { ReviewTarget } from '../api/inspection'
 import { SampleReview } from './SampleReview'
 import { JobProgress } from './JobProgress'
-import type { DiagnosisSample, Experience, Experiment, ExperimentReview, Job, JointResult } from '../api/types'
+import type { DiagnosisSample, Experience, Experiment, ExperimentReview, Job, JointResult, ReviewRoute } from '../api/types'
 
 interface Props {
   sid: string
@@ -120,6 +120,7 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
   const [busy, setBusy] = useState(false)
   const [job, setJob] = useState<Job | null>(null)
   const [joint, setJoint] = useState<Job | null>(null)
+  const [route, setRoute] = useState<ReviewRoute | null>(null)
   const [localReview, setLocalReview] = useState(false)
   const [review, setReview] = useState<ExperimentReview>()
   const [history, setHistory] = useState<Experiment[]>([])
@@ -142,6 +143,7 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
       setReview(data.review)
       setJoint(data.joint_review)
       setLocalReview(data.local_review)
+      setRoute(data.review_route)
       setHistory(data.experiments)
       setJob(data.active)
     }).catch(e => { if (active) onError(e) }).finally(() => { if (active) setBusy(false) })
@@ -155,18 +157,32 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
   const reviewing = joint?.status === 'queued' || joint?.status === 'running'
   const result = joint?.status === 'succeeded' ? joint.result as JointResult : null
 
-  function startReview(useModel: boolean, crossReview = false) {
+  function startReview(useModel: boolean, crossReview = false, automatic?: ReviewRoute) {
     const id = review?.evidence_id
     if (!id || disabled || reviewing) return
     Modal.confirm({
-      title: crossReview ? '启用两轮本地模型互审？' : useModel ? '启用本地模型联合评审？' : '启动四角色规则评审？',
-      content: (crossReview ? '首轮独立分析，第二轮互相审查统计摘要和首轮建议，最多 8 次本地请求。不发送原图、文件名或对话。'
+      title: automatic ? (automatic.primary_calls ? '确认向主模型发送以下统计数据？' : '按推荐方式评审？') : crossReview ? '启用两轮本地模型互审？' : useModel ? '启用本地模型联合评审？' : '启动四角色规则评审？',
+      content: automatic ? <div style={{ overflowWrap: 'anywhere' }}>
+        <p>{automatic.reason}</p>
+        <div>最多 {automatic.local_calls} 次本地请求，{automatic.primary_calls} 次主模型请求。</div>
+        {automatic.local_model && <div>本地模型 · {automatic.local_model}</div>}
+        {!!automatic.primary_calls && <>
+          <strong>{automatic.destination} · {automatic.model}</strong>
+          <p>仅发送以下计数和门禁状态，不含原图、文件名、历史对话或本地模型意见。主模型可能计费。</p>
+          <div className="mono">{JSON.stringify(automatic.summary)}</div>
+        </>}
+      </div> : (crossReview ? '首轮独立分析，第二轮互相审查统计摘要和首轮建议，最多 8 次本地请求。不发送原图、文件名或对话。'
           : useModel ? '四个角色分别向本地模型发送统计摘要，不包含原图、文件名或对话。' : '仅在本机并行核对检测证据，不调用模型。') +
         '结果保存在任务记录中，不会启动实验或修改方案。',
-      okText: '启动评审', cancelText: '取消',
+      okText: automatic?.primary_calls ? '同意发送并评审' : '启动评审', cancelText: '取消',
       async onOk() {
         setBusy(true)
-        try { setJoint((await endpoints.startJointReview(sid, id, useModel, crossReview)).job) }
+        try {
+          const data = automatic
+            ? await endpoints.startRoutedReview(sid, id, automatic.id, !!automatic.primary_calls)
+            : await endpoints.startJointReview(sid, id, useModel, crossReview)
+          setJoint(data.job)
+        }
         catch (e) { onError(e); setRevision(n => n + 1) }
         finally { setBusy(false) }
       },
@@ -247,6 +263,13 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
       {review && <ReviewCard review={review} inspect={setTarget} />}
       {review?.evidence_id && <section className="card" style={{ marginBlock: 12, overflowWrap: 'anywhere' }}>
         <strong>联合评审</strong>
+        {route && !reviewing && <div style={{ marginBlock: 10 }}>
+          <div>{route.reason}</div>
+          <p className="muted">自动评审预算 {route.budget} 次 · 本地最多 {route.local_calls} 次 · 主模型最多 {route.primary_calls} 次</p>
+          <Button type="primary" size="small" disabled={disabled} onClick={() => startReview(false, false, route)}>
+            查看并确认推荐方式
+          </Button>
+        </div>}
         {reviewing && joint ? <JobProgress key={joint.id} initial={joint} label="联合评审" onError={onError}
           onFinish={() => setRevision(n => n + 1)} /> : <>
           <Button size="small" style={{ marginLeft: 10 }} disabled={disabled} onClick={() => startReview(false)}>规则评审</Button>
@@ -265,7 +288,13 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
                 role.status === 'timeout' ? '本地模型超时，仅显示规则结果' : '本地模型未返回建议，仅显示规则结果'}</p>}
             </div>)}
           </div>
-            <ReviewPlan result={result} />
+          {result.route && <p>本次路由 · {result.route.reason}</p>}
+          {result.primary && <div>
+            <strong>主模型独立复核 · {result.route?.model}</strong>
+            <p>{result.primary.status === 'ok' ? result.primary.suggestion : result.primary.status === 'skipped'
+              ? '本地分析未全部完成，未向主模型发送请求。' : '主模型未返回有效建议，保留已有评审结果。'}</p>
+          </div>}
+          <ReviewPlan result={result} />
         </>}
       </section>}
       {review && review.version !== version && <p>方案版本已变化，请刷新方案后再试。</p>}

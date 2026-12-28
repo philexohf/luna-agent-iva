@@ -142,6 +142,9 @@ class Experiments:
             report["diagnosis"] = diagnose(
                 run, labels, framework, lambda index: self.vision.sample_bytes(run, index, self.uid)
             )
+        budget = project.spec.get("review_request_budget", 8)
+        report["request_budget"] = budget if type(budget) is int and 0 <= budget <= 8 else 0
+        report["allow_primary"] = project.spec.get("review_allow_primary") is True
         report["evidence_id"] = stable_hash([
             report["context_id"], project.spec, run.id, gate, snapshot["id"],
             report.get("diagnosis"), report["experiences"],

@@ -18,7 +18,7 @@ from .deployment import DeploymentService
 from .diagnostics import DiagnosticsService
 from .export_scripts import ULTRALYTICS_STANDALONE_SCRIPT
 from .feedback import FeedbackStore
-from . import joint_review
+from . import joint_review, review_routing
 from .experiments import Experiments
 from .training import TrainingService
 from .knowledge import KnowledgeService
@@ -173,6 +173,7 @@ def make_tools(
     project_root: str | None = None,
     include_engine: bool = True,
     delegate: Callable | None = None,
+    review_llm=None,
 ) -> list[Tool]:
     ctx = ToolContext(
         projects=projects,
@@ -1288,7 +1289,9 @@ def make_tools(
         if denied:
             return denied
         job = joint_review.submit(experiments, job_manager, args["solution_id"], args["evidence_id"],
-                                  args.get("use_model", False), delegate, cross_review=args.get("cross_review", False))
+                                  args.get("use_model", False), delegate, cross_review=args.get("cross_review", False),
+                                  llm=review_llm, route_id=args.get("route_id"),
+                                  approve_primary=args.get("approve_primary", False))
         return _json({"job_id": job.id, "status": job.status})
 
     def experiment_start(args):
@@ -1306,10 +1309,12 @@ def make_tools(
         sid = args["solution_id"]
         if args.get("experiment_id"):
             return _json(experiments.get(sid, args["experiment_id"]))
-        return _json({"experiments": [{k: v for k, v in row.items() if k != "rows"}
+        review = experiments.review(sid, job_manager)
+        return _json({"review_route": review_routing.prepare(review, review_llm)[0],
+                      "experiments": [{k: v for k, v in row.items() if k != "rows"}
                                       for row in experiments.history(sid)],
                       "active": experiments.active_job(job_manager, sid),
-                      "local_review": callable(delegate), "review": experiments.review(sid, job_manager)})
+                      "local_review": callable(delegate), "review": review})
 
     def experience_save(args):
         denied = ctx.approve("experience_save", args)
@@ -2192,6 +2197,10 @@ def make_tools(
             description="基于完整回归记录并行评审数据、视觉、实验和质量，只读分析，返回后台 job_id。",
             parameters={"solution_id": {"type": "string", "description": "方案 ID"},
                         "evidence_id": {"type": "string", "description": "experiment_list 中的 review.evidence_id"},
+                        "route_id": {"type": "string", "optional": True,
+                                     "description": "按预检的 review_route.id 执行，不同时指定手动模式"},
+                        "approve_primary": {"type": "boolean", "optional": True,
+                                            "description": "仅用户明确允许向预览中的主模型发送汇总数字时设为 true"},
                         "cross_review": {"type": "boolean", "optional": True,
                                          "description": "明确批准两轮本地模型互审时设为 true，须同时启用 use_model"},
                         "use_model": {"type": "boolean", "optional": True,

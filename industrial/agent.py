@@ -228,6 +228,7 @@ class IndustrialAgent(AgentCore):
             project_root=workspace,
             include_engine=True,
             delegate=getattr(self.llm, "delegate", None),
+            review_llm=self.llm,
         )
 
     def _approval_scope_key(self, name: str, args: dict[str, Any]) -> str | None:
@@ -252,6 +253,25 @@ class IndustrialAgent(AgentCore):
             self._trace_event("approval.reuse", name, {"scope": scope, "session": True})
             return True
         payload = dict(args) if isinstance(args, dict) else {}
+        if name == "inspection_review" and payload.get("route_id"):
+            from .experiments import Experiments
+            from .review_routing import prepare
+
+            try:
+                service = Experiments(self.solutions, self.vision, self.user_id)
+                review = service.review(payload["solution_id"])
+                route, _ = prepare(review, self.llm)
+                if (not route or route["id"] != payload["route_id"]
+                        or review.get("evidence_id") != payload.get("evidence_id")):
+                    return False
+                if route["primary_calls"]:
+                    if payload.get("approve_primary") is not True:
+                        return False
+                    payload = {"主模型接收方": route["destination"], "模型": route["model"],
+                               "发送统计数据": route["summary"], "主模型请求上限": 1,
+                               "本地请求上限": route["local_calls"], "方案": payload["solution_id"]}
+            except (ValueError, KeyError, TypeError, OSError):
+                return False
         if "_risk" not in payload:
             payload["_risk"] = risk_for(name, args if isinstance(args, dict) else {})
         if scope:

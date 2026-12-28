@@ -50,7 +50,7 @@ from .solution import SolutionStore
 from .util import file_sha256, now_iso, resolve_within, safe_segment
 from .vision.models import VisionModel
 from .evaluation import history as evaluation_history
-from . import joint_review
+from . import joint_review, review_routing
 from .experiments import Experiments
 from .training import TrainingService
 from .samples import SampleStore
@@ -1178,6 +1178,7 @@ def build_app(
             review = service.review(sid, ag.jobs)
             return {"experiments": service.history(sid), "active": service.active_job(ag.jobs, sid),
                     "review": review, "local_review": callable(getattr(ag.llm, "delegate", None)),
+                    "review_route": review_routing.prepare(review, ag.llm)[0],
                     "joint_review": joint_review.latest(ag.jobs, uid, sid, review)}
         except KeyError as exc:
             raise HTTPException(404, "方案不存在") from exc
@@ -1194,7 +1195,8 @@ def build_app(
             service = Experiments(solutions, ag.vision, uid)
             job = joint_review.submit(service, ag.jobs, sid, body.get("evidence_id"),
                                       body.get("use_model", False), getattr(ag.llm, "delegate", None),
-                                      cross_review=body.get("cross_review", False))
+                                      cross_review=body.get("cross_review", False), llm=ag.llm,
+                                      route_id=body.get("route_id"), approve_primary=body.get("approve_primary", False))
             return {"job": job.to_dict()}
         except KeyError as exc:
             raise HTTPException(404, "方案不存在") from exc
