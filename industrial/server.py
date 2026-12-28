@@ -1193,7 +1193,8 @@ def build_app(
         try:
             service = Experiments(solutions, ag.vision, uid)
             job = joint_review.submit(service, ag.jobs, sid, body.get("evidence_id"),
-                                      body.get("use_model", False), getattr(ag.llm, "delegate", None))
+                                      body.get("use_model", False), getattr(ag.llm, "delegate", None),
+                                      cross_review=body.get("cross_review", False))
             return {"job": job.to_dict()}
         except KeyError as exc:
             raise HTTPException(404, "方案不存在") from exc

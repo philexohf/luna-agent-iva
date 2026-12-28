@@ -183,6 +183,21 @@ export interface Experience {
 }
 
 export interface JointResult {
+  plan?: {
+    checks: Array<{ source: string; target: string; evidence: string; action: string }>
+    steps: string[]
+    gate_status: string
+    objections: number
+    incomplete: number
+  }
+  peers?: Array<{
+    source: string
+    target: string
+    status: string
+    position?: 'agree' | 'challenge' | 'uncertain'
+    reason?: string
+    verify?: string
+  }>
   version: number
   run_id: string
   evidence_id: string

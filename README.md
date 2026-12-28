@@ -237,9 +237,16 @@ with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False)
 | 实验规划 | 可复验经验数量、单参数对照候选与验证次序 |
 | 质量审查 | 误检和漏检距门禁上限的差距，以及相对基线新增和修复的误判 |
 
-默认模式只运行本机规则。按上文配置本地模型后，可以选择「规则与本地模型评审」。四个角色分别接收本角色的统计摘要，使用同一台本地推理服务，并行度由现有队列限制。角色没有工具权限，不接收图片、文件名或对话历史。图片复核仍需单独选择并确认发送。模型请求失败时保留规则结论，不自动改用云端。通过对话查看任务结果时，结果会进入当前主模型的上下文。
+默认模式只运行本机规则。配置本地模型后，可选择以下两种模式。
 
-规则决定建议的下一步，模型意见单独展示。评审不会运行新实验、修改参数、保存经验或部署。版本、需求、标注、运行或相关评估依据改变后，旧结果不再作为当前报告展示。历史任务仍可按任务 ID 查阅。
+- **本地模型单轮评审**。四个角色分别分析本角色的统计摘要，最多 4 次本地请求。
+- **本地模型两轮互审**。首轮独立分析后，数据分析与实验规划互审，视觉诊断与质量审查互审。每个角色核对双方的统计摘要和首轮建议，返回赞同、异议或存疑，附理由及验证方法。两轮合计最多 8 次本地请求。任一方缺少首轮建议时跳过该组互审。无效回复、超时和跳过均记为未完成。两轮之间会重新核对证据。
+
+角色使用同一台本地推理服务，并行度由现有队列限制。角色没有工具权限，不接收图片、文件名或对话历史。图片复核仍需单独选择并确认发送。模型请求失败时保留规则结论，不自动改用云端。通过对话查看任务结果时，结果会进入当前主模型的上下文。
+
+**如何读验证计划**　露娜先检查样本一致性、类别覆盖和重复计数，再列出新增误判、指标变化与待确认需求。即使错误总数不变，漏检减少一张、误检增加一张也会被单独指出。模型异议生成待核实事项，模型原文只作参考。复测目标同时考虑门禁上限和基线错误数。模型一致赞同也不能改变门禁结果。
+
+评审不会运行新实验、修改参数、保存经验或部署。版本、需求、标注、运行或相关评估依据改变后，旧结果不再作为当前报告展示。历史任务仍可按任务 ID 查阅。
 
 #### 保存和复用项目检测经验
 
@@ -329,7 +336,7 @@ python cli.py chat --data-dir data --project-id PROJECT_ID --message "评估需�
 | 附件与工作区文件 | `POST/GET/DELETE /api/projects/{pid}/uploads`、`GET/DELETE /api/projects/{pid}/files/{rel}`、`GET /api/projects/{pid}/files/{rel}?extract=1`；`POST /api/chat` 支持 `attachments` |
 | 推理与追溯 | `POST /api/projects/{pid}/vision/run`、`GET /api/runs/{run_id}` |
 | 参数实验 | `GET /api/solutions/{sid}/experiments` 查看预检报告与历史，`POST` 同一路径启动，`POST /api/solutions/{sid}/experiments/{eid}/adopt` 采用推荐。两个写操作均要求 `confirm: true` |
-| 联合评审 | `POST /api/solutions/{sid}/joint-review` 传入预检返回的 `review.evidence_id` 和 `confirm: true`。可选 `use_model: true` 启用本地模型。通过 `GET /api/jobs/{job_id}` 获取进度和报告 |
+| 联合评审 | `POST /api/solutions/{sid}/joint-review` 传入预检返回的 `review.evidence_id` 和 `confirm: true`。可选 `use_model: true` 启用本地模型，追加 `cross_review: true` 启用第二轮。结果中的 `plan` 为规则汇总的核查项与步骤，`peers` 为互审意见。通过 `GET /api/jobs/{job_id}` 获取进度和报告 |
 | 项目检测经验 | 预检报告返回经验预览与项目历史。`POST /api/solutions/{sid}/experiences` 携带 `experience_id` 和 `confirm: true` 保存当前预览 |
 | 反馈与回归 | `/api/projects/{pid}/feedback`、`/api/projects/{pid}/regression`、`/api/runs/{run_id}/regression-eval` |
 | 诊断与交付 | `/api/projects/{pid}/diagnostics`、`/api/projects/{pid}/deployments` |

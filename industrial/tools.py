@@ -1288,7 +1288,7 @@ def make_tools(
         if denied:
             return denied
         job = joint_review.submit(experiments, job_manager, args["solution_id"], args["evidence_id"],
-                                  args.get("use_model", False), delegate)
+                                  args.get("use_model", False), delegate, cross_review=args.get("cross_review", False))
         return _json({"job_id": job.id, "status": job.status})
 
     def experiment_start(args):
@@ -2192,6 +2192,8 @@ def make_tools(
             description="基于完整回归记录并行评审数据、视觉、实验和质量，只读分析，返回后台 job_id。",
             parameters={"solution_id": {"type": "string", "description": "方案 ID"},
                         "evidence_id": {"type": "string", "description": "experiment_list 中的 review.evidence_id"},
+                        "cross_review": {"type": "boolean", "optional": True,
+                                         "description": "明确批准两轮本地模型互审时设为 true，须同时启用 use_model"},
                         "use_model": {"type": "boolean", "optional": True,
                                       "description": "明确获批且 local_review 可用时才启用本地模型摘要复核"}},
             handler=_safe(inspection_review), cost_hint=_CHEAP, approval_tier=ApprovalTier.ASK,

@@ -35,6 +35,33 @@ function Comparison({ item }: { item: Experience }) {
   </div>
 }
 
+function ReviewPlan({ result }: { result: JointResult }) {
+  const { plan, peers } = result
+  if (!plan) return <p><strong>建议下一步</strong>　{result.decision}</p>
+  return <>
+    <p><strong>露娜的验证计划</strong>　<Tag color={plan.gate_status === 'pass' ? 'green' : 'orange'}>
+      {plan.gate_status === 'pass' ? '回归门禁通过' : '回归门禁未通过'}
+    </Tag></p>
+    {plan.checks.map(check => <div key={check.evidence}>
+      <Tag>{check.source} → {check.target}</Tag>{check.evidence}
+    </div>)}
+    {!!peers?.length && <details open={!!(plan.objections || plan.incomplete)}>
+      <summary>互审意见 · 异议或存疑 {plan.objections} 项 · 未完成 {plan.incomplete} 项</summary>
+      {peers.map(peer => <div key={peer.source} style={{ marginBlock: 8 }}>
+        <strong>{peer.source} → {peer.target}</strong>
+        {peer.position ? <>
+          <Tag color={peer.position === 'agree' ? 'green' : 'orange'}>
+            {{ agree: '赞同', challenge: '异议', uncertain: '存疑' }[peer.position]}
+          </Tag>{peer.reason}
+          <div>建议验证 · {peer.verify}</div>
+        </> : <span className="muted">{peer.status === 'skipped' ? '缺少首轮意见，已跳过'
+          : peer.status === 'invalid' ? '回复格式无效' : peer.status === 'timeout' ? '互审超时' : '互审未完成'}</span>}
+      </div>)}
+    </details>}
+    <ol>{plan.steps.map(step => <li key={step}>{step}</li>)}</ol>
+  </>
+}
+
 function ReviewCard({ review, inspect }: { review: ExperimentReview; inspect: (target: ReviewTarget) => void }) {
   const diagnosis = review.diagnosis
   function sampleLink(sample: DiagnosisSample, expected: string, label: string) {
@@ -128,17 +155,18 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
   const reviewing = joint?.status === 'queued' || joint?.status === 'running'
   const result = joint?.status === 'succeeded' ? joint.result as JointResult : null
 
-  function startReview(useModel: boolean) {
+  function startReview(useModel: boolean, crossReview = false) {
     const id = review?.evidence_id
     if (!id || disabled || reviewing) return
     Modal.confirm({
-      title: useModel ? '启用本地模型联合评审？' : '启动四角色规则评审？',
-      content: (useModel ? '四个角色分别向本地模型发送统计摘要，不包含原图、文件名或对话。' : '仅在本机并行核对检测证据，不调用模型。') +
+      title: crossReview ? '启用两轮本地模型互审？' : useModel ? '启用本地模型联合评审？' : '启动四角色规则评审？',
+      content: (crossReview ? '首轮独立分析，第二轮互相审查统计摘要和首轮建议，最多 8 次本地请求。不发送原图、文件名或对话。'
+          : useModel ? '四个角色分别向本地模型发送统计摘要，不包含原图、文件名或对话。' : '仅在本机并行核对检测证据，不调用模型。') +
         '结果保存在任务记录中，不会启动实验或修改方案。',
       okText: '启动评审', cancelText: '取消',
       async onOk() {
         setBusy(true)
-        try { setJoint((await endpoints.startJointReview(sid, id, useModel)).job) }
+        try { setJoint((await endpoints.startJointReview(sid, id, useModel, crossReview)).job) }
         catch (e) { onError(e); setRevision(n => n + 1) }
         finally { setBusy(false) }
       },
@@ -223,7 +251,9 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
           onFinish={() => setRevision(n => n + 1)} /> : <>
           <Button size="small" style={{ marginLeft: 10 }} disabled={disabled} onClick={() => startReview(false)}>规则评审</Button>
           {localReview && <Button size="small" style={{ marginLeft: 8 }} disabled={disabled}
-            onClick={() => startReview(true)}>规则与本地模型评审</Button>}
+            onClick={() => startReview(true)}>本地模型单轮评审</Button>}
+          {localReview && <Button size="small" style={{ marginLeft: 8 }} disabled={disabled}
+            onClick={() => startReview(true, true)}>本地模型两轮互审</Button>}
         </>}
         {result && result.evidence_id === review.evidence_id && <>
           <p>v{result.version} · {result.run_id}</p>
@@ -235,7 +265,7 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
                 role.status === 'timeout' ? '本地模型超时，仅显示规则结果' : '本地模型未返回建议，仅显示规则结果'}</p>}
             </div>)}
           </div>
-          <p><strong>建议下一步</strong>　{result.decision}</p>
+            <ReviewPlan result={result} />
         </>}
       </section>}
       {review && review.version !== version && <p>方案版本已变化，请刷新方案后再试。</p>}

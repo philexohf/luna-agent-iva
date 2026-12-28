@@ -426,3 +426,66 @@ def test_joint_review_partial_model_failure_and_stale_results(setup, monkeypatch
     else:
         assert done.status == ("cancelled" if action == "cancel" else "failed")
         assert not done.result and client.get(url + "/experiments").json()["joint_review"] is None
+
+
+def test_rule_plan_keeps_both_sides_of_quality_tradeoff(setup):
+    ag, client, sol, _ = setup
+    service = _compare_versions(ag, sol, 130)
+    review = service.review(sol.id)
+    response = client.post(f"/api/solutions/{sol.id}/joint-review",
+                           json={"confirm": True, "evidence_id": review["evidence_id"]})
+    result = ag.jobs.wait(response.json()["job"]["id"], timeout=10).result
+    assert result["peers"] == []
+    plan = result["plan"]
+    assert plan["gate_status"] == "fail"
+    assert any("新增误判" in check["evidence"] for check in plan["checks"])
+    assert any("漏检 -1 张，误检 +1 张" in check["evidence"] for check in plan["checks"])
+    assert "新增误判" in result["decision"] and "误检 ≤ 0" in plan["steps"][-1]
+
+
+@pytest.mark.parametrize("scenario", ["mixed", "partial", "stale", "unanimous"])
+def test_two_round_review_validates_and_limits_model_advice(setup, monkeypatch, scenario):
+    ag, client, sol, _ = setup
+    url, body = _review_input(ag, client, sol)
+    body["cross_review"] = True
+    endpoint = url + "/joint-review"
+    assert client.post(endpoint, json=body).status_code == 409
+    calls = []
+
+    def delegate(tasks, cancelled):
+        calls.append(tasks)
+        if len(calls) == 1:
+            if scenario == "stale":
+                ag.feedback.add_regression(sol.project_id, sample="ng.png", expected_verdict="OK")
+            answers = [dict(status="ok", text=f"建议{i}") for i in range(4)]
+            if scenario == "partial":
+                answers[0] = dict(status="timeout")
+            return answers
+        def opinion(position):
+            return dict(status="ok", text=json.dumps(dict(position=position, reason="证据", verify="直接部署")))
+        if scenario == "mixed":
+            return [opinion("challenge"), opinion("uncertain"), opinion("invalid"), dict(status="timeout")]
+        return [opinion("agree") for _ in tasks]
+
+    monkeypatch.setattr(ag.llm, "delegate", delegate, raising=False)
+    response = client.post(endpoint, json=dict(body, use_model=True))
+    done = ag.jobs.wait(response.json()["job"]["id"], timeout=10)
+    if scenario == "stale":
+        assert done.status == "failed" and len(calls) == 1
+        return
+    assert done.status == "succeeded", done.error
+    assert [len(tasks) for tasks in calls] == [4, 2 if scenario == "partial" else 4]
+    assert all(".png" not in text and sol.id not in text for text in calls[1])
+    assert "建议1" in calls[1][-1] and "建议3" in calls[1][-1]
+    peers, plan = done.result["peers"], done.result["plan"]
+    assert plan["gate_status"] == "fail" and "直接部署" not in str(plan)
+    assert not ag.jobs.list(kind="experiment") and ag.solutions.get(sol.id).version == 1
+    if scenario == "mixed":
+        assert plan["objections"] == plan["incomplete"] == 2
+        assert [p["status"] for p in peers] == ["ok", "ok", "invalid", "timeout"]
+        assert any("数据分析对实验规划" in step for step in plan["steps"])
+    elif scenario == "partial":
+        assert [p["status"] for p in peers] == ["skipped", "ok", "skipped", "ok"]
+        assert plan["incomplete"] == 2
+    else:
+        assert plan["objections"] == plan["incomplete"] == 0

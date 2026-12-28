@@ -79,9 +79,11 @@ it('pins joint review to the displayed evidence and opts into model use separate
   vi.stubGlobal('fetch', request)
   await endpoints.startJointReview('sol', 'proof')
   await endpoints.startJointReview('sol', 'proof', true)
+  await endpoints.startJointReview('sol', 'proof', true, true)
   expect(request.mock.calls[0][0]).toBe('/api/solutions/sol/joint-review')
   expect(request.mock.calls.map(call => JSON.parse(String(call[1].body)))).toEqual([
     { confirm: true, evidence_id: 'proof', use_model: false },
     { confirm: true, evidence_id: 'proof', use_model: true },
+    { confirm: true, evidence_id: 'proof', use_model: true, cross_review: true },
   ])
 })
