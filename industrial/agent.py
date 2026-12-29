@@ -29,6 +29,7 @@ from .skills import SkillStore
 from .solution import SolutionStore
 from .tools import make_tools
 from .tool_groups import GROUPS
+from .task_runtime import COMMANDS, ProjectTask
 from .system_info import industrial_system_tools
 from .util import stable_hash
 from .vision.models import VisionModelRegistry
@@ -452,7 +453,21 @@ class IndustrialAgent(AgentCore):
             return None
         return image_data_url(str(uploads_dir), fid)
 
+    def _chat_locked(self, user_message: str, **options) -> str:
+        # AgentCore.chat already holds the per-user lock and has checked project affinity.
+        parts = user_message.split(maxsplit=1)
+        if parts and parts[0] in COMMANDS:
+            if not self.current_project_id or self._chain is not None or not self._tools_enabled:
+                notice = "工程任务需要在已打开项目、工具可用且未绑定固定流程的对话中运行。"
+                if options.get("on_stream"):
+                    options["on_stream"](notice)
+                return notice
+            return ProjectTask(self).run(user_message, super()._chat_locked, options)
+        return super()._chat_locked(user_message, **options)
+
     def _persist_turn(self) -> None:
+        if self.task_window:
+            return  # ProjectTask persists both history and checkpoint on every exit path.
         if self.current_project_id:
             try:
                 self.sessions.autosave(self.current_project_id, self.messages, user_id=self.user_id)

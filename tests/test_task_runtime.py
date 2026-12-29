@@ -1,0 +1,164 @@
+"""Project task checkpoints use local test doubles only."""
+
+import json
+import threading
+
+import pytest
+from fastapi.testclient import TestClient
+
+from _fakes import FakeLLM
+from luna_industrial.engine.jobs import Job
+from luna_industrial.industrial.agent import IndustrialAgent
+from luna_industrial.industrial.server import build_app
+from luna_industrial.industrial.task_runtime import ProjectTask, _exclusive
+
+
+def call(name, **args):
+    return {"tool_calls": [{"name": name, "args": args}]}
+
+
+def agent_for(root, *script, pid=None, **kwargs):
+    a = IndustrialAgent(llm=FakeLLM(list(script)), data_dir=root, **kwargs)
+    a.set_current_project(pid or a.projects.create("demo").id)
+    return a
+
+
+def test_budget_restart_and_terminal_state(tmp_path):
+    a = agent_for(tmp_path, call("vision_models"))
+    assert "暂停" in a.chat("/task 1 读取检测模型")
+    assert len(a.llm.calls) == 1
+    path = ProjectTask(a).path
+    assert "读取检测模型" not in path.read_text(encoding="utf-8")
+    b = agent_for(tmp_path, "done", pid=a.current_project_id)
+    assert "vision_models" in b.chat("/task-status")
+    assert "未完成" in b.chat("/task other")
+    b._session_approvals.add("old")
+    assert b.chat("/resume 2") == "done"
+    assert not b._session_approvals and b.task_window is None
+    assert "累计 2 轮" in b.chat("/task-status")
+    assert "没有可恢复" in b.chat("/resume")
+    assert len(b.llm.calls) == 1
+
+
+@pytest.mark.parametrize("change,expected", [
+    ("phase", "阶段"), ("solution", "版本"), ("project", "需求"),
+    ("history", "会话"), ("pending", "禁止重放"), ("owner", "无法验证"),
+])
+def test_resume_checks_before_model_call(tmp_path, change, expected):
+    a = agent_for(tmp_path, call("vision_models"))
+    pid = a.current_project_id
+    a.chat("/task 1 查看模型")
+    if change == "phase":
+        a.set_phase("plan")
+    elif change == "solution":
+        a.solutions.create(pid, "new", {})
+    elif change == "project":
+        a.projects.update_spec(pid, {"workpiece": "new"})
+    elif change == "history":
+        a.replace_history([])
+    else:
+        path = ProjectTask(a).path
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data[change] = "other"
+        path.write_text(json.dumps(data), encoding="utf-8")
+    assert expected in a.chat("/resume")
+    assert len(a.llm.calls) == 1
+
+
+def test_stop_and_cancel_are_distinct(tmp_path):
+    stop = threading.Event()
+    def interrupt(_):
+        stop.set()
+        return "incomplete"
+    a = agent_for(tmp_path, interrupt)
+    a.chat("/task 查看模型", cancel_event=stop)
+    assert "暂停" in a.chat("/task-status")
+    assert "已取消" in a.chat("/cancel-task")
+    assert "没有可恢复" in a.chat("/resume")
+    assert len(a.llm.calls) == 1
+
+
+def test_exception_is_resumable(tmp_path):
+    def fail(_):
+        raise RuntimeError("offline")
+    a = agent_for(tmp_path, call("vision_models"), fail, "done")
+    with pytest.raises(RuntimeError, match="offline"):
+        a.chat("/task 3 检查模型")
+    assert "vision_models" in a.chat("/task-status")
+    assert a.chat("/resume") == "done"
+
+
+def test_device_commands_never_replayed(tmp_path):
+    calls = []
+    action = call("camera_capture", camera_id="test")
+    a = agent_for(tmp_path, action, action, "end", confirm=lambda *_: True)
+    a.tool_map["camera_capture"].handler = lambda args: calls.append(args) or '{"ok":true}'
+    a.chat("/task 1 相机采集")
+    a.chat("/resume")
+    assert len(calls) == 1
+    assert any("禁止下发设备" in m["content"] for m in a.messages if m["role"] == "tool")
+
+
+def test_resume_requires_job_receipt_and_new_approval(tmp_path):
+    approvals = []
+    a = agent_for(tmp_path, call("vision_run", model_id="test", images=["1.png"]),
+                  call("project_update", patch={"workpiece": "test"}), "done",
+                  confirm=lambda name, _: approvals.append(name) or True)
+    a.tool_map["vision_run"].handler = lambda _: '{"job_id":"j1","status":"queued"}'
+    job = Job(id="j1", owner=a.user_id, kind="vision_run", metadata={"project_id": a.current_project_id})
+    a.jobs._jobs[job.id] = job
+    a.chat("/task 1 检测并更新项目需求")
+    assert "queued" in a.chat("/resume")
+    job.status = "succeeded"
+    job.metadata["project_id"] = "else"
+    assert "unknown" in a.chat("/resume")
+    job.metadata["project_id"] = a.current_project_id
+    assert a.chat("/resume") == "done"
+    assert approvals == ["vision_run", "project_update"]
+
+
+def test_invalid_budget_and_concurrent_worker(tmp_path):
+    a = agent_for(tmp_path, max_turns=3)
+    for text in ("/task 0 demo", "/task 4 demo", "/task -2 demo"):
+        assert "预算" in a.chat(text)
+    with _exclusive(ProjectTask(a).path.with_suffix(".lock")) as locked:
+        assert locked
+        assert "其他会话" in a.chat("/task 1 demo")
+    assert not a.llm.calls
+
+
+def test_successful_write_cannot_repeat_after_resume(tmp_path):
+    approvals = []
+    update = call("project_update", patch={"workpiece": "demo"})
+    a = agent_for(tmp_path, update, update, "done", confirm=lambda name, _: approvals.append(name) or True)
+    a.chat("/task 1 更新项目")
+    a.chat("/resume")
+    assert approvals == ["project_update"]
+    assert any("已有成功回执" in m["content"] for m in a.messages if m["role"] == "tool")
+
+
+def test_web_budget_and_status(tmp_path):
+    llm = FakeLLM([call("vision_models"), "finished"])
+    app = build_app(data_dir=tmp_path, llm=llm)
+    agent = app.state.agent
+    pid = agent.projects.create("demo").id
+    agent.set_current_project(pid)
+    client = TestClient(app)
+
+    def post(text):
+        return client.post("/api/chat", json={"message": text, "project_id": pid}).text
+
+    assert "暂停" in post("/task 1 检查检测模型")
+    assert "vision_models" in post("/task-status")
+    state = json.loads(agent.tool_map["system_status"].handler({"section": "tasks"}))
+    assert state["tasks"]["checkpoint"]["last_success_round"] == 1
+    assert "finished" in post("/resume 2")
+    assert len(llm.calls) == 2
+
+
+def test_sse_commands_are_local(tmp_path):
+    a = build_app(data_dir=tmp_path, llm=FakeLLM()).state.agent
+    a.set_current_project(a.projects.create("demo").id)
+    events = list(a.stream("/task-status"))
+    assert any(kind == "text" and "没有任务" in text for kind, text in events)
+    assert not a.llm.calls

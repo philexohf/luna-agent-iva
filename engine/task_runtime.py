@@ -1,0 +1,16 @@
+"""Optional checkpoints for bounded free-form agent turns."""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+
+class TaskWindow(Protocol):
+    limit: int
+
+    def begin_round(self) -> None: ...
+    def before_tool(self, name: str, arguments: dict) -> str | None: ...
+    def after_tool(self, name: str, arguments: dict, status: str, result: str) -> None: ...
+    def checkpoint(self) -> None: ...
+    def pause(self) -> str: ...
+

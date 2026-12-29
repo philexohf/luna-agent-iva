@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Callable
 from ..engine.system_info import system_tools
 from ..engine.tools import Tool
 from .system_diagnosis import diagnosis_tool
+from .task_runtime import ProjectTask
 
 if TYPE_CHECKING:
     from .agent import IndustrialAgent
@@ -67,6 +68,10 @@ def industrial_system_tools(agent: IndustrialAgent, overview: Callable[[], str])
                   "project_id": pid, "active_jobs": []}
         if pid:
             agent.projects.get(pid, owner=agent.user_id)
+            try:
+                result["checkpoint"] = ProjectTask(agent).snapshot()
+            except (OSError, ValueError, TypeError):
+                result["checkpoint"] = {"state": "unknown"}
             jobs = agent.jobs.list(owner=agent.user_id, metadata={"project_id": pid},
                                    active_only=True, limit=None)
             result["active_jobs"] = [{"id": j.id, "kind": j.kind, "status": j.status} for j in jobs]

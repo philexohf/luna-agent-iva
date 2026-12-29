@@ -50,6 +50,7 @@ from .messages import (
 from .meter import Meter
 from .orchestration import Chain, ChainRuntime, parse_outcome
 from .signals import AttemptRecord, FailureSignal, LoopSignal, build_signal
+from .task_runtime import TaskWindow
 from .tools import (
     TodoList,
     clear_tool_approval,
@@ -271,6 +272,7 @@ class AgentCore:
         # 未配置回调按 fail-closed 拒绝。应用层只需实现一次确认交互。
         self.approval_callback: Callable[[str, dict[str, Any]], bool] | None = None
         self.turn_trace_id: str = ""
+        self.task_window: TaskWindow | None = None
 
     def refresh_tools(self) -> None:
         """刷新 tools 与 tool_map 的一致性（应用层工具集变化后调用）。"""
@@ -885,6 +887,8 @@ class AgentCore:
             else:
                 result = self._execute_tool(name, arguments, cancel_event=cancel_event)
             status = self._tool_status(result)
+            if self.task_window:
+                self.task_window.after_tool(name, arguments, status, result)
             if self._chain is not None and self._chain.active:
                 if status == "success" and not self._chain_result_ready(name, result):
                     status = "unverified"
@@ -997,6 +1001,10 @@ class AgentCore:
                     "禁止再次调用同一工具同一参数。请改用其他方案，或直接向使用者说明当前卡点、给出建议的下一步。"
                 )
                 return veto
+        if self.task_window:
+            veto = self.task_window.before_tool(name, arguments)
+            if veto:
+                return f"安全拒绝: {veto}"
         self._tool_call_history.append((name, args_json))
         needs_confirm = self._needs_confirmation(name, tool)
         if needs_confirm:
@@ -1582,7 +1590,8 @@ class AgentCore:
         ran_commands = 0
         my_chain = self._chain  # 本线程承载的运行时（并发下可能已被同用户新请求替换）
         try:
-            for turn_idx in range(turn_start, self.max_turns):
+            window = self.task_window
+            for turn_idx in range(turn_start, window.limit if window else self.max_turns):
                 # Steer 注入：采样边界 drain——排队消息并入历史后正常采样
                 self._drain_pending_inputs()
                 if cancel_event is not None and cancel_event.is_set():
@@ -1602,8 +1611,16 @@ class AgentCore:
                             f"流程提示：环节「{timed_out_step}」时间到，已按流程表进入下一环节。"
                         )
                         continue
+                if window:
+                    window.begin_round()
                 step = self._step(on_text, on_reasoning, on_tool_cb, on_todo, on_tool_start, turn_idx,
                                   cancel_event=cancel_event, on_image=on_image)
+                if window:
+                    if step.tool_calls:
+                        window.checkpoint()
+                    if cancel_event is not None and cancel_event.is_set():
+                        self._mark_interrupted()
+                        return ""
                 # max-tokens sticky：触顶即置位（DSH 语义——本 step 及之后的 step
                 # 即使"正常完成"也不得把半截回答降级为完成）
                 if step.finish_reason == "length":
@@ -1724,6 +1741,8 @@ class AgentCore:
                             )
                             self.logger.warning("检测到空回复，已注入空响应纠正提示并重试")
                             continue
+                        if window:
+                            break
                         msg = "未能生成有效回复（连续空响应）。请重试，或切换模型/工具后继续。"
                         on_text(msg)
                         return msg
@@ -1754,7 +1773,7 @@ class AgentCore:
                         continue
                     return step.text
                 # 剩余轮次不足：执行本次工具后强制收尾，不再接受新的工具调用
-                if turn_idx >= self.max_turns - 2:
+                if not window and turn_idx >= self.max_turns - 2:
                     return self._finalize_turn_exhausted(
                         step, turn_idx, on_text, on_tool_cb, on_todo, on_tool_start, on_reasoning, cancel_event,
                     )
@@ -1770,7 +1789,7 @@ class AgentCore:
                     except Exception:  # noqa: BLE001 — 单个 hook 异常不阻断执行
                         self.logger.warning("post-step hook 异常（%s）", hook_name)
 
-                if run_failure and self.debug_retry_enabled:
+                if not window and run_failure and self.debug_retry_enabled:
                     debug_rounds += 1
                     if debug_rounds >= self.max_debug_rounds:
                         self.logger.warning("调试已达上限 %d 轮，停止重试", self.max_debug_rounds)
@@ -1784,6 +1803,11 @@ class AgentCore:
                     )
                     self.logger.info("run 失败，触发调试重试 %d/%d", debug_rounds, self.max_debug_rounds)
                 continue
+            if window:
+                msg = window.pause()
+                self._append_assistant(msg, {})
+                on_text(msg)
+                return msg
             msg = "（已达到最大工具轮数，未得到文本响应）"
             if max_tokens_truncated:
                 msg = "（已达到最大轮数，且回答曾因长度限制截断——内容可能不完整，可发送「继续」补完）"

@@ -1,0 +1,269 @@
+"""Single-project task checkpoints. Conversation contents stay in the session store."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from ..engine.messages import content_text
+from .util import atomic_write_json, now_iso, safe_segment, stable_hash
+
+if TYPE_CHECKING:
+    from .agent import IndustrialAgent
+
+
+COMMANDS = {"/task", "/resume", "/task-status", "/cancel-task"}
+_TERMINAL = {"cancelled", "finished"}
+_DEVICE_ACTIONS = {"camera_capture", "plc_cycle_run", "signal_write", "plc_signal_write", "device_restore"}
+_STATES = {"running": "上次执行中断", "paused": "已暂停", "cancelled": "已取消", "finished": "本轮已结束"}
+
+
+@contextmanager
+def _exclusive(path: Path):
+    """Coordinate CLI and web workers. OS releases the lock on process exit."""
+    with path.open("a+b") as stream:
+        stream.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
+
+
+class ProjectTask:
+    def __init__(self, agent: IndustrialAgent):
+        self.agent = agent
+        self.pid = agent.current_project_id
+        self.uid = agent.user_id
+        self.path = agent.projects.base_dir / "projects" / safe_segment(self.pid, "project_id") / "task.json"
+        self.data = {}
+        self.resuming = False
+        self.limit = agent.max_turns
+        self.pending = None
+        self.last_job_states = {}
+        self.segment_started = False
+
+    def _revision(self):
+        project = self.agent.projects.get(self.pid, owner=self.uid)
+        versions = [(s.id, s.version, s.status) for s in self.agent.solutions.list(self.pid, user_id=self.uid)]
+        return stable_hash([project.spec, project.status, versions])
+
+    def _save(self):
+        self.data["updated_at"] = now_iso()
+        atomic_write_json(self.path, self.data)
+
+    def _load(self):
+        self.agent.projects.get(self.pid, owner=self.uid)
+        if not self.path.exists():
+            return
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        if (not isinstance(data, dict) or data.get("owner") != self.uid or data.get("project_id") != self.pid
+                or data.get("state") not in _STATES or data.get("schema") != 1):
+            raise ValueError("Invalid task checkpoint")
+        if (not isinstance(data.get("rounds"), int) or data["rounds"] < 1
+                or not isinstance(data.get("history_size"), int) or not isinstance(data.get("start"), int)
+                or not 0 <= data["start"] < data["history_size"]
+                or not all(isinstance(data.get(key), str) for key in ("id", "phase", "revision", "history_hash"))
+                or not all(isinstance(data.get(key), list) and all(isinstance(v, str) for v in data[key])
+                           for key in ("jobs", "effects"))):
+            raise ValueError("Invalid task checkpoint")
+        self.data = data
+
+    def snapshot(self):
+        """Public fields only. Other agents may have persisted a running checkpoint."""
+        self._load()
+        if not self.data:
+            return None
+        keys = ("id", "state", "updated_at", "rounds", "limit", "last_success", "last_success_round", "pending")
+        return {k: self.data[k] for k in keys if k in self.data}
+
+    def _jobs(self):
+        statuses = {}
+        for jid in self.data.get("jobs", []):
+            try:
+                job = self.agent.jobs.get(jid, owner=self.uid)
+                statuses[jid] = job.status if job.metadata.get("project_id") == self.pid else "unknown"
+            except KeyError:
+                statuses[jid] = "unknown"
+        return statuses
+
+    def _summary(self):
+        d = self.data
+        if not d:
+            return "当前项目没有任务检查点。"
+        last = f"第 {d['last_success_round']} 轮 {d['last_success']}" if d.get("last_success") else "无"
+        pending = d.get("pending")
+        jobs = "、".join(f"{k} {v}" for k, v in self._jobs().items())
+        return (f"任务 {d['id']}｜{_STATES[d['state']]}｜累计 {d['rounds']} 轮｜最近成功工具 {last}"
+                + (f"｜待核实动作 {pending}" if pending else "")
+                + (f"｜后台任务 {jobs}" if jobs else ""))
+
+    def _resume_error(self):
+        d = self.data
+        if not d or d["state"] in _TERMINAL:
+            return "当前项目没有可恢复的任务。"
+        if d.get("pending"):
+            return "上次动作没有完整回执，禁止重放。请先核实现场和执行记录，再取消旧任务并重新规划。"
+        if d["phase"] != self.agent.phase or not self.agent._tools_enabled:
+            return "当前阶段或工具权限与检查点不一致，未恢复。"
+        if self._revision() != d["revision"]:
+            return "项目需求或方案版本已变化，未恢复。请核对后重新规划。"
+        size = d["history_size"]
+        if (size > len(self.agent.messages) or stable_hash(self.agent.messages[:size]) != d["history_hash"]
+                or self.agent.messages[d["start"]].get("role") != "user"):
+            return "当前会话与检查点不匹配，未恢复。请先加载对应会话。"
+        jobs = self._jobs()
+        self.last_job_states = jobs
+        if any(state != "succeeded" for state in jobs.values()):
+            return "后台任务尚未成功或无法核实，未恢复。请检查 " + "、".join(f"{k} {v}" for k, v in jobs.items())
+        return None
+
+    def prepare(self, command):
+        self._load()
+        if command == "/task-status":
+            return self._summary()
+        if command == "/cancel-task":
+            if not self.data or self.data["state"] in _TERMINAL:
+                return "没有待取消的任务。"
+            self.data["state"] = "cancelled"
+            self._save()
+            return self._summary() + "。后台作业独立运行，未被取消。"
+        self.resuming = command == "/resume"
+        if self.resuming:
+            error = self._resume_error()
+            if error:
+                return error
+        elif self.data and self.data["state"] not in _TERMINAL:
+            return "当前项目有未完成的任务，请先 /resume 或 /cancel-task。"
+        if not self.resuming:
+            self.data = {"schema": 1, "id": "task_" + uuid.uuid4().hex[:12], "owner": self.uid,
+                         "project_id": self.pid, "phase": self.agent.phase, "rounds": 0,
+                         "effects": [], "jobs": [], "start": len(self.agent.messages)}
+        self.data.update(state="running", limit=self.limit)
+        return None
+
+    def begin_round(self):
+        self.data["rounds"] += 1
+        if not self.segment_started:
+            self.checkpoint()
+            self.segment_started = True
+
+    def before_tool(self, name, arguments):
+        if name == "project_open" or arguments.get("project_id") not in (None, "", self.pid):
+            return "工程任务只能操作启动时的项目。"
+        sid = arguments.get("solution_id")
+        if sid:
+            try:
+                if self.agent.solutions.get(sid, user_id=self.uid).project_id != self.pid:
+                    return "工程任务不能操作其他项目的方案。"
+            except (ValueError, KeyError):
+                return "无法验证方案归属。"
+        if self.resuming and name in _DEVICE_ACTIONS:
+            return "恢复时禁止下发设备动作。请核实现场后单独发起新操作。"
+        tool = self.agent.tool_map[name]
+        if tool.readonly and name not in _DEVICE_ACTIONS and not name.startswith("mcp__"):
+            return None
+        signature = stable_hash([name, arguments])
+        if signature in self.data["effects"]:
+            return "该操作已有成功回执，不允许重复执行。"
+        self.pending = signature
+        # Write ahead. A crash before the next complete batch must block replay.
+        self.data["pending"] = name
+        self._save()
+        return None
+
+    def after_tool(self, name, arguments, status, result):
+        if status == "success":
+            if self.pending:
+                self.data["effects"].append(self.pending)
+            try:
+                payload = json.loads(result)
+            except (ValueError, TypeError):
+                payload = None
+            incomplete = isinstance(payload, dict) and (
+                payload.get("ok") is False or payload.get("status") in ("failed", "cancelled", "queued", "running")
+            )
+            if not incomplete:
+                self.data.update(last_success=name, last_success_round=self.data["rounds"])
+            if isinstance(payload, dict) and self.pending:
+                job_id = payload.get("job_id")
+                if isinstance(job_id, str) and job_id not in self.data["jobs"]:
+                    self.data["jobs"].append(job_id)
+        self.pending = None
+
+    def checkpoint(self):
+        self.agent.sessions.autosave(self.pid, self.agent.messages, user_id=self.uid)
+        self.data.update(history_size=len(self.agent.messages), history_hash=stable_hash(self.agent.messages),
+                         revision=self._revision())
+        if not self.pending:
+            self.data.pop("pending", None)
+        self._save()
+
+    def pause(self):
+        self.data["state"] = "paused"
+        return f"已用完本段 {self.limit} 轮预算，任务暂停。用 /task-status 查看进度，/resume 继续。"
+
+    def run(self, message, invoke, options):
+        def reply(text):
+            if options.get("on_stream"):
+                options["on_stream"](text)
+            return text
+
+        command, *tail = message.split(maxsplit=1)
+        args = tail[0] if tail else ""
+        count = re.fullmatch(r"([+-]?\d+)(?:\s+(.+))?", args, re.S)
+        if count and command in {"/task", "/resume"}:
+            if len(count[1]) > 3 or not 1 <= int(count[1]) <= self.agent.max_turns:
+                return reply(f"每段预算须在 1 到 {self.agent.max_turns} 轮之间。")
+            self.limit = int(count[1])
+            args = count[2] or ""
+        if (command == "/task") != bool(args) or options.get("images"):
+            return reply("请用 /task [轮数] 任务描述、/resume [轮数]、/task-status 或 /cancel-task，勿附加图片。")
+        self.agent.projects.get(self.pid, owner=self.uid)
+        with _exclusive(self.path.with_suffix(".lock")) as locked:
+            if not locked:
+                return reply("当前项目任务正在其他会话运行。")
+            try:
+                notice = self.prepare(command)
+            except (KeyError, ValueError, OSError, TypeError):
+                return reply("无法验证项目或任务检查点，未执行任务。")
+            if notice:
+                return reply(notice)
+            a = self.agent
+            a.clear_session_approvals()
+            if self.resuming:
+                goal = content_text(a.messages[self.data["start"]]["content"])
+                args = (f"恢复工程任务 {self.data['id']}。原目标：{goal}\n"
+                        f"已核对后台任务：{self.last_job_states}。依据已有回执继续，禁止重放已完成动作。")
+            a.task_window = self
+            try:
+                answer = invoke(args, **options)
+                cancel = options.get("cancel_event")
+                if cancel is not None and cancel.is_set():
+                    self.data["state"] = "paused"
+                elif self.data["state"] == "running":
+                    if any(s != "succeeded" for s in self._jobs().values()):
+                        self.data["state"] = "paused"
+                        answer += reply("\n后台任务尚未确认成功，已保留检查点。请用 /task-status 查看。")
+                    else:
+                        self.data["state"] = "finished"
+                return answer
+            except Exception:
+                self.data["state"] = "paused"
+                raise
+            finally:
+                a.task_window = None
+                a.clear_session_approvals()
+                if self.segment_started:
+                    self.checkpoint()
