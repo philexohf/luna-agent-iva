@@ -111,6 +111,7 @@ class SearchService:
         self._last_external_check = 0.0
         self._lock = threading.RLock()
         self._state = "stopped"
+        self._failure_code = ""
         self._detail = ""
         self._proc: Any = None
         self._reader: threading.Thread | None = None
@@ -169,6 +170,17 @@ class SearchService:
                 return "failed"
             return self._state
 
+    def diagnostic_snapshot(self) -> dict[str, Any]:
+        """Local preflight and last failure, never logs, credentials or a network probe."""
+        with self._lock:
+            state = self.observed_state()
+            code = "process_exited" if state != self._state else self._failure_code
+        result = {"supervisor_state": state, "failure_code": code}
+        if state != "external":
+            result["script_present"] = Path(self._script).is_file()
+            result["key_preflight"] = tavily_key_available(self._key_file)[0]
+        return result
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             generation = self._generation
@@ -176,7 +188,7 @@ class SearchService:
             if self._state == "running" and proc is not None and proc.poll() is not None:
                 self._proc = None
                 release_process_handle(proc)
-                self._set("failed", self._exit_detail())
+                self._set("failed", self._exit_detail(), code="process_exited")
             check = self._state == "external" and self._external_check_due()
         if check and self._probe() != "ok":
             with self._lock:
@@ -191,9 +203,10 @@ class SearchService:
 
     # ---------- 内部实现 ----------
 
-    def _set(self, state: str, detail: str = "") -> None:
+    def _set(self, state: str, detail: str = "", *, code: str = "") -> None:
         with self._lock:
             self._state = state
+            self._failure_code = code
             self._detail = detail
 
     def _current(self, generation: int) -> bool:
@@ -254,7 +267,7 @@ class SearchService:
                 if self._generation != generation:
                     return
                 if found == "occupied":
-                    self._set("failed", "端口 8765 被其他程序占用，无法启动搜索服务")
+                    self._set("failed", "端口 8765 被其他程序占用，无法启动搜索服务", code="port_occupied")
                     return
                 if found == "ok":
                     self._set("external", "搜索服务已由外部启动")
@@ -268,7 +281,8 @@ class SearchService:
                 if self._generation != generation:
                     return
                 if not key_ok or not Path(self._script).is_file():
-                    self._set("failed", key_detail or "缺少 luna-search-mcp/server.py")
+                    self._set("failed", key_detail or "缺少 luna-search-mcp/server.py",
+                              code="key_preflight_failed" if not key_ok else "script_missing")
                     return
             # 3) 拉起子进程并等待 MCP initialize 就绪
             proc = self._spawn([sys.executable, str(self._script)], PROJECT_ROOT)
@@ -298,7 +312,7 @@ class SearchService:
                         release_process_handle(proc)
                         with self._lock:
                             if self._generation == generation:
-                                self._set("failed", self._exit_detail())
+                                self._set("failed", self._exit_detail(), code="process_exited")
                     return
                 if self._probe() == "ok":
                     with self._lock:
@@ -312,14 +326,14 @@ class SearchService:
                 if self._generation != generation or self._proc is not proc:
                     return
                 self._proc = None
-                self._set("failed", "搜索服务启动超时")
+                self._set("failed", "搜索服务启动超时", code="startup_timeout")
             self._terminate(proc)
         except Exception as exc:  # noqa: BLE001 - 任何失败只记录状态，不影响主服务
             with self._lock:
                 if self._generation != generation:
                     return
                 owned_proc, self._proc = self._proc, None
-                self._set("failed", f"{type(exc).__name__}: {exc}")
+                self._set("failed", f"{type(exc).__name__}: {exc}", code="startup_exception")
             if owned_proc is not None:
                 self._terminate(owned_proc)
 

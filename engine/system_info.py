@@ -4,9 +4,20 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Callable, Mapping
+from typing import Callable, Iterable, Mapping
 
 from .tools import ApprovalTier, CostHint, CostTier, Tool
+
+
+def read_sections(sections: Mapping[str, Callable[[], object]], names: Iterable[str] | None = None) -> dict:
+    """Collect independent observations without forwarding raw provider exceptions."""
+    result = {"observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    for name in sections if names is None else names:
+        try:
+            result[name] = sections[name]()
+        except Exception:
+            result[name] = {"state": "unknown", "reason": "读取失败"}
+    return result
 
 
 def system_tools(overview: Callable[[], str], sections: Mapping[str, Callable[[], object]]) -> list[Tool]:
@@ -21,14 +32,7 @@ def system_tools(overview: Callable[[], str], sections: Mapping[str, Callable[[]
         section = args.get("section", "all")
         if not isinstance(section, str) or (section != "all" and section not in sections):
             return json.dumps({"error": "未知状态分区", "sections": list(sections)}, ensure_ascii=False)
-        result = {"observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-        for name, read in sections.items():
-            if section not in ("all", name):
-                continue
-            try:
-                result[name] = read()
-            except Exception:
-                result[name] = {"state": "unknown", "reason": "读取失败"}
+        result = read_sections(sections, None if section == "all" else [section])
         return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
 
     free = CostHint(CostTier.FREE, note="只读本地信息")

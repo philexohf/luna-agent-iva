@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable
 
 from ..engine.system_info import system_tools
 from ..engine.tools import Tool
+from .system_diagnosis import diagnosis_tool
 
 if TYPE_CHECKING:
     from .agent import IndustrialAgent
@@ -70,10 +71,11 @@ def industrial_system_tools(agent: IndustrialAgent, overview: Callable[[], str])
             result["active_jobs"] = [{"id": j.id, "kind": j.kind, "status": j.status} for j in jobs]
         return result
 
-    return system_tools(overview, {
+    sections = {
         "model": model, "tools": tools, "skills": skills, "mcp": mcp,
         "search": lambda: {"supervisor_state": agent.search_state() if agent.search_state else "unknown"},
         "cameras": lambda: _devices(agent.acquisition.list_cameras(passive=True)),
         "plcs": lambda: _devices(agent.trigger.list_plcs(passive=True)),
         "vision": vision, "project": project, "tasks": tasks,
-    })
+    }
+    return [*system_tools(overview, sections), diagnosis_tool(agent, sections)]

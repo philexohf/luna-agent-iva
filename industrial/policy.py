@@ -13,6 +13,7 @@ RISK_DELIVERABLE = "deliverable"
 
 _RISK_MATRIX: dict[str, dict[str, Any]] = {
     "system_overview": {"level": RISK_READ, "confirm": False, "why": "读取系统架构说明"},
+    "system_diagnose": {"level": RISK_READ, "confirm": False, "why": "只读本地故障分析"},
     "system_status": {"level": RISK_READ, "confirm": False, "why": "读取本地运行状态摘要"},
     "project_list": {"level": RISK_READ, "confirm": False, "why": "只读项目列表"},
     "project_create": {"level": RISK_PARAM, "confirm": True, "why": "创建项目"},

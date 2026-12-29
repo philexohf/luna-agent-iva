@@ -339,6 +339,7 @@ def build_app(
 
     search_service = SearchService(on_ready=_refresh_search_mcp)
     agent.search_state = lambda: _search_service().observed_state()
+    agent.search_diagnostics = lambda: _search_service().diagnostic_snapshot()
     agents: dict[str, Any] = {agent.user_id: agent}
 
     def _uid(request: Request) -> str:
@@ -412,6 +413,7 @@ def build_app(
             deployment_service=agent.deployment,
         )
         session.agent.search_state = agent.search_state
+        session.agent.search_diagnostics = agent.search_diagnostics
         agents[uid] = session.agent
         return session.agent
 

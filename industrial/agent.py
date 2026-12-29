@@ -128,6 +128,7 @@ class IndustrialAgent(AgentCore):
         self.sessions = session_store or SessionStore(self.projects)
         self.mcp = mcp_manager or MCPManager(self.base_dir / "mcp" / "servers.json")
         self.search_state: Callable[[], str] | None = None
+        self.search_diagnostics: Callable[[], dict[str, Any]] | None = None
         self.vision_registry = vision_registry or VisionModelRegistry(self.base_dir)
         self.vision = vision_runner or VisionRunner(self.projects, self.runs, self.vision_registry)
         self.jobs = job_manager or JobManager(max_workers=2, state_dir=self.base_dir / "jobs")

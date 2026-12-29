@@ -457,12 +457,16 @@ class MCPManager:
         allowed = set(server.allow)
         return [t for t in tools if t["name"] in allowed]
 
+    @staticmethod
+    def local_tool_name(server: MCPServer, remote_name: str) -> str:
+        key = _TOOL_NAME_RE.sub("_", server.name).strip("_") or server.id
+        return f"mcp__{key}__{_TOOL_NAME_RE.sub('_', remote_name)}"
+
     def to_tools(self) -> list[Tool]:
         result: list[Tool] = []
         for server in self._load_servers():
             if not server.enabled:
                 continue
-            server_key = _TOOL_NAME_RE.sub("_", server.name).strip("_") or server.id
             tools = self._tools_cache.get(server.id)
             if tools is None and LocalSearchClient.matches(server) and self.is_available(server.id):
                 tools = self._tools_cache.get(server.id)
@@ -470,7 +474,7 @@ class MCPManager:
                 continue
             for spec in self.allowed_tool_names(server, tools):
                 remote_name = spec["name"]
-                local_name = f"mcp__{server_key}__{_TOOL_NAME_RE.sub('_', remote_name)}"
+                local_name = self.local_tool_name(server, remote_name)
                 params = _convert_schema(spec.get("inputSchema") or {})
                 annotations = spec.get("annotations") or {}
                 readonly = bool(annotations.get("readOnlyHint"))

@@ -72,6 +72,7 @@ def test_external_instance_is_neither_spawned_nor_stopped(tmp_path):
     svc.auto_start()
     svc.wait(3)
     assert svc.status() == {"state": "external", "detail": "搜索服务已由外部启动", "pid": None}
+    assert svc.diagnostic_snapshot() == {"supervisor_state": "external", "failure_code": ""}
     assert ready == [True]  # 外部实例就绪也要刷新 MCP 工具列表
     svc.stop()
     assert svc.status()["state"] == "external"
@@ -175,6 +176,7 @@ def test_startup_timeout_terminates_process(tmp_path):
     svc.wait(3)
     status = svc.status()
     assert status["state"] == "failed" and "超时" in status["detail"]
+    assert svc.diagnostic_snapshot()["failure_code"] == "startup_timeout"
     assert proc.terminated
 
 
@@ -191,6 +193,9 @@ def test_process_exit_during_startup_reports_output(tmp_path):
     status = svc.status()
     assert status["state"] == "failed"
     assert "boom: missing token" in status["detail"]
+    snapshot = svc.diagnostic_snapshot()
+    assert snapshot["failure_code"] == "process_exited"
+    assert "boom" not in str(snapshot)
 
 
 def test_stop_during_spawn_terminates_new_process(tmp_path):
