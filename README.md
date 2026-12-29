@@ -2,15 +2,17 @@
 
 # Luna Agent IVA · 露娜工业智能体
 
-面向工业视觉检测的对话式工作台。你可以和露娜一起定义缺陷、设计检测方案、接入相机和 PLC，再用同一批样本验证改动是否减少了误检和漏检。
+面向工业视觉检测的对话式工作台。和露娜一起梳理检测需求、设计检测方案、接入相机与 PLC，再用同一批样本验证每一次改动是否真的减少了误检和漏检。
 
 **v0.1.0** · Python 3.10+ · React 18 · [Apache-2.0](LICENSE)
 
-[快速开始](#快速开始) · [模拟检测](#跑通第一次模拟检测) · [工作台](#用工作台调试方案) · [设备接入](#接入模型与设备) · [开发与测试](#开发与测试)
+[快速开始](#快速开始) · [模拟检测](#跑通第一次模拟检测) · [工作台](#用工作台调试方案) · [设备接入](#接入模型与设备) · [命令行与 API](#命令行与-api) · [数据与权限](#数据与权限) · [开发与测试](#开发与测试)
 
 ## 从一张误判图开始
 
-> 这张端子图被判成 NG，但质检员确认是反光。帮我对比上一版，看看调高阈值会不会漏掉划痕。
+> 现在有一张端子图被判成 NG，质检员确认是反光。帮我对比上一版，看看调高阈值会不会漏掉划痕。
+
+围绕这次误判，要依次回答四个问题：
 
 | 要解决的问题 | 在 IVA 中怎么做 |
 | --- | --- |
@@ -19,7 +21,7 @@
 | 新阈值是否更好？ | 保存候选版本，在相同样本和标注上复测，同时比较误检、漏检和匹配数量。 |
 | 哪个版本可以交付？ | 关联方案版本与验证记录，预检目标环境、生成离线包，在目标机自检并记录验收结果。 |
 
-大模型负责理解需求、调用工具和解释结果。视觉模型执行检测，结果写入 `RunRecord`。对话中的目视判断、模拟试跑和现场验收各有不同的证据要求。
+大模型负责理解需求、调用工具和解释结果，视觉模型执行检测并将结果写入 `RunRecord`。对话中的目视判断、模拟试跑和现场验收所需的证据各不相同，不能相互替代。
 
 ## 快速开始
 
@@ -69,7 +71,7 @@ python industrial_server.py --host 127.0.0.1 --port 8000 --data-dir data
 | `LUNA_EDGE_WORKERS` | 每个工作台进程共享的本地并发数，默认 2，可设 1 至 16。前台对话优先排队。 |
 | `LUNA_EDGE_TIMEOUT` | 本地请求超时秒数，默认 90，最大 600。取消在排队和流式读取间检查，阻塞读取需等待响应或超时。 |
 
-混合模式下主模型可申请调用 `parallel_review`。经确认后，本地模型分别处理 1 至 8 条文本任务，按顺序返回结果。子任务没有独立的文件访问或工具权限。可在 `GET /api/edge/metrics` 查看当前用户最近的请求耗时和状态，不含对话正文。
+配置本地模型后，对话模型可申请调用 `parallel_review`（`hybrid` 模式由主模型调用，`local` 模式需同时设置 `LUNA_EDGE_TOOLS=1`）。经确认后，本地模型分别处理 1 至 8 条文本任务（每条最多 4096 字符），按顺序返回结果。子任务没有独立的文件访问或工具权限。可在 `GET /api/edge/metrics` 查看当前用户最近的请求耗时和状态，不含对话正文。
 
 本地请求失败时不会转发给其他模型。混合模式的主模型可以看到输入、摘要和子任务结果，处理敏感数据时应核对主模型所在位置。本地模式只约束模型调用，其他工具和网络连接需分别管理。请使用可信的本地服务，客户端使用独立占位凭据，禁用环境代理和 HTTP 重定向。
 
@@ -103,9 +105,9 @@ with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False)
 
 在工作台「设置」中配置对话模型、Base URL 和 API Key。也可以通过环境变量（如 `DEEPSEEK_API_KEY`）或项目根目录的 `api_key.json`（如 `{"deepseek": "your-api-key"}`）提供密钥。
 
-预设包括 DeepSeek、Kimi、通义千问、智谱 GLM、MiniMax、OpenAI、火山方舟和本地 Ollama。对话看图需要模型本身支持图片输入。图片与附件合计单次最多 8 个，单个不超过 20 MB。
+预设包括 DeepSeek、Kimi、通义千问、智谱 GLM、MiniMax、OpenAI、火山方舟和本地 Ollama。对话看图需要模型本身支持图片输入。在工作台输入栏中，图片与附件统一计数，合计单次最多 8 个，单个不超过 20 MB。
 
-输入栏 `+` 用于选择图片：选图即上传为项目附件（单张不超过 20 MB，与附件合计单次最多 8 个），发送时以 `attachments` 引用随消息交给模型识别，会话历史只保存图片引用、不存 base64；回形针按钮用于上传 PDF、Word、CSV、TXT、Markdown 等文档和图片附件（单个不超过 20 MB），文本类附件上传后自动抽取文本并注入对话，完整内容可由 `read_upload` 读取。已上传附件可在右侧工作台「附件」中查看、下载、删除，或点「引用到对话」加入输入栏随下一条消息发送。需要画流程图/图表时优先使用沙箱工具 `render_plot`，成果保存到项目 `drawings/`；精确计算和数值验算可用 `math_calc`、`run_python_code`。
+输入栏 `+` 用于选择图片：选图即上传为项目附件（单张不超过 20 MB，与附件合计单次最多 8 个），发送时以 `attachments` 引用随消息交给模型识别，会话历史只保存图片引用、不存 base64；回形针按钮用于上传 PDF、Word、CSV、TXT、Markdown 等文档和图片附件（单个不超过 20 MB），文本类附件上传后自动抽取文本并注入对话，完整内容可由 `read_upload` 读取。已上传附件可在右侧工作台「附件」中查看、下载、删除，或点「引用到对话」加入输入栏随下一条消息发送。需要画流程图/图表时优先使用沙箱工具 `render_plot`，成果保存到项目工作区 `drawings/`；精确计算和数值验算可用 `math_calc`、`run_python_code`。
 
 ### 附件、绘图与计算工具
 
@@ -114,7 +116,7 @@ with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False)
 | 输入栏 `+` 按钮 | 选择图片并直接发送给模型识别 | 选图即上传为项目附件（每张不超过 20 MB，与附件合计最多 8 个），随消息引用发送，输入栏显示缩略图 |
 | 输入栏回形针按钮 | 上传 PDF / Word / CSV / TXT / Markdown 文档和图片附件 | 单个不超过 20 MB，单次最多 8 个，自动抽取文本并注入对话；右侧工作台「附件」可统一查看、引用到对话 |
 | `read_upload` | 读取已上传附件的完整文本 | 对话中的 `[附件 xxx]` 标记提供 `file_id` |
-| `render_plot` | 生成流程图、架构图、示意图和图表 | matplotlib/cv2 沙箱执行，结果保存到项目 `workspace/drawings/` 并返回图片链接 |
+| `render_plot` | 生成流程图、架构图、示意图和图表 | matplotlib/cv2 沙箱执行，结果保存到项目工作区 `drawings/` 并返回图片链接 |
 | `read_project_file` | 读取工作区文本、PDF、Word `.docx` | 自动抽取 PDF/Word 文本，最长返回 50,000 字符；拒绝凭据与数据库文件 |
 | `math_calc` / `run_python_code` | sympy 符号计算与 Python 数值验算 | AST 沙箱执行，禁止文件读写、网络、子进程和动态执行 |
 
@@ -167,7 +169,7 @@ with httpx.Client(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False)
 | --- | --- |
 | `LUNA_TRAIN_DEVICE` | 默认 `auto`，有 CUDA 时优先使用，否则用 CPU。也可指定 `cpu`、`cuda` 或 `cuda:0` 等设备。 |
 | `LUNA_CHECKPOINT_DIR` | 直接存放预训练权重的目录。未设置时使用 Torch Hub 的 `checkpoints` 子目录。MobileNet 需要 `mobilenet_v3_large-8738ca79.pth`，训练不会自动下载。 |
-| `YOLO_CONFIG_DIR` | 如需指定 Ultralytics 配置位置，可设置为可写目录，默认由 Ultralytics 管理。 |
+| `YOLO_CONFIG_DIR` | 由 Ultralytics 读取；如需指定其配置位置，可设置为可写目录，默认由 Ultralytics 管理。 |
 | `LUNA_TEST_YOLO_WEIGHTS` | 仅集成测试使用，指向可信的 YOLO 检测权重。可用 `LUNA_TEST_YOLO_SHA256` 指定校验值。未提供权重时跳过相关测试。 |
 
 环境变量需在启动进程前设置。[双人标注实验指南](scripts/README.md) 提供合成数据、ZIP 格式和独立验证命令。工作台使用下方的 JSON 清单，无需实验配置。
@@ -365,13 +367,15 @@ python cli.py chat --data-dir data --project-id PROJECT_ID --message "评估需�
 | 反馈与回归 | `/api/projects/{pid}/feedback`、`/api/projects/{pid}/regression`、`/api/runs/{run_id}/regression-eval` |
 | 诊断与交付 | `/api/projects/{pid}/diagnostics`、`/api/projects/{pid}/deployments` |
 
+直接调用 `POST /api/chat` 时，内联 `images`（data URL，每条不超过约 6 MB）与 `attachments`（附件 ID）各最多 8 个，且图片与图片附件合计最多 8 张；非图片附件单独计数。
+
 ## 数据与权限
 
 以下路径相对于 `--data-dir`，默认是 `data/`。
 
 | 路径 | 内容 |
 | --- | --- |
-| `projects/<pid>/` | 项目配置、记忆、工作区（`captures/` 采集图片、`drawings/` 绘图产物、`downloads/` 联网下载文件）、上传附件（`uploads/`）、会话、方案、运行记录、检测周期和追踪记录 |
+| `projects/<pid>/` | 项目配置、记忆、工作区 `workspace/`（`captures/` 采集图片、`drawings/` 绘图产物；`downloads/` 为约定目录，用于存放联网下载文件）、上传附件（`uploads/`）、会话、方案、运行记录、检测周期、追踪记录和训练数据（`training/`） |
 | `projects/<pid>/samples/` | 样本元数据与按 SHA-256 去重的原图 |
 | `projects/<pid>/evaluations/` | 按运行保存的评估快照 |
 | `devices/cameras.json`、`devices/plcs.json` | 相机与 PLC 配置 |
