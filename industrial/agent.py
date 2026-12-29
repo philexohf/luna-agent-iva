@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any, Callable
 
 from ..engine.agent import AgentCore
+from ..engine.discovery import ToolDiscovery
 from ..engine.jobs import JobManager
 from ..engine.orchestration import load_chain_yaml
 from ..engine.state import AgentState, TaskStateMachine
@@ -26,6 +28,7 @@ from .session import SessionStore
 from .skills import SkillStore
 from .solution import SolutionStore
 from .tools import make_tools
+from .tool_groups import GROUPS
 from .system_info import industrial_system_tools
 from .util import stable_hash
 from .vision.models import VisionModelRegistry
@@ -117,6 +120,7 @@ class IndustrialAgent(AgentCore):
         compression_enabled: bool = True,
         compression_keep_recent: int = 6,
         tools_enabled: bool = True,
+        dynamic_tools: bool | None = None,
         log_enabled: bool = False,
         **core_kwargs: Any,
     ):
@@ -188,6 +192,10 @@ class IndustrialAgent(AgentCore):
             log_enabled=log_enabled,
             **core_kwargs,
         )
+        if dynamic_tools is None:
+            dynamic_tools = os.getenv("LUNA_DYNAMIC_TOOLS", "1") != "0"
+        if dynamic_tools and tools_enabled:
+            self.discovery = ToolDiscovery(GROUPS, lambda: {t.name for t in self.tools})
         self.approval_callback = self._confirm_with_risk
         self._ask_callback = ask_callback
         self.state_machine = TaskStateMachine(self._phase_to_state())
@@ -233,6 +241,10 @@ class IndustrialAgent(AgentCore):
             delegate=getattr(self.llm, "delegate", None),
             review_llm=self.llm,
         )
+        if self.discovery:
+            # IVA uses project memory. The optional generic memory store is not mounted.
+            tools = [t for t in tools if t.name not in {"memory_search", "memory_save"}]
+            tools.append(self.discovery.tool())
         return tools + industrial_system_tools(self, lambda: _prompt_section("system_overview.md"))
 
     def _approval_scope_key(self, name: str, args: dict[str, Any]) -> str | None:
@@ -371,6 +383,9 @@ class IndustrialAgent(AgentCore):
             "",
             "## 当前项目",
         ]
+        if self.discovery:
+            parts.insert(-1, "自由对话按任务加载工具。需要的工具未列出时先调用 discover_tools，传工具名或关键词，留空可查目录。"
+                             "读取返回结果后再调用新工具，不能同批调用。加载不代表授权或在线。固定流程以环节白名单为准。")
         if self.current_project_id:
             try:
                 project = self.projects.get(self.current_project_id, owner=self.user_id)

@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .audit import AuditLogger
+from .discovery import ToolDiscovery
 from .events import Event, EventBus, EventType
 from .logging_setup import setup_logger
 from .messages import (
@@ -241,6 +242,8 @@ class AgentCore:
 
         self.todo_list = TodoList()
         self._tools_enabled = bool(tools_enabled)
+        self.discovery: ToolDiscovery | None = None
+        self._advertised: frozenset[str] | None = None
 
         self._chain: ChainRuntime | None = None  # 流程编排运行时（声明式流程表）
         self._chain_text_parts: list[str] = []
@@ -307,8 +310,20 @@ class AgentCore:
         scope = self._chain.current_tools() if self._chain is not None else None
         return registered if scope is None else [t for t in registered if t.name in scope]
 
+    def _include_user_tools(self, text: str) -> None:
+        if self.discovery and self._tools_enabled and not (self._chain and self._chain.active):
+            self.discovery.include(text)
+
+    def _request_tools(self) -> list:
+        tools = self.tools
+        if self.discovery and not (self._chain and self._chain.active):
+            tools = [t for t in tools if t.name in self.discovery.selected or t.name == "discover_tools"]
+        return tools
+
     def _reset_session_runtime(self) -> None:
         """Clear session-local state while retaining registered services and hooks."""
+        if self.discovery:
+            self.discovery.selected.clear()
         self.todo_list.update([])
         self._tool_call_history.clear()
         self.reset_loop_signal()
@@ -456,6 +471,7 @@ class AgentCore:
         for msg in pending:
             self.messages.append({"role": "user", "content": msg})
             text = content_text(msg)
+            self._include_user_tools(text)
             self._trace_event("user_msg", text[:200], {"length": len(text), "steered": True})
             self.logger.info("Steer 消息已并入历史（采样边界）")
 
@@ -689,7 +705,10 @@ class AgentCore:
         self._repair_messages()
         outbound = self._repair_list(list(self._outbound_messages()))
         messages = [{"role": "system", "content": self.system_prompt}, *outbound]
-        tools = ([t.schema() for t in self.tools] or None) if allow_tools and self._tools_enabled else None
+        exposed = self._request_tools() if allow_tools and self._tools_enabled else []
+        # Freeze this request: discovery cannot authorize a sibling call in the same batch.
+        self._advertised = frozenset(t.name for t in exposed)
+        tools = [t.schema() for t in exposed] or None
         options = {"stop": cancel_event} if getattr(self.llm, "mode", None) == "local" else {}
         response = self.llm.chat_stream(messages, tools=tools, **options)
         tool_calls: dict[int, dict[str, Any]] = {}
@@ -928,6 +947,10 @@ class AgentCore:
         allowed = {t.name for t in self.tools}
         if not self._tools_enabled:
             return "安全拒绝: 当前会话已禁用工具。"
+        if name in allowed and self._advertised is not None and name not in self._advertised:
+            if "discover_tools" in self._advertised:
+                return f"安全拒绝: {name} 未在本轮声明，请先用 discover_tools 加载，下一轮再调用。"
+            return "安全拒绝: 本轮未声明该工具。"
         if name not in allowed:
             if self._chain is not None and self._chain.active:
                 cur = self._chain.current()
@@ -1437,12 +1460,17 @@ class AgentCore:
         debug_rounds = 0
         had_chain = self._chain is not None and self._chain.active
         try:
+            if self.discovery and self._tools_enabled and not had_chain:
+                self.discovery.begin(user_message, self.messages[:-1])
             result = self._chat_loop(
                 on_text, debug_rounds=debug_rounds, turn_start=0,
                 on_tool=on_tool_cb, on_todo=on_todo, on_tool_start=on_tool_start, cancel_event=cancel_event,
                 on_reasoning=on_reasoning, on_image=on_image, on_chain=on_chain,
             )
         finally:
+            self._advertised = None
+            if self.discovery:
+                self.discovery.selected.clear()
             # 无论正常结束还是取消/异常，都落盘当前进度——重启后能接着聊
             self._persist_turn()
         self._on_turn_end()

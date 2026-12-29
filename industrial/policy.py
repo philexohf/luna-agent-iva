@@ -12,6 +12,7 @@ RISK_EXTERNAL = "external"
 RISK_DELIVERABLE = "deliverable"
 
 _RISK_MATRIX: dict[str, dict[str, Any]] = {
+    "discover_tools": {"level": RISK_READ, "confirm": False, "why": "仅查询和选择当前阶段可见的工具"},
     "system_overview": {"level": RISK_READ, "confirm": False, "why": "读取系统架构说明"},
     "system_diagnose": {"level": RISK_READ, "confirm": False, "why": "只读本地故障分析"},
     "system_status": {"level": RISK_READ, "confirm": False, "why": "读取本地运行状态摘要"},
