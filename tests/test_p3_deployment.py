@@ -200,7 +200,9 @@ def test_gate_compares_versions_and_rechecks_labels(tmp_path):
         assert (ws.parent / "evaluations" / row["run_id"] / (row["evaluation_id"] + ".json")).is_file()
     dep = package["deployment_id"]
     assert ag.deployment.accept(dep, expected_display="OK")["status"] == "accepted"
+    # Keep both classes within the configured limits so only the changed evidence blocks acceptance.
     ag.feedback.add_regression(p.id, sample="ng.png", expected_verdict="OK")
+    ag.feedback.add_regression(p.id, sample="ok.png", expected_verdict="NG")
     assert ag.deployment.check(p.id, solution_id=sol.id)["quality_gate"]["status"] == "pass"
     result = ag.deployment.accept(dep, expected_display="OK")
     assert result["status"] == "acceptance_failed"
@@ -237,6 +239,61 @@ def test_gate_blocks_missing_stale_and_corrupt_evidence(tmp_path):
     (ws.parent / "regression.json").write_text("broken")
     with pytest.raises(ValueError, match="回归集损坏"):
         ag.deployment.package(p.id, solution_id=sol.id)
+
+
+@pytest.mark.parametrize("name", ["ok", "ng"])
+def test_single_class_cannot_pass_release_gate(tmp_path, name):
+    ag, p, sol, _, _ = _setup(tmp_path)
+    ag.feedback.add_regression(p.id, sample=name + ".png", expected_verdict=name.upper())
+    ag.solutions.apply(sol.id, {"quality_gate": {}})
+    _run_version(ag, p.id, sol.id)
+    gate = ag.deployment.check(p.id, solution_id=sol.id)["quality_gate"]
+    assert gate["status"] == "fail" and "证据不足" in gate["detail"]
+    assert gate["candidate"]["fp"] == gate["candidate"]["fn"] == 0
+    with pytest.raises(ValueError, match="证据不足"):
+        ag.deployment.package(p.id, solution_id=sol.id)
+
+
+def test_same_image_cannot_represent_both_classes(tmp_path):
+    ag, p, sol, _, ws = _setup(tmp_path)
+    (ws / "ng.png").write_bytes((ws / "ok.png").read_bytes())
+    _regression(ag, p.id)
+    _run_version(ag, p.id, sol.id)
+    with pytest.raises(ValueError, match="冲突标注"):
+        ag.deployment.package(p.id, solution_id=sol.id)
+
+
+def test_partial_trial_does_not_replace_complete_evidence(tmp_path):
+    ag, p, sol, rid, _ = _setup(tmp_path)
+    _regression(ag, p.id)
+    ag.vision.run(project_id=p.id, solution_id=sol.id, model_id="builtin-anomaly-v1", images=["ok.png"])
+    check = ag.deployment.check(p.id, solution_id=sol.id)
+    assert check["quality_gate"]["candidate"]["run_id"] == rid
+    package = ag.deployment.package(p.id, solution_id=sol.id)
+    assert package["quality_gate"] == check["quality_gate"]
+    assert package["quality_gate"]["status"] == "pass"
+    with pytest.raises(ValueError, match="完整回归集"):
+        ag.deployment.package(p.id, solution_id=sol.id, images=["ok.png"])
+
+
+def test_reverification_requires_fresh_acceptance(tmp_path):
+    ag, p, sol, _, _ = _setup(tmp_path)
+    _regression(ag, p.id)
+    dep = ag.deployment.package(p.id, solution_id=sol.id)["deployment_id"]
+    first = ag.deployment.accept(dep, expected_display="OK")
+    assert first["status"] == "accepted"
+    assert first["acceptance"]["verification_id"] == first["verification"]["id"]
+    failed = ag.deployment.verify(dep, workspace=str(tmp_path))
+    assert failed["status"] == "verification_failed"
+    assert failed["acceptance"] is None
+    assert failed["acceptance_history"][0]["acceptance"] == first["acceptance"]
+    second = ag.deployment.accept(dep, expected_display="OK")
+    assert second["status"] == "accepted"
+    assert second["acceptance"]["verification_id"] != first["verification"]["id"]
+    ag.deployment.verify(dep)
+    fresh = ag.deployment.get(dep)
+    assert fresh["status"] == "verified" and fresh["acceptance"] is None
+    assert fresh["acceptance_history"][-1]["acceptance"] == second["acceptance"]
 
 
 def test_gate_requires_configured_evidence(tmp_path):

@@ -6,16 +6,33 @@ from .vision.runner import verified_run
 
 
 def quality_gate(service, pid, version, candidate, uid, *, persist=False, acceptance=None):
+    # Review and acceptance must keep the caller's pinned run, even if it is missing.
+    return _assess(service, pid, version, uid, candidate=candidate, persist=persist, acceptance=acceptance)[1]
+
+
+def deployment_evidence(service, pid, version, uid, *, images=None, persist=False):
+    """Select and score against the same regression manifest."""
+    return _assess(service, pid, version, uid, select=True, images=images, persist=persist)
+
+
+def _assess(service, pid, version, uid, *, candidate=None, select=False, images=None,
+            persist=False, acceptance=None):
     report = {"status": "fail", "detail": "", "candidate": None, "baseline": None}
     try:
-        _compare(service, pid, version, candidate, uid, persist, acceptance, report)
+        entries = FeedbackStore(service.projects, service.runs).list_regression(pid, user_id=uid)
+        if any(not isinstance(row.get("sample"), str) or not row["sample"].strip() for row in entries):
+            raise ValueError("回归样本路径无效")
+        if select:
+            required = {sample_path(row["sample"]) for row in entries}
+            candidate = verified_run(service.runs, service.registry, pid, version, uid,
+                                     images=images, required_files=required)
+        _compare(service, pid, version, candidate, uid, persist, acceptance, report, entries)
     except (KeyError, TypeError, ValueError, OSError) as exc:
         report["detail"] = f"质量门禁未通过：{exc}"
-    return report
+    return candidate, report
 
 
-def _compare(service, pid, version, candidate, uid, persist, acceptance, report):
-    entries = FeedbackStore(service.projects, service.runs).list_regression(pid, user_id=uid)
+def _compare(service, pid, version, candidate, uid, persist, acceptance, report, entries):
     spec = version.spec
     if not entries:
         if "quality_gate" in spec:
@@ -32,15 +49,15 @@ def _compare(service, pid, version, candidate, uid, persist, acceptance, report)
     if type(base) is not int or not (1 <= base < version.version or (version.version == 1 and base == 0)):
         raise ValueError("基线必须是当前方案更早的版本")
     report["limits"] = limits
-    labels, bindings = {}, {}
+    labels, bindings, unique = {}, {}, {}
     for row in entries:
-        if not isinstance(row.get("sample"), str) or not row["sample"].strip():
-            raise ValueError("回归样本路径无效")
         key = sample_path(row["sample"])
         if key in labels or not row.get("sha256"):
             raise ValueError(f"回归样本重复或缺少哈希，请核实后重新加入：{key}")
         labels[key] = norm_verdict(row["expected_verdict"])
         bindings[key] = row["sha256"]
+        if unique.setdefault(bindings[key], labels[key]) != labels[key]:
+            raise ValueError("相同图片存在冲突标注，请核实 OK 和 NG 标签")
     report["size"] = len(labels)
     snapshots = []
 
@@ -65,6 +82,8 @@ def _compare(service, pid, version, candidate, uid, persist, acceptance, report)
     errors = score("candidate", version.version, candidate)
     current = report["candidate"]
     reasons = []
+    if len(set(unique.values())) < 2:
+        reasons.append("回归证据不足，请同时提供内容不同的 OK 和 NG 样本")
     for key, name in (("fp", "误检"), ("fn", "漏检")):
         if current[key] > limits["max_" + key]:
             reasons.append(f"{name} {current[key]} 超过上限 {limits['max_' + key]}")

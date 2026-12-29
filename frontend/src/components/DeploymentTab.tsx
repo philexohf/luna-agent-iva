@@ -234,7 +234,8 @@ export function DeploymentTab({ projectId, refreshTick, onRefresh, onUnauthorize
         {deployments.map((d) => {
           const id = String(d.deployment_id || '')
           const ver = d.verification as { ok?: boolean } | null
-          const acc = d.acceptance as { status?: string } | null
+          const acc = d.status === 'accepted' || d.status === 'acceptance_failed'
+            ? d.acceptance as { status?: string } | null : null
           return (
             <div key={id} className="sol-item" style={{ cursor: 'default', alignItems: 'flex-start' }}>
               <div style={{ flex: 1, minWidth: 0 }}>
@@ -242,6 +243,7 @@ export function DeploymentTab({ projectId, refreshTick, onRefresh, onUnauthorize
                   <span className="mono" style={{ fontSize: 11 }}>{id}</span>{' '}
                   <Tag color={d.status === 'accepted' ? 'green' : d.status === 'packaged' ? 'blue' : 'orange'}>{String(d.status || '')}</Tag>
                   {acc?.status && <Tag color={acc.status === 'passed' ? 'green' : 'red'}>验收 {acc.status}</Tag>}
+                  {d.status === 'verified' && <Tag>待验收</Tag>}
                 </div>
                 <div className="muted" style={{ fontSize: 11 }}>
                   方案 {String(d.solution_name || '')} v{String(d.solution_version || '')} · 自检 {ver ? (ver.ok ? '通过' : '失败') : '未执行'}

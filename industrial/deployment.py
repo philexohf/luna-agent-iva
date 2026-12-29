@@ -16,7 +16,7 @@ from typing import Any
 
 from .export_scripts import ULTRALYTICS_STANDALONE_SCRIPT
 from .project import ProjectStore
-from .quality import quality_gate
+from .quality import deployment_evidence, quality_gate
 from .runs import RunStore
 from .solution import SolutionStore
 from .standalone import STANDALONE_SCRIPT
@@ -315,16 +315,18 @@ class DeploymentService:
         else:
             add("model", "warn", "方案未指定模型 id")
 
+        latest = gate = None
+        if ver is not None and model_id:
+            latest, gate = deployment_evidence(self, project_id, ver, user_id)
+        elif ver is not None:
+            gate = quality_gate(self, project_id, ver, None, user_id)
         if solution is not None:
-            latest = verified_run(self.runs, self.registry, project_id, ver, user_id) if ver and model_id else None
             if latest is None:
                 add("solution_verified", "warn", "没有匹配当前版本、模型与参数的成功执行记录（未验证）")
             else:
                 add("solution_verified", "pass" if latest.status == "succeeded" else "warn",
                     f"最新 RunRecord {latest.id} status={latest.status}")
-        gate = None
-        if ver is not None:
-            gate = quality_gate(self, project_id, ver, latest, user_id)
+        if gate is not None:
             add("quality_gate", gate["status"], gate["detail"])
         ok = all(c["status"] != "fail" for c in checks)
         return {
@@ -376,8 +378,7 @@ class DeploymentService:
             raise DeploymentError(f"当前部署脚本仅支持 builtin / ultralytics 模型框架，{model.framework} 暂未支持")
         raw_params = spec.get("params") if isinstance(spec.get("params"), dict) else {}
         params = normalize_params(raw_params, model.framework)
-        latest_run = verified_run(self.runs, self.registry, project_id, ver, user_id, images=images or None)
-        gate = quality_gate(self, project_id, ver, latest_run, user_id, persist=True)
+        latest_run, gate = deployment_evidence(self, project_id, ver, user_id, images=images or None, persist=True)
         if gate["status"] == "fail":
             raise DeploymentError(gate["detail"])
         config_images = list(images or [])
@@ -511,11 +512,11 @@ class DeploymentService:
         record = self.get(deploy_id, user_id=user_id)
         out_dir = Path(record["package_dir"])
         verify_script = out_dir / "verify_install.py"
-        if not verify_script.is_file():
-            raise DeploymentError("部署包缺少 verify_install.py")
-        ws = Path(workspace).resolve() if workspace else self.projects.workspace(record["project_id"], owner=user_id)
         output = out_dir / "verify_result.json"
         try:
+            if not verify_script.is_file():
+                raise DeploymentError("部署包缺少 verify_install.py")
+            ws = Path(workspace).resolve() if workspace else self.projects.workspace(record["project_id"], owner=user_id)
             proc = subprocess.run(
                 [sys.executable, str(verify_script), "--workspace", str(ws), "--output", str(output)],
                 cwd=str(out_dir), capture_output=True, text=True, timeout=180,
@@ -543,6 +544,12 @@ class DeploymentService:
                 "checks": [{"name": "verify_script", "status": "fail", "detail": f"{type(exc).__name__}: {exc}"}],
                 "results": [],
             }
+        verification["id"] = uuid.uuid4().hex
+        if record.get("acceptance"):
+            record.setdefault("acceptance_history", []).append({
+                "acceptance": record["acceptance"], "verification": record.get("verification"),
+            })
+        record["acceptance"] = None
         record["verification"] = verification
         record["status"] = "verified" if verification["ok"] else "verification_failed"
         self._save_record(record)
@@ -639,6 +646,7 @@ class DeploymentService:
 
         passed = all(check["status"] != "fail" for check in checks)
         acceptance = {
+            "verification_id": verification.get("id"),
             "status": "passed" if passed else "failed",
             "expected_display": str(expected_display or ""),
             "verifier": str(verifier or user_id),
