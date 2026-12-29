@@ -12,8 +12,9 @@ type Tone = keyof typeof tones
 const defaults: Tone[] = ['blue', 'violet', 'green', 'teal', 'gray']
 const font = '"Segoe UI","Microsoft YaHei",sans-serif'
 
-function label(value: unknown, limit: number) {
-  if (typeof value !== 'string' || !value.trim() || value.length > limit) throw new Error('文字为空或过长')
+function label(value: unknown, limit: number, field = '模块标题') {
+  if (typeof value !== 'string' || !value.trim()) throw new Error(field + '需要非空文字')
+  if (value.length > limit) throw new Error(`${field}超过 ${limit} 字符`)
   return value.trim().replace(/\s+/g, ' ')
 }
 
@@ -22,7 +23,7 @@ function box(value: unknown, fallback: Tone) {
   if (!value || typeof value !== 'object' || !('title' in value)) throw new Error('缺少模块标题')
   const tone = 'tone' in value ? value.tone : fallback
   if (typeof tone !== 'string' || !Object.hasOwn(tones, tone)) throw new Error('未知配色')
-  return { title: label(value.title, 48), detail: 'detail' in value ? label(value.detail, 160) : '', tone: tone as Tone }
+  return { title: label(value.title, 48), detail: 'detail' in value ? label(value.detail, 160, '模块说明') : '', tone: tone as Tone }
 }
 
 export function parseArchitecture(source: string) {
@@ -31,7 +32,7 @@ export function parseArchitecture(source: string) {
   if (!Array.isArray(data?.layers) || !data.layers.length || data.layers.length > 10) throw new Error('需要 1–10 层')
   const layers = (data.layers as unknown[]).map((layer: unknown, i: number) => {
     if (!layer || typeof layer !== 'object' || !('nodes' in layer) || !Array.isArray(layer.nodes)
-      || !layer.nodes.length || layer.nodes.length > 4) throw new Error('每层需要 1–4 个模块')
+      || !layer.nodes.length || layer.nodes.length > 4) throw new Error(`第 ${i + 1} 层需要 1–4 个模块`)
     return {
       nodes: layer.nodes.map((node: unknown) => box(node, defaults[i] ?? 'gray')),
       note: 'note' in layer ? box(layer.note, 'gray') : undefined,
@@ -42,9 +43,10 @@ export function parseArchitecture(source: string) {
     const { from, to, label: caption } = data.feedback ?? {}
     if (!Number.isInteger(from) || !Number.isInteger(to) || from > layers.length || to < 1 || from <= to)
       throw new Error('回路应指向上方层级')
-    feedback = { from, to, label: label(caption ?? '反馈', 12) }
+    if (caption != null && typeof caption !== 'string') throw new Error('回路说明需要文字')
+    feedback = { from, to, label: caption?.trim().replace(/\s+/g, ' ') || '反馈' }
   }
-  return { title: label(data.title, 60), layers, feedback }
+  return { title: label(data.title, 60, '图名'), layers, feedback }
 }
 
 export function architectureSvg(source: string, light: boolean) {
@@ -137,11 +139,17 @@ export function architectureSvg(source: string, light: boolean) {
     path(`M${left} ${start}H42V${end}H${left - 7}`, true)
     add('path', { d: `M${left - 9} ${end - 5}v10l8 -5Z`, fill: line })
     const mid = (start + end) / 2
-    const caption = write(28, mid, feedback.label, 15)
+    ctx.font = '400 15px ' + font
+    const useFooter = feedback.label.length > 12 || ctx.measureText(feedback.label).width > start - end - 10
+    const caption = write(28, mid, useFooter ? '反馈' : feedback.label, 15)
     caption.setAttribute('transform', `rotate(-90 28 ${mid})`)
-    if (ctx.measureText(feedback.label).width > start - end - 10) {
-      caption.setAttribute('textLength', String(start - end - 10))
-      caption.setAttribute('lengthAdjust', 'spacingAndGlyphs')
+    if (useFooter) {
+      const note = `反馈（第 ${feedback.from} 层 → 第 ${feedback.to} 层）  ${feedback.label}`
+      for (const text of wrap(note, width - 64, 16, 400)) {
+        write(width / 2, y + 3, text, 16)
+        y += 24
+      }
+      y += 8
     }
   }
   const height = y - 8

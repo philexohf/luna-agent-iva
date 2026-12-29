@@ -23,8 +23,12 @@ function DiagramCard({ text, architecture }: { text: string; architecture: boole
         url = result.url
         setDiagram(result)
       }
-    }).catch(() => {
-      if (!cancelled) setError(architecture ? '架构图格式有误，请检查 JSON、模块数量及回路层号。' : '未能绘制，请检查 Mermaid 语法、图形大小或不支持的指令。')
+    }).catch((reason: unknown) => {
+      if (cancelled) return
+      if (!architecture) return setError('未能绘制，请检查 Mermaid 语法、图形大小或不支持的指令。')
+      const detail = reason instanceof SyntaxError ? 'JSON 语法有误'
+        : reason instanceof Error ? reason.message : '请检查源码'
+      setError('架构图无法绘制，' + detail + '。')
     })
     return () => {
       cancelled = true

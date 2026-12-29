@@ -34,6 +34,21 @@ describe('Luna Diagram', () => {
     expect(() => parseArchitecture(JSON.stringify({ ...spec, ...patch }))).toThrow()
   })
 
+  it('preserves long feedback in a footer while keeping short captions beside the loop', () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      measureText: (s: string) => ({ width: s.length * 16 }),
+    } as CanvasRenderingContext2D)
+    const label = '误判回流：反馈工单 → 回归集 → 复测'
+    const input = JSON.stringify({ ...spec, feedback: { ...spec.feedback, label } })
+    const diagram = architectureSvg(input, false)
+    const short = architectureSvg(source, false)
+    expect(diagram.height).toBeGreaterThan(short.height)
+    expect(diagram.svg).toContain(label)
+    expect(diagram.svg).toContain('>反馈</text>')
+    expect(short.svg).toContain('>更新</text>')
+    expect(diagram.svg).not.toContain('textLength')
+  })
+
   it('aligns parallel modules, isolates the note and keeps text inert', () => {
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
       measureText: (s: string) => ({ width: s.length * 18 }),
