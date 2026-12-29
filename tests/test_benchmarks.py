@@ -1,0 +1,73 @@
+import json
+import sys
+
+import pytest
+from PIL import Image
+
+from benchmarks.__main__ import main, run_case
+from benchmarks.samples import CASES
+
+
+def test_offline_suite(tmp_path, monkeypatch):
+    output = tmp_path / "report.json"
+    monkeypatch.setattr(sys, "argv", ["benchmarks", "--output", str(output)])
+    main()
+    rows = {r["case"]: r for r in json.loads(output.read_text("utf-8"))["cases"]}
+    assert rows.keys() == CASES.keys()
+    for name, row in rows.items():
+        assert len(set(row["review"]["roles"])) == 4
+        assert row["review"]["gate"] == row["tune"]["before"]["gate"]
+        assert row["test"]["regressed"] == (name == "shift")
+        if name in ("clean", "only_ok"):
+            assert not row["workflow"]["trials"]
+        elif name != "blur":
+            assert row["workflow"]["experience_replay"] == {
+                "same_set": True, "candidate_count": 1, "reproduced": True,
+            }
+        assert row["tune"]["after"]["gate"] == ("fail" if name in ("only_ok", "blur") else "pass")
+    assert rows["glare"]["test"]["delta_fp"] == -1
+    assert rows["faint_defect"]["test"]["delta_fn"] == -1
+    assert rows["blur"]["test"]["after"]["fn"] == 1
+    assert rows["imbalanced"]["tune"]["ng"] == 8
+    assert rows["only_ok"]["review"]["decision"].startswith("补齐 OK")
+    shift = rows["shift"]
+    assert shift["test"]["delta_fp"] == -1 and shift["test"]["delta_fn"] == 1
+    assert shift["workflow"] == rows["glare"]["workflow"]
+    assert shift == run_case("shift")
+
+
+def manifest(tmp_path):
+    rows = []
+    for i, level in enumerate((120, 45, 130, 48)):
+        filename = f"private-{i}.png"
+        Image.new("L", (32, 32), level).save(tmp_path / filename)
+        rows.append(dict(file=filename, group=f"batch-{i}", split="tune" if i < 2 else "test",
+                         label="NG" if i % 2 else "OK"))
+    return rows
+
+
+def test_external_samples_are_isolated(tmp_path):
+    rows = manifest(tmp_path)
+    path = tmp_path / "samples.json"
+    path.write_text(json.dumps({"samples": rows}), encoding="utf8")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    row = run_case("external", path)
+    assert row["test"]["delta_fn"] == -1
+    assert not any(token in json.dumps(row) for token in ("private-", "batch-", tmp_path.name))
+    assert before == {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+
+@pytest.mark.parametrize(("patch", "reason"), [
+    ({"group": "batch-0"}, "跨组"),
+    ({"file": "private-0.png"}, "重复图片"),
+    ({"file": "../private.png"}, "越出"),
+    ({"label": "NG"}, "独立测试集"),
+    ({"label": "unknown"}, "OK/NG"),
+])
+def test_bad_manifest(tmp_path, patch, reason):
+    rows = manifest(tmp_path)
+    rows[2].update(patch)
+    path = tmp_path / "samples.json"
+    path.write_text(json.dumps({"samples": rows}), encoding="utf8")
+    with pytest.raises(ValueError, match=reason):
+        run_case("external", path)
