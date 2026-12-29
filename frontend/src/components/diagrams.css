@@ -1,0 +1,36 @@
+.luna-diagram {
+  margin: 12px 0;
+  border: 1px solid #36393e;
+  border-radius: 14px;
+  background: #191a1c;
+  overflow: hidden;
+  width: min(760px, 62vw);
+  max-width: 100%;
+}
+.diagram-tools {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 3px;
+  padding: 7px 10px; background: #222427; color: #c6cbd0;
+  border-bottom: 1px solid #36393e; font-size: 12px;
+}
+.diagram-tools strong { margin-right: auto; font-weight: 500; padding-inline: 5px; }
+.diagram-tools button {
+  background: transparent; border: 0; border-radius: 7px; padding: 5px 7px;
+  color: inherit; cursor: pointer; font: inherit;
+}
+.diagram-tools button:hover { background: #36393e; color: white; }
+.diagram-status { padding: 16px; color: #b5bcc4; }
+.diagram-thumb { display: block; padding: 8px; width: 100%; border: 0; cursor: zoom-in; }
+.bubble .md .diagram-thumb img, .bubble .md .diagram-scroll img {
+  display: block; margin: auto; border: 0; border-radius: 0; background: transparent;
+  max-height: none; height: auto;
+}
+.bubble .md .diagram-thumb img { width: 100%; max-height: 85vh; }
+.diagram-dialog {
+  padding: 0; margin: auto; width: 96vw; height: 94vh;
+  border: 1px solid #36393e; border-radius: 14px; background: #191a1c;
+}
+.diagram-dialog[open] { display: flex; flex-direction: column; }
+.diagram-dialog::backdrop { background: #000b; }
+.diagram-scroll { overflow: auto; flex: 1; display: flex; }
+.bubble .md .diagram-scroll img { max-width: none; flex: none; cursor: default; }
+.bubble .md .luna-diagram pre { margin: 0; border: 0; border-radius: 0; }

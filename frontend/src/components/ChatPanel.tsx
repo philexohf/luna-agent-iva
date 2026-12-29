@@ -3,7 +3,7 @@ import { Button, Input, Modal, Tag, message } from 'antd'
 import { PaperClipOutlined } from '@ant-design/icons'
 import { useChatStore, type ChatAttachment, type ChatDraftHandle } from '../store/chat'
 import { useChatStream } from '../hooks/useChatStream'
-import { renderMarkdownHtml } from '../lib/markdown'
+import { AssistantMessage } from './AssistantMessage'
 import { endpoints, uploadAttachment } from '../api/endpoints'
 import type { ReviewComposer } from '../lib/reviewDraft'
 import { VoiceInput } from './VoiceInput'
@@ -415,17 +415,7 @@ export function ChatPanel({
                   </details>
                 )}
                 {entry.role === 'assistant' ? (
-                  <div
-                    className="md"
-                    onClick={(e) => {
-                      const target = e.target as HTMLElement
-                      if (target.tagName === 'IMG') {
-                        const src = target.getAttribute('src')
-                        if (src) setPreviewImage(src)
-                      }
-                    }}
-                    dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(entry.content) }}
-                  />
+                  <AssistantMessage content={entry.content} onPreview={setPreviewImage} />
                 ) : (
                   <div>
                     {entry.images && entry.images.length > 0 && (

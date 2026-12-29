@@ -2057,7 +2057,8 @@ def make_tools(
         Tool(
             name="render_plot",
             description=(
-                "在安全沙箱中用 matplotlib/cv2 生成示意图、流程图、图表或插图，自动保存 PNG 到当前项目工作区 drawings/ 并返回 Markdown 图片链接。"
+                "在安全沙箱中用 matplotlib/cv2 生成数据图表、插图或需保存到项目的示意图，自动保存 PNG 到当前项目工作区 drawings/ 并返回 Markdown 图片链接。"
+                "聊天中的分层架构图默认回复 luna-diagram 代码块，流程图回复 mermaid 代码块，无需调用此工具。"
                 "code 写纯绘图代码（可使用 plt/np/pd/cv2，以及内置 loop_back/layer_stack 绘图助手）；提供 image_path 可读取项目工作区图片并注入变量 img（cv2 BGR）。"
                 "不允许文件读写、网络、子进程、savefig 和危险属性；图像由系统自动保存。复杂手绘插图可改用 write+run(Pillow) 脚本。"
             ),
