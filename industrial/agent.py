@@ -315,8 +315,7 @@ class IndustrialAgent(AgentCore):
             self._trace_event("phase.change", phase, {"phase": phase})
         return self.phase
 
-    @property
-    def tools(self):
+    def _phase_tools(self):
         sig = self._tool_signature()
         if self._tools_cache is None or sig != self._tools_sig:
             tools = self._build_tools()
@@ -337,21 +336,25 @@ class IndustrialAgent(AgentCore):
         return self.tools
 
     def replace_history(self, messages: list[dict[str, Any]]) -> None:
-        self.clear_session_approvals()
-        self._compaction_summary = ""
-        self._compaction_boundary = 0
-        self._pruned_tools.clear()
+        if self._chain is not None:
+            self.clear_chain()
+        self._reset_session_runtime()
         self.messages = list(messages)
         self.system_prompt = self._build_system_prompt()
 
     def set_current_project(self, project_id: str) -> None:
         project = self.projects.get(project_id, owner=self.user_id)
+        history = self.sessions.load_autosave(project.id, user_id=self.user_id)
+        if self._chain is not None:
+            self.clear_chain()  # 旧链的执行日志必须写回原项目
         self.current_project_id = project.id
-        self.replace_history(self.sessions.load_autosave(project.id, user_id=self.user_id))
+        self.replace_history(history)
         self.refresh_tools()
         self._trace_event("project.switch", project.id, {"name": project.name})
 
     def clear_current_project(self) -> None:
+        if self._chain is not None:
+            self.clear_chain()
         self.current_project_id = None
         self.replace_history([])
         self.refresh_tools()
@@ -458,7 +461,7 @@ class IndustrialAgent(AgentCore):
         self._safe_transit(AgentState.IDLE, "turn_end")
 
     def _on_context_reset(self) -> None:
-        self.state_machine.reset()
+        self.state_machine = TaskStateMachine(self._phase_to_state())
         self._session_approvals.clear()
 
     def _on_confirm_enter(self, name: str) -> None:
@@ -468,6 +471,19 @@ class IndustrialAgent(AgentCore):
 
     def _on_confirm_exit(self, name: str) -> None:
         self._safe_transit(self._phase_to_state(), f"confirmed:{name}")
+
+    def _chain_result_ready(self, name: str, result: str) -> bool:
+        if name not in {"project_update", "solution_create", "solution_apply", "vision_run"}:
+            return True
+        try:
+            data = json.loads(result)
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            return False
+        if name == "vision_run":
+            return data.get("status") == "succeeded" and bool(data.get("run_id"))
+        return True
 
     def _on_chain_end(self, log: list[dict[str, Any]]) -> None:
         if not self.current_project_id:

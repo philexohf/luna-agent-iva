@@ -25,7 +25,7 @@ steps:
     step: trial
     tools: [vision_run, vision_inspect_sample, vision_batch_quality, vision_overlay, vision_metrics]
     prompt: |
-      当前环节：试跑。必须调用 vision_run；依据 RunRecord 说明哪些图 NG、
+      当前环节：试跑。必须同步调用 vision_run，不提交后台任务；依据 RunRecord 说明哪些图 NG、
       判据是什么、哪些结论尚未验证。
     complete_on: tool:vision_run
     on_fail: s6
@@ -44,7 +44,7 @@ steps:
     step: verify
     tools: [vision_run, run_get, solution_get]
     prompt: |
-      当前环节：定稿复测。用相同样本对定稿版本重新调用 vision_run，指定 solution_id、
+      当前环节：定稿复测。用相同样本对定稿版本重新同步调用 vision_run，指定 solution_id、
       solution_version 和方案模型，使用定稿参数。不得复用旧版本结果或在拒绝后绕过审批。
     complete_on: tool:vision_run
     on_fail: s6
@@ -52,6 +52,7 @@ steps:
 
   - id: s6
     step: handoff
+    tools: []
     exit: true
     complete_on: text
     prompt: |

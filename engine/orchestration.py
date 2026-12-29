@@ -342,11 +342,17 @@ class ChainRuntime:
         """兼容旧 API：等价 transition(outcome=None, timeout=False)。"""
         return self.transition()
 
+    def stop(self, reason: str) -> None:
+        """Record an unsuccessful terminal step before detaching the runtime."""
+        if self.active:
+            self._finish(reason)
+            self.deactivate()
+
     def failover(self) -> bool:
         """兼容旧 API：直接走 on_fail；无兜底时终止链路。兜底目标同样受 loop 上限守卫。"""
         step = self.current()
         if step is None or step.on_fail is None:
-            self.deactivate()
+            self.stop("failed")
             return False
         target = self._bounded_target(step.on_fail)
         if target is None:

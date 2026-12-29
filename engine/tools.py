@@ -358,7 +358,7 @@ def _persist_approved_family(path: str | None, family: str, cache: set[str]) -> 
 FAILED_MARKERS = (
     "[run-failed]", "工具执行异常", "参数错误: ", "参数校验失败",
     "该命令包含被禁止", "用户拒绝了命令审批", "安全拒绝",
-    "[doom-loop]", "路径越出", "该路径位于受保护区域", "禁止修改此类型文件",
+    "已中断：", "未知工具:", "参数应为 object", "[doom-loop]", "路径越出", "该路径位于受保护区域", "禁止修改此类型文件",
 )
 
 

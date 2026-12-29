@@ -271,7 +271,7 @@ class AgentCore:
 
     def refresh_tools(self) -> None:
         """刷新 tools 与 tool_map 的一致性（应用层工具集变化后调用）。"""
-        tools = list(self.tools)
+        tools = list(self._phase_tools())
         self._all_tools = tools
         self.tool_map = {t.name: t for t in tools}
 
@@ -294,10 +294,34 @@ class AgentCore:
 
     # ---------- 接缝钩子（子类覆写；默认 no-op）----------
 
+    def _phase_tools(self) -> list:
+        """装配层返回当前阶段已注册的工具，不能缓存单个流程步骤的过滤结果。"""
+        return self._all_tools
+
     @property
     def tools(self) -> list:
-        """当前暴露的工具集（抽象：由装配层实现可见性规则）。"""
-        raise NotImplementedError
+        """模型声明和实际分派共享同一工具视图。空白名单明确禁止全部工具。"""
+        registered = self._phase_tools()
+        if not self._tools_enabled:
+            return []
+        scope = self._chain.current_tools() if self._chain is not None else None
+        return registered if scope is None else [t for t in registered if t.name in scope]
+
+    def _reset_session_runtime(self) -> None:
+        """Clear session-local state while retaining registered services and hooks."""
+        self.todo_list.update([])
+        self._tool_call_history.clear()
+        self.reset_loop_signal()
+        self._pending_correction = None
+        self._prefill_baseline = None
+        self._main_usage = None
+        self._compaction_summary = ""
+        self._compaction_boundary = 0
+        self._pruned_tools.clear()
+        self._chain_text_parts = []
+        with self._inputs_lock:
+            self._pending_inputs.clear()
+        self._on_context_reset()
 
     def _mark_interrupted(self) -> None:
         """中断标记：真正取消时写入模型可见的
@@ -512,9 +536,10 @@ class AgentCore:
         if step is None:
             return None
         prompt = step.prompt or ""
-        if step.tools:
+        if step.tools is not None:
+            visible = ", ".join(t.name for t in self.tools) or "无可用工具"
             prompt += (
-                f"\n\n【工具白名单】本环节仅可用: {', '.join(step.tools)}"
+                f"\n\n【工具白名单】本环节仅可用: {visible}"
                 "（其他工具调用会被拒绝；模式提示中的工具清单不适用于当前流程环节，以本白名单为准。"
                 "若用户明确要求使用其他工具，提示他可回复「跳出环节」推进下一步或「退出链路」结束链路）。"
             )
@@ -527,7 +552,7 @@ class AgentCore:
         return self._chain.transition()
 
     def _chain_audit_step(self, step_id: str, reason: str, outcome: str | None = None) -> None:
-        self._audit.record("chain_step", target=step_id, outcome=outcome or "ok",
+        self._audit.record("chain_step", target=step_id, outcome=outcome or ("ok" if reason == "completed" else reason),
                            detail={"reason": reason})
 
     def _chain_notify(self, on_chain: Callable[[dict | None], None] | None) -> None:
@@ -664,7 +689,7 @@ class AgentCore:
         self._repair_messages()
         outbound = self._repair_list(list(self._outbound_messages()))
         messages = [{"role": "system", "content": self.system_prompt}, *outbound]
-        tools = [t.schema() for t in self.tools] if (allow_tools and self._tools_enabled) else None
+        tools = ([t.schema() for t in self.tools] or None) if allow_tools and self._tools_enabled else None
         options = {"stop": cancel_event} if getattr(self.llm, "mode", None) == "local" else {}
         response = self.llm.chat_stream(messages, tools=tools, **options)
         tool_calls: dict[int, dict[str, Any]] = {}
@@ -791,6 +816,7 @@ class AgentCore:
         results: list[tuple[str, str]] = []
         statuses: list[tuple[str, str, str]] = []
         run_failure: str | None = None
+        blocked = False
         for tc in tool_calls.values():
             if not tc["id"] or not tc["name"]:
                 continue
@@ -809,6 +835,7 @@ class AgentCore:
                 except (json.JSONDecodeError, TypeError) as exc:
                     args_error = _ARGS_BROKEN_HINT.format(detail=exc)
             if not isinstance(arguments, dict):
+                args_error = "参数必须是 JSON 对象"
                 arguments = {}
             args_str = json.dumps(arguments, ensure_ascii=False) if arguments else "{}"
 
@@ -829,7 +856,9 @@ class AgentCore:
                 on_tool_start(tcid, name, args_str)
             self.events.emit(Event(EventType.TOOL_START, {"id": tcid, "name": name, "args": args_str}))
 
-            if args_error:
+            if blocked:
+                result = "安全拒绝: 本环节先前调用未成功，已停止执行本批其余工具。"
+            elif args_error:
                 # 参数半截 → 跳过执行，回一条指向真因的结果（前缀仍为「参数错误: 」，
                 # 终态判定与审计口径不变）
                 self.logger.warning("工具 %s 参数无法解析，跳过执行：%s", name, args_error)
@@ -837,6 +866,10 @@ class AgentCore:
             else:
                 result = self._execute_tool(name, arguments, cancel_event=cancel_event)
             status = self._tool_status(result)
+            if self._chain is not None and self._chain.active:
+                if status == "success" and not self._chain_result_ready(name, result):
+                    status = "unverified"
+                blocked = status != "success"
             statuses.append((name, status, result[:150]))
 
             if on_tool:
@@ -858,6 +891,10 @@ class AgentCore:
             if name == "run" and self._is_run_failure(result):
                 run_failure = run_failure or result
         return results, run_failure, statuses
+
+    def _chain_result_ready(self, name: str, result: str) -> bool:
+        """Domain hook for a submitted task or an otherwise incomplete result."""
+        return True
 
     @staticmethod
     def _tool_status(result: str) -> str:
@@ -886,17 +923,19 @@ class AgentCore:
     def _execute_tool(self, name: str, arguments: dict[str, Any], cancel_event: threading.Event | None = None) -> str:
         ts = time.strftime("%Y-%m-%dT%H:%M:%S")
         if name == "rag_search" and not getattr(self, "_rag_enabled", True):
-            return "RAG 知识库已关闭，无法检索。"
+            return "安全拒绝: RAG 知识库已关闭，无法检索。"
         # 执行层白名单校验：暴露层过滤之外的最后防线
-        allowed = {t.name for t in self.tools} if getattr(self, "_tools_enabled", None) else set()
-        if allowed and name not in allowed:
+        allowed = {t.name for t in self.tools}
+        if not self._tools_enabled:
+            return "安全拒绝: 当前会话已禁用工具。"
+        if name not in allowed:
             if self._chain is not None and self._chain.active:
                 cur = self._chain.current()
-                whitelist = "、".join(cur.tools) if cur is not None and cur.tools else "（空）"
+                whitelist = "、".join(sorted(allowed)) or "（空）"
                 step_label = f"{cur.id}（{cur.step}）" if cur is not None else "?"
                 self.logger.warning("工具 %s 不在流程环节白名单内，已拒绝", name)
                 return (
-                    f"工具 {name} 当前不可用（环节「{step_label}」建议工具：{whitelist}）。"
+                    f"安全拒绝: 工具 {name} 当前不可用（环节「{step_label}」允许工具：{whitelist}）。"
                     f"如需使用该工具，请回复「跳出环节」推进下一步，"
                     f"或「退出链路」结束链路回到自由模式（对话保留）。"
                 )
@@ -947,7 +986,7 @@ class AgentCore:
                     self.events.emit(Event(EventType.TOOL_VETO, {"name": name, "arguments": arguments, "reason": veto}))
                     if needs_confirm:
                         self._on_confirm_exit(name)
-                    return veto
+                    return veto if is_failed_result(veto) else f"安全拒绝: {veto}"
             except Exception:  # noqa: BLE001 — hook 异常不阻断执行
                 self.logger.warning("PreToolUse hook 异常（%s）: %s", hook_name, hook)
         if needs_confirm and tool.requires_confirmation():
@@ -1466,7 +1505,7 @@ class AgentCore:
             )
         run_failure: str | None = None
         tool_results: list[str] = []
-        tool_statuses: list[str] = []
+        tool_statuses: list[tuple[str, str, str]] = []
         if tool_calls:
             before = len(self.messages)
             _, run_failure, tool_statuses = self._append_tool_results(
@@ -1500,6 +1539,7 @@ class AgentCore:
         # 终步才返回用户。finally 保证任何退出路径都清零流程——组件无残留、无跨轮泄漏。
         # 无流程时本循环与引入前逐字等价（自由模式零影响）。
         chain_active = self._chain is not None and self._chain.active
+        self._tool_call_history.clear()  # 重复调用保护只比较本次用户请求内的动作
         self._interrupt_marked = False  # 每轮复位（中断标记）
         self._turn_active = True  # Steer 注入判定：turn 开始置位
         # max-tokens sticky：本轮任一 step 输出触顶（finish_reason=length）后，
@@ -1554,11 +1594,37 @@ class AgentCore:
                     elif name == "run":
                         ran_commands += 1
                 if chain_active:
+                    if cancel_event is not None and cancel_event.is_set():
+                        self._mark_interrupted()
+                        return ""
+                    if self._chain is not my_chain:
+                        return "流程已因上下文切换而停止。"
+                    failed = next((item for item in step.tool_statuses if item[1] != "success"), None)
+                    if failed or len(step.tool_statuses) != len(step.tool_calls):
+                        name, status, detail = failed or ("未知工具", "failed", "")
+                        cur_id = self._chain.current().id
+                        denied = detail.startswith(("安全拒绝", "用户拒绝", "已中断"))
+                        if denied:
+                            self._chain.stop("denied")
+                            moved = False
+                        else:
+                            moved = self._chain.failover()
+                        event = "denied" if denied else ("failover" if moved else status)
+                        self._chain_audit_step(cur_id, event)
+                        self._chain_notify(on_chain)
+                        reason = "结果尚未验证" if status == "unverified" else "被拒绝" if denied else "执行失败"
+                        notice = f"流程环节「{cur_id}」的 {name} {reason}，未按成功路径推进。"
+                        if moved:
+                            self._inject_correction(notice + "已进入失败处理环节，请说明未验证项。")
+                            continue
+                        self._append_assistant(notice, {})
+                        on_text(notice)
+                        return notice
                     produced = bool(step.text and step.text.strip())
                     if produced:
                         self._chain_text_parts.append(step.text)
-                    tools_called = {v["name"] for v in step.tool_calls.values()}
-                    if self._chain.completion(produced, tools_called):
+                    succeeded = {name for name, status, _ in step.tool_statuses if status == "success"}
+                    if self._chain.completion(produced, succeeded):
                         cur = self._chain.current()
                         cur_id = cur.id if cur else "?"
                         outcome = parse_outcome(step.tool_results) if step.tool_calls else None
