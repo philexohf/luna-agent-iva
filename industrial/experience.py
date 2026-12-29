@@ -88,13 +88,92 @@ def _check_evidence(service, record):
             raise ValueError("历史评估已变化")
 
 
-def recall(service, context, spec, params, *, limit=5):
-    """Prefer usable comparisons, then the newest records. Never use a different project."""
+def _replay_result(service, trial, item):
+    """Rebuild both scores from the frozen snapshots before counting a replay."""
+    context = trial["context"]
+    rows = sorted(trial["rows"], key=lambda row: row["index"])
+    if [r["index"] for r in rows] != [0, 1] or rows[1]["changes"] != item["changes"]:
+        raise ValueError("复验候选与经验不一致")
+    metrics = []
+    for row in rows:
+        run = service.vision.get_run(row["run_id"], user_id=service.uid)
+        expected = dict(item["base_params"])
+        if row["index"]:
+            expected.update(item["changes"])
+        elif run.solution_id != context["solution_id"] or run.solution_version != context["version"]:
+            raise ValueError("复验基线与方案不一致")
+        if (run.scope_hash != item["scope"] or run.params != expected or
+                run.project_id != item["project_id"] or run.model_id != item["model_id"] or
+                run.model_hash != item["model_hash"]):
+            raise ValueError("复验条件不一致")
+        safe_segment(row["evaluation_id"], "evaluation_id")
+        stored = verify_snapshot(service.projects, run, service.uid, {"id": row["evaluation_id"]})
+        snapshot = build_snapshot(run, stored["labels"], "regression", bindings=stored["bindings"])
+        m = snapshot["metrics"]
+        if (snapshot["id"] != row["evaluation_id"] or snapshot["truth_hash"] != context["truth_hash"]
+                or m["matched"] != len(run.results) or m["matched"] != len(stored["labels"])
+                or len(set(stored["bindings"].values())) != m["matched"]
+                or set(stored["labels"].values()) != {"OK", "NG"}):
+            raise ValueError("复验证据缺失、重复或类别不全")
+        metrics.append(m)
+    old, new = metrics
+    errors = [{x["file"] for x in m["mismatches"]} for m in metrics]
+    if errors[1] - errors[0] or any(new[k] > old[k] for k in ("fp", "fn")):
+        return "regressed"
+    return "improved" if errors[0] - errors[1] else "unchanged"
+
+
+def _replays(service, sid, records):
+    # Bound reads to the same 20 experiments as the solution's history panel.
+    paths = sorted(service._root(sid).glob("exp_*.json"),
+                   key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    results, skipped = {}, 0
+    for path in paths[:20]:
+        try:
+            trial = service.get(sid, path.stem)
+            key = trial.get("experience_id")
+            if key not in records:
+                continue
+            truth = trial["context"]["truth_hash"]
+            seen = results.setdefault(key, {})
+            if truth not in seen:
+                seen[truth] = _replay_result(service, trial, records[key])
+        except (KeyError, ValueError, TypeError, OSError, AttributeError):
+            skipped += 1
+    return results, skipped
+
+
+def _errors(metrics):
+    return {k for k in ("fn", "fp") if metrics[k]}
+
+
+def _rank(item, current, outcomes, truth_hash):
+    previous = _errors(item["before"])
+    match = "unknown"
+    if current and _errors(current):
+        target = _errors(current)
+        match = "exact" if target == previous else "partial" if target & previous else "different"
+    item["error_match"] = match
+    item["replays"] = dict(total=len(outcomes), current=outcomes.get(truth_hash),
+                           **{k: list(outcomes.values()).count(k) for k in ("improved", "unchanged", "regressed")})
+    if not item["reason"] and outcomes.get(truth_hash) in ("regressed", "unchanged"):
+        item["reason"] = "当前回归集复验已退化或无改善"
+        item["caution"] = True
+    score = {"exact": 2, "partial": 1, "different": 0, "unknown": 0}[match]
+    stats = item["replays"]
+    return (not item["reason"], item["caution"], score, stats["current"] == "improved",
+            -stats["regressed"], stats["improved"], item["same_set"])
+
+
+def recall(service, context, spec, params, *, current=None, limit=5, requested=None):
+    """Rank comparable errors, keeping one relevant negative example for review."""
     pid = context["project_id"]
     scope = inspection_scope(spec)
-    rows = []
+    records, saved_at = {}, {}
     skipped = 0
     for path in _root(service, pid).glob("expnote_*.json"):
+        if requested is not None and path.stem != requested:
+            continue
         try:
             item = read_json(path)
             if not isinstance(item, dict) or item.get("id") != path.stem:
@@ -115,18 +194,34 @@ def recall(service, context, spec, params, *, limit=5):
                 reason = "历史样本类别不全或存在重复"
             elif params != item["base_params"]:
                 reason = "当前参数与历史基线不同"
-            rows.append((not reason, path.stat().st_mtime_ns, dict(
-                item, reason=reason, same_set=item["truth_hash"] == context["truth_hash"])))
+            caution = (item["scope"] == scope and item["model_id"] == context["model_id"]
+                       and item["model_hash"] == context["model_hash"] and params == item["base_params"]
+                       and (item["outcome"] != "improved" or item["introduced"] > 0))
+            saved_at[path.stem] = path.stat().st_mtime_ns
+            records[path.stem] = dict(item, reason=reason, caution=caution,
+                                      same_set=item["truth_hash"] == context["truth_hash"])
         except (OSError, ValueError, KeyError, TypeError):
             skipped += 1
+    replays, invalid = _replays(service, context["solution_id"], records) if records else ({}, 0)
+    skipped += invalid
+    ranked = []
+    for key, item in records.items():
+        try:
+            rank = _rank(item, current, replays.get(key, {}), context["truth_hash"])
+            ranked.append((rank, saved_at[key], key, item))
+        except (KeyError, TypeError, ValueError):
+            skipped += 1
     results = []
-    for _, _, item in sorted(rows, key=lambda row: row[:2], reverse=True):
+    for _, _, _, item in sorted(ranked, reverse=True):
+        if len(results) >= limit and (not item["caution"] or any(r["caution"] for r in results)):
+            continue
         try:
             _check_evidence(service, item)
         except (OSError, ValueError, KeyError, TypeError):
             skipped += 1
             continue
-        results.append(item)
         if len(results) >= limit:
+            results[-1] = item
             break
+        results.append(item)
     return results, skipped

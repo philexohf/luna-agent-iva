@@ -95,6 +95,12 @@ def review_steps(review):
         groups.append(dict(kind=group["kind"], examples=quality(group["examples"]),
                            controls=quality([group["control"]])))
     steps.extend(imaging_steps(groups))
+    risks = [r for r in review["experiences"] if r.get("caution") and r["error_match"] in ("exact", "partial")]
+    if risks:
+        risk = risks[0]
+        steps.append(step("history_risk", "先复盘历史风险",
+                          f"发现 {len(risks)} 条同类误判的风险记录，涉及参数 {', '.join(sorted(risk['changes']))}。",
+                          "对照原始误检和漏检变化，核对新增误判。风险记录仅供复盘，不直接套用。"))
     usable = [r for r in review["experiences"] if not r["reason"]]
     if usable:
         steps.append(step("replay", "优先复验历史参数", f"当前工况有 {len(usable)} 条可复验经验。",

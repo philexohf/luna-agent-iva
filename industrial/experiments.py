@@ -111,9 +111,12 @@ class Experiments:
             warnings.append("缺少 OK 或 NG 样本，仅可试跑，请补齐后再选择参数")
         if report["unique_images"] < len(labels):
             warnings.append("不同路径含有相同图片，重复计数可能影响指标")
-        report["experiences"], skipped = experience.recall(self, context, project.spec, base)
-        if skipped:
-            warnings.append(f"已跳过 {skipped} 条缺少证据或校验失败的经验")
+
+        def recall(current=None):
+            report["experiences"], skipped = experience.recall(self, context, project.spec, base, current=current)
+            if skipped:
+                warnings.append(f"已跳过 {skipped} 条缺少证据或校验失败的经验或实验记录")
+
         active = self.active_job(jobs, sid)
         if active:
             steps.append(f"先跟踪任务 {active['id']}，结束后重新核对输入和结果")
@@ -122,6 +125,7 @@ class Experiments:
             run = verified_run(self.runs, self.registry, sol.project_id, version, self.uid,
                                required_files=set(labels))
             if run is None:
+                recall()
                 steps.append("仅复测当前版本以建立基线，也可确认后启动包含基线的参数实验")
                 return report
             snapshot = build_snapshot(run, labels, "regression", bindings=bindings)
@@ -138,6 +142,7 @@ class Experiments:
             steps.append("回归标注在检查期间发生变化，请刷新")
             return report
         report.update(gate=gate, errors=snapshot["metrics"]["mismatches"], run_id=run.id)
+        recall(snapshot["metrics"])
         try:
             report["experience_preview"] = experience.preview(self, context, project.spec, report)
         except (KeyError, ValueError, TypeError, OSError):
@@ -147,6 +152,13 @@ class Experiments:
             report["diagnosis"] = diagnose(
                 run, labels, framework, lambda index: self.vision.sample_bytes(run, index, self.uid)
             )
+            # Do not independently suggest the same patch as a recalled failure.
+            risks = [item["changes"] for item in report["experiences"] if item["caution"]]
+            diagnosis = report["diagnosis"]
+            kept = [patch for patch in diagnosis["patches"] if patch not in risks]
+            if len(kept) != len(diagnosis["patches"]):
+                diagnosis["patches"] = kept
+                warnings.append("已从诊断建议中排除与历史风险记录相同的参数组合")
         report["strategy"] = review_steps(report)
         budget = project.spec.get("review_request_budget", 8)
         report["request_budget"] = budget if type(budget) is int and 0 <= budget <= 8 else 0
@@ -177,7 +189,7 @@ class Experiments:
             if not expected_context or patches is not None or baseline_only:
                 raise ValueError("复用经验需要预检标识，不能同时指定其他候选或单独复测")
             project = self.projects.get(context["project_id"], owner=self.uid)
-            history, _ = experience.recall(self, context, project.spec, base)
+            history, _ = experience.recall(self, context, project.spec, base, requested=experience_id)
             match = next((r for r in history if r["id"] == experience_id and not r["reason"]), None)
             if not match:
                 raise ValueError("经验已失效或条件不匹配，请刷新预检")

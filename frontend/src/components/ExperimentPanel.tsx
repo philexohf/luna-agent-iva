@@ -20,6 +20,9 @@ const changes = (row: Pick<Trial, 'changes'>) => Object.entries(row.changes).map
 
 const outcomes = { improved: '改善', worse: '退化', tradeoff: '一项改善、一项退化', unchanged: '错误数不变' }
 
+const matches = { exact: '错误类型一致', partial: '错误类型部分相同', different: '错误类型不同', unknown: '暂无可比误判' }
+const replayOutcomes = { improved: '改善', unchanged: '无改善', regressed: '退化或新增误判' }
+
 function Comparison({ item }: { item: Experience }) {
   const { before, after } = item
   return <div style={{ overflowWrap: 'anywhere' }}>
@@ -309,11 +312,19 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
         </div>}
         {review?.experiences?.map(item => <div key={item.id} style={{ marginBlock: 10 }}>
           <Comparison item={item} />
+          {item.caution && <Tag color="orange">历史风险 · 仅供复盘</Tag>}
+          {item.error_match && <Tag>{matches[item.error_match]}</Tag>}
+          {item.replays && <div style={{ marginBlock: 6 }}>
+            {item.replays.total
+              ? <>本方案复验 · {item.replays.total} 份回归集，改善 {item.replays.improved}，无改善 {item.replays.unchanged}，退化或新增误判 {item.replays.regressed}</>
+              : '本方案暂无可核验的复验结果'}
+            {item.replays.current && <strong> · 当前回归集复验{replayOutcomes[item.replays.current]}</strong>}
+          </div>}
           <Tag>{item.same_set ? '同一回归集' : '回归集不同'}</Tag>
           {item.reason ? <span className="muted">仅供复盘 · {item.reason}</span> :
             <Button size="small" disabled={disabled} onClick={() => start([item.changes], false, item)}>在当前回归集对照试跑</Button>}
         </div>)}
-        <p className="muted">最多显示 5 条，优先展示条件匹配的经验。历史结果不保证新样本的表现。</p>
+        <p className="muted">最多显示 5 条。按基线误检和漏检类型匹配。统计本方案最近 20 次实验，每份回归集只计最近一次可核验的复验。不同回归集可能重叠。</p>
       </section>}
       {!!review?.diagnosis?.patches.length && <section className="card">
         <strong>建议的单参数对照实验</strong>

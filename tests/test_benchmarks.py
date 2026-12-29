@@ -24,7 +24,7 @@ def test_offline_suite(tmp_path, monkeypatch):
             assert not row["workflow"]["trials"]
         elif name != "blur":
             assert row["workflow"]["experience_replay"] == {
-                "same_set": True, "candidate_count": 1, "reproduced": True,
+                "same_set": True, "candidate_count": 1, "reproduced": True, "verified_outcome": "improved",
             }
         assert row["tune"]["after"]["gate"] == ("fail" if name in ("only_ok", "blur") else "pass")
     assert {name: row["review"]["strategy"][0]["code"] for name, row in rows.items()} == {

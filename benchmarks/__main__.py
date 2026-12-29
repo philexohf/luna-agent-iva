@@ -45,7 +45,8 @@ def replay(service, jobs, pid, sid, after):
                                            expected_context=review["context_id"]))
     rows = service.get(target.id, result["experiment_id"])["rows"]
     selected = next((r for r in rows if r["index"] == result["recommended"]), None)
-    return dict(same_set=True, candidate_count=len(rows) - 1,
+    replayed = service.review(target.id)["experiences"][0]["replays"]
+    return dict(same_set=True, candidate_count=len(rows) - 1, verified_outcome=replayed["current"],
                 reproduced=bool(selected and selected["changes"] == saved["changes"]
                                 and all(selected[k] == saved["after"][k] for k in ("fp", "fn"))))
 
@@ -148,7 +149,7 @@ def main():
     try:
         cases = [run_case("external", args.manifest)] if args.manifest else [
             run_case(name) for name in ([args.case] if args.case else CASES)]
-        report = dict(schema=4, model=MODEL, cases=cases)
+        report = dict(schema=5, model=MODEL, cases=cases)
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             with args.output.open("x", encoding="utf-8") as stream:

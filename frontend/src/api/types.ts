@@ -219,6 +219,15 @@ export interface Diagnosis {
 }
 
 export interface Experience {
+  caution?: boolean
+  error_match?: 'exact' | 'partial' | 'different' | 'unknown'
+  replays?: {
+    total: number
+    improved: number
+    unchanged: number
+    regressed: number
+    current: 'improved' | 'unchanged' | 'regressed' | null
+  }
   id: string
   solution_id: string
   model_id: string

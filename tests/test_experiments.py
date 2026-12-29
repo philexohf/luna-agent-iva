@@ -388,10 +388,70 @@ def test_experience_preview_save_recall_and_retest(setup):
     trial = service.history(target.id)[0]
     assert trial["experience_id"] == preview["id"] and len(trial["rows"]) == 2
     assert trial["rows"][0]["changes"] == preview["changes"] and ag.solutions.get(target.id).version == 1
+    feedback = service.review(target.id)["experiences"][0]
+    assert feedback["error_match"] == "exact"
+    assert feedback["replays"] == dict(total=1, current="improved", improved=1, unchanged=0, regressed=0)
     ag.projects.update_spec(sol.project_id, {"lighting": "backlight"})
     assert service.review(target.id)["experiences"][0]["reason"] == "项目条件已变化"
     assert client.post(trial_url, json=request).status_code == 400
     assert client.post(url, json=dict(body, confirm=True)).status_code == 409
+
+
+def test_recall_ranks_error_types_and_reserves_risk_slot(setup):
+    ag, _, sol, _ = setup
+    service = _compare_versions(ag, sol)
+    first = service.review(sol.id)["experience_preview"]
+    service.save_experience(sol.id, first["id"])
+    for threshold in (56, 57, 58, 59, 130):
+        source = ag.solutions.create(sol.project_id, "source", {"model": {"id": "builtin-anomaly-v1"}})
+        _compare_versions(ag, source, threshold)
+        note = service.review(source.id)["experience_preview"]
+        service.save_experience(source.id, note["id"])
+    target = ag.solutions.create(sol.project_id, "next", {"model": {"id": "builtin-anomaly-v1"}})
+    ag.vision.run(project_id=sol.project_id, solution_id=target.id, model_id="builtin-anomaly-v1",
+                  images=["ok.png", "ng.png"])
+    history = service.review(target.id)["experiences"]
+    assert len(history) == 5
+    assert all(i["error_match"] == "exact" for i in history)
+    assert all(not i["reason"] for i in history[:4])
+    assert history[-1]["caution"] and history[-1]["outcome"] == "tradeoff"
+
+
+def test_replay_risk_and_distinct_regression_sets(setup):
+    ag, _, sol, ws = setup
+    service = _compare_versions(ag, sol)
+    note = service.review(sol.id)["experience_preview"]
+    service.save_experience(sol.id, note["id"])
+    target = ag.solutions.create(sol.project_id, "next", {"model": {"id": "builtin-anomaly-v1"}})
+
+    def repeat():
+        report = service.review(target.id)
+        task = service.submit(ag.jobs, target.id, experience_id=note["id"], expected_context=report["context_id"])
+        result = ag.jobs.wait(task.id, timeout=15)
+        assert result.status == "succeeded"
+        return service.get(target.id, result.result["experiment_id"])
+
+    repeat()
+    repeat()
+    assert service.review(target.id)["experiences"][0]["replays"]["total"] == 1
+    Image.new("RGB", (48, 48), (50,) * 3).save(ws / "extra.png")
+    ag.feedback.add_regression(sol.project_id, sample="extra.png", expected_verdict="OK")
+    trial = repeat()
+    report = service.review(target.id)
+    item = report["experiences"][0]
+    assert item["caution"] and item["reason"]
+    assert item["replays"] == dict(total=2, improved=1, regressed=1, unchanged=0, current="regressed")
+    assert report["strategy"][0]["code"] == "history_risk"
+    assert note["changes"] not in report["diagnosis"]["patches"]
+    assert not any(s["code"] == "replay" for s in report["strategy"])
+    with pytest.raises(ValueError, match="经验已失效"):
+        repeat()
+    assert ag.solutions.get(target.id).version == 1
+    row = trial["rows"][0]
+    (ws.parent / "evaluations" / row["run_id"] / (row["evaluation_id"] + ".json")).write_text("{}")
+    review = service.review(target.id)
+    assert review["experiences"][0]["replays"]["total"] == 1
+    assert any("跳过" in w for w in review["warnings"])
 
 
 def test_experience_tradeoff_and_corrupt_evidence(setup):
