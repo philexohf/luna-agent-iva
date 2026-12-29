@@ -1303,7 +1303,8 @@ def make_tools(
             return denied
         job = experiments.submit(job_manager, args["solution_id"], args.get("candidates"),
                                  expected_context=args.get("context_id"), baseline_only=args.get("baseline_only", False),
-                                 experience_id=args.get("experience_id"))
+                                 experience_id=args.get("experience_id"), adaptive_budget=args.get("adaptive_budget"),
+                                 evidence_id=args.get("evidence_id"))
         return _json({"job_id": job.id, "status": job.status, "trials": job.metadata["trials"]})
 
     def experiment_list(args):
@@ -2222,6 +2223,8 @@ def make_tools(
             description="用方案当前参数和最多 8 组候选参数后台试跑回归集，返回 job_id。不会修改方案。",
             parameters={"solution_id": {"type": "string", "description": "方案 ID"},
                         "experience_id": {"type": "string", "description": "仅试跑匹配的项目经验，需 context_id，不传 candidates", "optional": True},
+                        "adaptive_budget": {"type": "integer", "optional": True, "description": "明确获批的多轮候选上限 1–8，另跑一次基线，必须传 context_id 和 evidence_id，不能同时指定候选、经验或单独复测"},
+                        "evidence_id": {"type": "string", "optional": True, "description": "仅多轮实验传 review.evidence_id"},
                         "baseline_only": {"type": "boolean", "description": "仅复测当前版本，不传 candidates", "optional": True},
                         "context_id": {"type": "string", "description": "experiment_list 预检返回的 review.context_id", "optional": True},
                         "candidates": {"type": "array", "description": "参数补丁对象数组，省略时自动生成", "optional": True}},

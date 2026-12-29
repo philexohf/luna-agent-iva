@@ -51,7 +51,7 @@ def replay(service, jobs, pid, sid, after):
                                 and all(selected[k] == saved["after"][k] for k in ("fp", "fn"))))
 
 
-def evaluate(service, jobs, pid, sid, splits):
+def evaluate(service, jobs, pid, sid, splits, adaptive_budget):
     tune, test = splits["tune"], splits["test"]
     for file, label in tune.items():
         service.feedback.add_regression(pid, sample=file, expected_verdict=label)
@@ -75,10 +75,14 @@ def evaluate(service, jobs, pid, sid, splits):
     before = retest()
     joint = complete(jobs, joint_review.submit(service, jobs, sid, before["evidence_id"]))
     patches = before.get("diagnosis", {}).get("patches", [])
-    changes, trials, after = {}, [], before
+    changes, trials, after, adaptive = {}, [], before, None
     if patches and before["ok"] and before["ng"]:
-        result = complete(jobs, service.submit(jobs, sid, patches, expected_context=before["context_id"]))
+        options = (dict(adaptive_budget=adaptive_budget, evidence_id=before["evidence_id"])
+                   if adaptive_budget else dict(patches=patches))
+        result = complete(jobs, service.submit(jobs, sid, expected_context=before["context_id"], **options))
         report = service.get(sid, result["experiment_id"])
+        if adaptive_budget:
+            adaptive = {k: report["adaptive"][k] for k in ("budget", "used", "rounds", "stop")}
         trials = [{k: row[k] for k in ("index", "changes", "fp", "fn")} for row in report["rows"]]
         if report["recommended"] is not None:
             service.adopt(sid, report["id"])
@@ -112,13 +116,13 @@ def evaluate(service, jobs, pid, sid, splits):
                              for sample in g["examples"] if "image_quality" in sample],
                     gate=joint["plan"]["gate_status"], candidates=patches),
         workflow=dict(trials=trials, candidate_count=max(0, len(trials) - 1), changes=changes,
-                      experience_replay=experience),
+                      experience_replay=experience, adaptive=adaptive),
         test=dict(before=old, after=new, delta_fp=new["fp"] - old["fp"], delta_fn=new["fn"] - old["fn"],
                   regressed=any(new[k] > old[k] for k in ("fp", "fn"))),
     )
 
 
-def run_case(name, manifest=None):
+def run_case(name, manifest=None, *, adaptive_budget=None):
     with TemporaryDirectory(prefix="iva-bench-") as temp:
         root = Path(temp)
         projects = ProjectStore(root)
@@ -134,7 +138,7 @@ def run_case(name, manifest=None):
         sid = solutions.create(pid, "benchmark", SPEC).id
         jobs = JobManager(max_workers=2, state_dir=root / "jobs")
         try:
-            return dict(case=name, dataset_hash=digest, **evaluate(service, jobs, pid, sid, splits))
+            return dict(case=name, dataset_hash=digest, **evaluate(service, jobs, pid, sid, splits, adaptive_budget))
         finally:
             jobs.shutdown(wait=True)
 
@@ -145,11 +149,12 @@ def main():
     source.add_argument("--manifest", type=Path)
     source.add_argument("--case", choices=CASES)
     parser.add_argument("--output", type=Path, help="另存 JSON 报告")
+    parser.add_argument("--adaptive-budget", type=int, choices=range(1, 9), help="启用多轮调参，指定每个场景的候选上限")
     args = parser.parse_args()
     try:
-        cases = [run_case("external", args.manifest)] if args.manifest else [
-            run_case(name) for name in ([args.case] if args.case else CASES)]
-        report = dict(schema=5, model=MODEL, cases=cases)
+        names = ["external"] if args.manifest else ([args.case] if args.case else CASES)
+        cases = [run_case(name, args.manifest, adaptive_budget=args.adaptive_budget) for name in names]
+        report = dict(schema=6, model=MODEL, adaptive_budget=args.adaptive_budget, cases=cases)
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             with args.output.open("x", encoding="utf-8") as stream:

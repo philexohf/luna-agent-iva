@@ -3,12 +3,14 @@
 from datetime import datetime
 
 from . import experience
+from .adaptive import AdaptiveSearch
 from .diagnosis import diagnose
 from .evaluation import build_snapshot, norm_verdict, save_snapshot, verify_snapshot
 from .feedback import FeedbackStore
 from .quality import quality_gate
 from .requirements import assess_requirements
 from .strategy import review_steps
+from .runs import inspection_scope
 from .samples import publish_once
 from .util import canonical_json, file_sha256, read_json, safe_segment, stable_hash
 from .vision.runner import MAX_IMAGES_PER_RUN, ULTRALYTICS_FRAMEWORKS, normalize_params, verified_run
@@ -177,7 +179,7 @@ class Experiments:
         return experience.save(self, sid, expected_id)
 
     def submit(self, jobs, sid, patches=None, *, expected_version=None, expected_context=None,
-               baseline_only=False, experience_id=None):
+               baseline_only=False, experience_id=None, adaptive_budget=None, evidence_id=None):
         context, labels, bindings, base, framework = self._inputs(sid)
         if expected_version is not None and expected_version != context["version"]:
             raise ValueError("方案版本已变化，请刷新后再开始实验")
@@ -185,6 +187,28 @@ class Experiments:
             raise ValueError("预检后方案、模型或回归集已变化，请刷新预检后重新确认")
         if not isinstance(baseline_only, bool) or (baseline_only and patches is not None):
             raise ValueError("baseline_only 必须为布尔值，单独复测时不能指定候选")
+        if adaptive_budget is not None or evidence_id is not None:
+            if type(adaptive_budget) is not int or not 1 <= adaptive_budget <= 8:
+                raise ValueError("多轮实验预算必须是 1 至 8 的整数")
+            if patches is not None or baseline_only or experience_id is not None:
+                raise ValueError("多轮实验不能同时指定候选、经验或单独复测")
+            if not expected_context or not evidence_id:
+                raise ValueError("多轮实验需要预检标识和复测证据")
+            if len(set(labels.values())) < 2 or len(set(bindings.values())) != len(labels):
+                raise ValueError("多轮实验需要去重且同时包含 OK 和 NG 的回归集")
+            review = self.review(sid)
+            if review.get("context_id") != expected_context or review.get("evidence_id") != evidence_id:
+                raise ValueError("复测证据已变化，请刷新后重新确认")
+            if not review.get("diagnosis", {}).get("patches"):
+                raise ValueError("没有可试跑的诊断候选，请先核查样本")
+            scope = inspection_scope(self.projects.get(context["project_id"], owner=self.uid).spec)
+            if self.vision.get_run(review["run_id"], user_id=self.uid).scope_hash != scope:
+                raise ValueError("工况已变化，请重新复测当前版本")
+            search = AdaptiveSearch(adaptive_budget, review, base, framework, scope)
+            return jobs.submit(lambda job: self._execute(job, context, labels, bindings, [base], search=search),
+                               owner=self.uid, kind="experiment", reuse_active=True,
+                               metadata={**context, "adaptive_budget": adaptive_budget,
+                                         "evidence_id": evidence_id, "trials": adaptive_budget + 1})
         if experience_id is not None:
             if not expected_context or patches is not None or baseline_only:
                 raise ValueError("复用经验需要预检标识，不能同时指定其他候选或单独复测")
@@ -210,14 +234,20 @@ class Experiments:
             raise ValueError("回归样本未完全匹配，实验无效")
         return run, snapshot
 
-    def _execute(self, job, context, labels, bindings, params, experience_id=None):
+    def _execute(self, job, context, labels, bindings, params, experience_id=None, *, search=None):
         sid = context["solution_id"]
         rows = []
         baseline_errors = set()
-        for index, trial in enumerate(params):
+        maximum = search.budget + 1 if search else len(params)
+        for index in range(maximum):
             if job.cancel_event.is_set():
                 raise ValueError("实验已取消")
-            job.update(index / len(params), f"参数试跑 {index + 1}/{len(params)}")
+            if search:
+                if self._inputs(sid)[0] != context or inspection_scope(
+                        self.projects.get(context["project_id"], owner=self.uid).spec) != search.scope:
+                    raise ValueError("多轮实验输入已变化，请刷新后重新确认")
+            trial = params[index]
+            job.update(index / maximum, f"参数试跑 {index + 1}/{maximum}")
             rid = self.vision.run(project_id=context["project_id"], user_id=self.uid,
                                   model_id=context["model_id"], images=sorted(labels), params=trial,
                                   solution_id=sid if index == 0 else None, device="auto",
@@ -232,13 +262,25 @@ class Experiments:
                              fixed=sorted(baseline_errors - errors), introduced=sorted(errors - baseline_errors),
                              changes={k: v for k, v in trial.items() if params[0][k] != v},
                              **{k: snapshot["metrics"][k] for k in ("fn", "fp", "accuracy", "recall", "precision")}))
+            if search:
+                if job.cancel_event.is_set():
+                    raise ValueError("实验已取消")
+                if run.scope_hash != search.scope:
+                    raise ValueError("工况已变化，请重新实验")
+                following = search.advance(run, labels, lambda i: self.vision.sample_bytes(run, i, self.uid), errors)
+                if following is None:
+                    break
+                params.append(following)
         if self._inputs(sid)[0] != context or job.cancel_event.is_set():
             raise ValueError("实验已取消或输入已变化，请重新实验")
         baseline = rows[0]
         rows.sort(key=lambda r: (r["fn"], r["fp"], len(r["changes"]), r["index"]))
         best = next((r for r in rows if r["fn"] <= baseline["fn"] and r["fp"] <= baseline["fp"]
                      and r["fn"] + r["fp"] < baseline["fn"] + baseline["fp"]), None)
-        if len(rows) == 1:
+        if search:
+            best = next((row for row in rows if row["index"] == search.best), None) if search.best else None
+            note = ("推荐候选未引入新误判。" if best else "无安全改善，保留原方案。") + search.stop
+        elif len(rows) == 1:
             note = "仅复测当前版本，请查看回归检查与误判分布"
         elif len(set(labels.values())) < 2:
             best = None
@@ -247,6 +289,10 @@ class Experiments:
             note = "误检与漏检均未增加，至少一项减少" if best else "无明确改善，保留原方案"
         body = dict(context=context, rows=rows, recommended=best["index"] if best else None,
                     note=note, job_id=job.job_id, created_at=datetime.now().astimezone().isoformat())
+        if search:
+            if inspection_scope(self.projects.get(context["project_id"], owner=self.uid).spec) != search.scope:
+                raise ValueError("工况已变化，请重新实验")
+            body["adaptive"] = search.summary()
         if experience_id:
             body["experience_id"] = experience_id
         eid = "exp_" + stable_hash(body)
@@ -279,6 +325,9 @@ class Experiments:
         context, labels, bindings, _, _ = self._inputs(sid)
         if data["context"] != context:
             raise ValueError("方案、模型或回归集已变化，请重新实验")
+        if data.get("adaptive") and data["adaptive"]["scope"] != inspection_scope(
+                self.projects.get(context["project_id"], owner=self.uid).spec):
+            raise ValueError("工况已变化，请重新实验")
         trials = {r["index"]: r for r in data["rows"]}
         for row in (trials[0], trials[data["recommended"]]):
             run, snapshot = self._score(context, row["run_id"], labels, bindings, row["params"])

@@ -132,6 +132,7 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
   const [history, setHistory] = useState<Experiment[]>([])
   const [target, setTarget] = useState<ReviewTarget>()
   const [selected, setSelected] = useState('')
+  const [budget, setBudget] = useState(4)
   const [custom, setCustom] = useState('')
   const [revision, setRevision] = useState(0)
   const report = history.find(e => e.id === selected) ?? history[0]
@@ -239,6 +240,27 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
     })
   }
 
+  function startAdaptive() {
+    const context = review?.context_id
+    const evidence = review?.evidence_id
+    if (!context || !evidence || disabled) return
+    Modal.confirm({
+      title: '确认多轮调参预算？',
+      content: <div>
+        <p>在 v{version} 的 {review.unique_images} 张回归图上复测一次基线，再试跑最多 {budget} 组候选，共不超过 {budget + 1} 次完整检测。</p>
+        <p>从诊断建议出发，每轮调整一个参数。只沿修复误判且未新增错误的方向继续，可能组合多轮改动。遇到新增错误时回退并尝试其他候选或缩小步长。</p>
+        <p>可取消。只保存运行和评估记录，采用结果需要另外确认。</p>
+      </div>,
+      okText: '开始多轮调参', cancelText: '取消',
+      async onOk() {
+        setBusy(true)
+        try { setJob((await endpoints.startAdaptive(sid, version, context, evidence, budget)).job) }
+        catch (e) { onError(e); setRevision(n => n + 1) }
+        finally { setBusy(false) }
+      },
+    })
+  }
+
   function adopt() {
     if (!best || stale || !review?.ready) return
     Modal.confirm({
@@ -333,7 +355,18 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
           onClick={() => start(review.diagnosis!.patches)}>确认实验计划…</Button>
         <span className="muted"> 仅使用上面的建议，逐组与当前版本对照。</span>
       </section>}
-      <p>留空自动搜索，或填写最多 8 组参数补丁。每组都从当前版本开始。</p>
+      {!!review?.diagnosis?.patches.length && review.evidence_id && <section className="card" style={{ marginBlock: 12 }}>
+        <strong>多轮调参</strong>
+        <p>根据每轮剩余误判选择下一组参数。回归集误判清零、没有可用候选或预算耗尽时结束。</p>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          候选上限
+          <Select aria-label="多轮调参候选上限" value={budget} disabled={disabled} onChange={setBudget}
+            options={Array.from({ length: 8 }, (_, i) => ({ value: i + 1, label: (i + 1) + ' 组' }))} />
+          <Button disabled={disabled || reviewing || !review.ok || !review.ng || review.unique_images !== review.ok + review.ng}
+            onClick={startAdaptive}>确认多轮调参…</Button>
+        </div>
+      </section>}
+      <p>单轮实验可留空自动搜索，或填写最多 8 组参数补丁。每组都从当前版本开始。</p>
       <Input.TextArea rows={2} disabled={busy || !!job} value={custom} onChange={e => setCustom(e.target.value)}
         placeholder={'例如 [{"min_area":8},{"min_area":32}]，YOLO 可使用 [{"conf":0.35}]'} />
       <div style={{ marginBlock: 12 }}>
@@ -348,6 +381,19 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
           options={history.map(e => ({ value: e.id, label: e.created_at.slice(0, 19).replace('T', ' ') +
             ' · v' + e.context.version + ' · ' + e.context.model_id + ' · ' + e.context.size + ' 张 · ' + e.id.slice(4, 12) }))} />
         {report.experience_id && <div className="mono" style={{ overflowWrap: 'anywhere' }}>来源经验 {report.experience_id}</div>}
+        {report.adaptive && <details open>
+          <summary>多轮调参 · 已试跑 {report.adaptive.used} / {report.adaptive.budget} 组候选</summary>
+          <ol>
+            {report.adaptive.rounds.slice(1).map(step => {
+              const row = report.rows.find(r => r.index === step.index)
+              return <li key={step.index} style={{ marginBlock: 8 }}>
+                {step.reason} · 从{step.parent ? '候选 ' + step.parent : '基线'}出发
+                <div>{row && changes(row)} · 本轮修复 {step.fixed}，新增 {step.introduced}</div>
+                <div>{step.decision}</div>
+              </li>
+            })}
+          </ol>
+        </details>}
         <p>{report.note}。按漏检、误检升序排列。调参结果需用独立样本复核。</p>
         <Table<Trial> size="small" pagination={false} rowKey="run_id" dataSource={report.rows}
           expandable={{

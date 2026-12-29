@@ -49,6 +49,14 @@ def test_offline_suite(tmp_path, monkeypatch):
     assert shift == run_case("shift")
 
 
+def test_adaptive_benchmark_is_reproducible_and_bounded():
+    row = run_case("faint_defect", adaptive_budget=4)
+    assert row == run_case("faint_defect", adaptive_budget=4)
+    assert row["workflow"]["adaptive"]["used"] == 1
+    assert row["test"]["after"]["fn"] == 0
+    assert run_case("only_ok", adaptive_budget=4)["workflow"]["adaptive"] is None
+
+
 def manifest(tmp_path):
     rows = []
     for i, level in enumerate((120, 45, 130, 48)):

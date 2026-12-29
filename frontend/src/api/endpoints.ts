@@ -398,6 +398,8 @@ export const endpoints = {
     apiPost<{ job: Job }>(`/api/solutions/${sid}/joint-review`, { confirm: true, evidence_id, route_id, approve_primary }),
   startJointReview: (sid: string, evidence_id: string, use_model = false, cross_review?: boolean) =>
     apiPost<{ job: Job }>(`/api/solutions/${sid}/joint-review`, { confirm: true, evidence_id, use_model, cross_review }),
+  startAdaptive: (sid: string, version: number, context_id: string, evidence_id: string, adaptive_budget: number) =>
+    apiPost<{ job: Job }>(`/api/solutions/${sid}/experiments`, { confirm: true, version, context_id, evidence_id, adaptive_budget }),
   startExperiment: (sid: string, version: number, candidates?: unknown[], context_id?: string, baseline_only?: boolean, experience_id?: string) =>
     apiPost<{ job: Job }>(`/api/solutions/${sid}/experiments`, { confirm: true, version, candidates, context_id, baseline_only, experience_id }),
   saveExperience: (sid: string, experience_id: string) =>

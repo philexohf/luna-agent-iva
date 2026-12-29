@@ -112,6 +112,110 @@ def test_stale_adoption(setup, change):
         Experiments(ag.solutions, ag.vision, "other").history(sol.id)
 
 
+def _adaptive_request(ag, sol, files, budget=4):
+    ag.vision.run(project_id=sol.project_id, solution_id=sol.id,
+                  model_id="builtin-anomaly-v1", images=files)
+    service = Experiments(ag.solutions, ag.vision, "default")
+    review = service.review(sol.id)
+    return service, dict(confirm=True, context_id=review["context_id"],
+                         evidence_id=review["evidence_id"], adaptive_budget=budget)
+
+
+@pytest.mark.parametrize("budget", [1, 4])
+def test_adaptive_budget_and_explicit_adoption(setup, budget):
+    ag, client, sol, ws = setup
+    Image.new("L", (48, 48), 60).save(ws / "second.png")
+    ag.feedback.add_regression(sol.project_id, sample="second.png", expected_verdict="NG")
+    service, body = _adaptive_request(ag, sol, ["ok.png", "ng.png", "second.png"], budget)
+    url = f"/api/solutions/{sol.id}/experiments"
+    for invalid in ({"confirm": False}, {"adaptive_budget": True}, {"adaptive_budget": 9},
+                    {"adaptive_budget": 0}, {"baseline_only": True}, {"candidates": []},
+                    {"experience_id": "old"}, {"context_id": "old"}, {"evidence_id": "old"}):
+        assert client.post(url, json={**body, **invalid}).status_code == 400
+    response = client.post(url, json=body)
+    assert response.status_code == 200, response.text
+    job = ag.jobs.wait(response.json()["job"]["id"], timeout=15)
+    assert job.status == "succeeded", job.error
+    report = service.get(sol.id, job.result["experiment_id"])
+    search = report["adaptive"]
+    assert search["budget"] == budget
+    assert search["used"] == report["recommended"] == min(2, budget)
+    assert len(report["rows"]) == search["used"] + 1
+    assert report["rows"][0]["fn"] == (1 if budget == 1 else 0)
+    assert ("用完" if budget == 1 else "清零") in search["stop"]
+    if budget > 1:
+        assert search["rounds"][2]["parent"] == 1
+        assert report["rows"][0]["changes"] == {"dark_threshold": 70}
+    assert ag.solutions.get(sol.id).version == 1
+    assert client.post(url + "/" + report["id"] + "/adopt", json={}).status_code == 400
+    assert service.adopt(sol.id, report["id"]).version == 2
+
+
+def test_adaptive_rolls_back_and_refines_without_new_errors(setup):
+    ag, client, sol, ws = setup
+    Image.new("L", (48, 48), 50).save(ws / "edge.png")
+    ag.feedback.add_regression(sol.project_id, sample="edge.png", expected_verdict="OK")
+    service, body = _adaptive_request(ag, sol, ["ok.png", "ng.png", "edge.png"])
+    url = f"/api/solutions/{sol.id}/experiments"
+    response = client.post(url, json=body)
+    job = ag.jobs.wait(response.json()["job"]["id"], timeout=15)
+    assert job.status == "succeeded", job.error
+    report = service.get(sol.id, job.result["experiment_id"])
+    trace = report["adaptive"]["rounds"]
+    assert trace[1]["introduced"] == 1 and trace[2]["parent"] == 0
+    assert trace[-1]["reason"].startswith("缩小步长")
+    assert report["rows"][0]["changes"] == {"dark_threshold": 47.5}
+    assert report["rows"][0]["introduced"] == []
+    assert report["recommended"] == 3
+
+
+def test_adaptive_stops_on_changed_inputs(setup, monkeypatch):
+    ag, _, sol, ws = setup
+    service, body = _adaptive_request(ag, sol, ["ok.png", "ng.png"])
+    original = ag.vision.run
+    calls = []
+
+    def changed(**kwargs):
+        calls.append(kwargs)
+        rid = original(**kwargs)
+        Image.new("L", (48, 48), 122).save(ws / "ok.png")
+        return rid
+
+    monkeypatch.setattr(ag.vision, "run", changed)
+    job = service.submit(ag.jobs, sol.id, adaptive_budget=4, expected_context=body["context_id"],
+                         evidence_id=body["evidence_id"])
+    assert ag.jobs.wait(job.id, timeout=15).status == "failed"
+    assert len(calls) == 1 and not service.history(sol.id)
+
+
+def test_adaptive_exhaustion_and_no_automatic_promotion(setup):
+    ag, _, sol, ws = setup
+    Image.new("L", (48, 48), 95).save(ws / "ng.png")
+    ag.feedback.add_regression(sol.project_id, sample="ng.png", expected_verdict="NG")
+    service, body = _adaptive_request(ag, sol, ["ok.png", "ng.png"])
+    job = service.submit(ag.jobs, sol.id, adaptive_budget=8, expected_context=body["context_id"],
+                         evidence_id=body["evidence_id"])
+    done = ag.jobs.wait(job.id, timeout=15)
+    assert done.status == "succeeded", done.error
+    report = service.get(sol.id, done.result["experiment_id"])
+    assert report["recommended"] is None
+    assert report["adaptive"]["used"] == 2
+    assert "补充困难样本" in report["adaptive"]["stop"]
+    assert ag.solutions.get(sol.id).version == 1
+
+
+def test_adaptive_refuses_changed_scope_on_adoption(setup):
+    ag, _, sol, _ = setup
+    service, body = _adaptive_request(ag, sol, ["ok.png", "ng.png"])
+    job = service.submit(ag.jobs, sol.id, adaptive_budget=4, expected_context=body["context_id"],
+                         evidence_id=body["evidence_id"])
+    done = ag.jobs.wait(job.id, timeout=15)
+    assert done.status == "succeeded", done.error
+    ag.projects.update_spec(sol.project_id, {"lighting": "changed"})
+    with pytest.raises(ValueError, match="工况已变化"):
+        service.adopt(sol.id, done.result["experiment_id"])
+
+
 def test_no_gain_and_limits(setup):
     ag, _, sol, _ = setup
     service = Experiments(ag.solutions, ag.vision, "default")
@@ -129,9 +233,14 @@ def test_no_gain_and_limits(setup):
     assert json.loads(tools["experiment_list"].handler({"solution_id": sol.id}))["experiments"]
 
 
-def test_cancel_never_recommends_partial_result(setup, monkeypatch):
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_cancel_never_recommends_partial_result(setup, monkeypatch, adaptive):
     ag, _, sol, _ = setup
     service = Experiments(ag.solutions, ag.vision, "default")
+    options = {}
+    if adaptive:
+        service, body = _adaptive_request(ag, sol, ["ok.png", "ng.png"])
+        options = dict(adaptive_budget=4, expected_context=body["context_id"], evidence_id=body["evidence_id"])
     entered = threading.Event()
     original = ag.vision.run
 
@@ -141,9 +250,9 @@ def test_cancel_never_recommends_partial_result(setup, monkeypatch):
         return original(**kwargs)
 
     monkeypatch.setattr(ag.vision, "run", delayed)
-    job = service.submit(ag.jobs, sol.id)
+    job = service.submit(ag.jobs, sol.id, **options)
     assert entered.wait(5)
-    assert service.submit(ag.jobs, sol.id).id == job.id
+    assert service.submit(ag.jobs, sol.id, **options).id == job.id
     tool = ag.tool_map["experiment_list"]
     assert json.loads(tool.handler({"solution_id": sol.id}))["active"]["id"] == job.id
     ag.jobs.cancel(job.id)

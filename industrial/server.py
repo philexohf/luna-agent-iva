@@ -1224,7 +1224,8 @@ def build_app(
             job = Experiments(solutions, ag.vision, uid).submit(
                 ag.jobs, sid, body.get("candidates"), expected_version=body.get("version"),
                 expected_context=body.get("context_id"), baseline_only=body.get("baseline_only", False),
-                experience_id=body.get("experience_id")
+                experience_id=body.get("experience_id"), adaptive_budget=body.get("adaptive_budget"),
+                evidence_id=body.get("evidence_id")
             )
             return {"job": job.to_dict()}
         except KeyError as exc:

@@ -308,6 +308,13 @@ export interface ExperimentReview {
 }
 
 export interface Experiment {
+  adaptive?: {
+    budget: number
+    used: number
+    stop: string
+    evidence_id: string
+    rounds: Array<{ index: number; parent: number; reason: string; decision: string; fixed: number; introduced: number }>
+  }
   experience_id?: string
   context_id: string
   id: string

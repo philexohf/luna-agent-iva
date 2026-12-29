@@ -5,6 +5,15 @@ import { loadInspection } from './inspection'
 
 afterEach(() => vi.unstubAllGlobals())
 
+it('binds adaptive approval to the selected evidence and candidate budget', async () => {
+  const request = vi.fn(async (_url: string, _init: RequestInit) => new Response('{}'))
+  vi.stubGlobal('fetch', request)
+  await endpoints.startAdaptive('sol', 2, 'ctx', 'ev', 4)
+  expect(JSON.parse(String(request.mock.calls[0][1].body))).toEqual({
+    confirm: true, version: 2, context_id: 'ctx', evidence_id: 'ev', adaptive_budget: 4,
+  })
+})
+
 it('requests an optional, explicitly selected batch baseline', async () => {
   const request = vi.fn(async (_url: string) => new Response('{}'))
   vi.stubGlobal('fetch', request)
