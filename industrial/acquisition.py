@@ -165,7 +165,7 @@ class AcquisitionService:
                 return cfg
         raise ValueError(f"参数错误: 相机不存在: {camera_id}")
 
-    def list_cameras(self) -> list[dict[str, Any]]:
+    def list_cameras(self, *, passive: bool = False) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         for cfg in self._configs:
             cid = str(cfg.get("id"))
@@ -175,8 +175,12 @@ class AcquisitionService:
             status: dict[str, Any] = {}
             if adapter is not None:
                 try:
-                    status = adapter.get_status()
-                    available = bool(cfg.get("enabled", True)) and status.get("connected", True) is not False
+                    if passive:
+                        status = {"connected": adapter.observed_connection()}
+                        available = bool(cfg.get("enabled", True)) and status["connected"]
+                    else:
+                        status = adapter.get_status()
+                        available = bool(cfg.get("enabled", True)) and status.get("connected", True) is not False
                 except Exception as exc:  # noqa: BLE001
                     error = f"{type(exc).__name__}: {exc}"
             items.append({

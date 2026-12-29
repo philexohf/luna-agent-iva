@@ -183,12 +183,18 @@ class WebcamCameraAdapter(CameraAdapter):
             },
         )
 
-    def _probe(self) -> bool:
-        now = time.monotonic()
+    def observed_connection(self) -> bool | None:
         if self._opened and self._cap is not None:
             return True
-        if self._last_probe_ok is not None and now - self._last_probe_at < 5.0:
+        if time.monotonic() - self._last_probe_at < 5.0:
             return self._last_probe_ok
+        return None
+
+    def _probe(self) -> bool:
+        cached = self.observed_connection()
+        if cached is not None:
+            return cached
+        now = time.monotonic()
         cap = None
         try:
             cv2 = self._cv2()

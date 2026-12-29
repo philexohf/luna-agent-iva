@@ -26,6 +26,7 @@ from .session import SessionStore
 from .skills import SkillStore
 from .solution import SolutionStore
 from .tools import make_tools
+from .system_info import industrial_system_tools
 from .util import stable_hash
 from .vision.models import VisionModelRegistry
 from .vision.runner import VisionRunner
@@ -126,6 +127,7 @@ class IndustrialAgent(AgentCore):
         self.runs = run_store or RunStore(self.projects)
         self.sessions = session_store or SessionStore(self.projects)
         self.mcp = mcp_manager or MCPManager(self.base_dir / "mcp" / "servers.json")
+        self.search_state: Callable[[], str] | None = None
         self.vision_registry = vision_registry or VisionModelRegistry(self.base_dir)
         self.vision = vision_runner or VisionRunner(self.projects, self.runs, self.vision_registry)
         self.jobs = job_manager or JobManager(max_workers=2, state_dir=self.base_dir / "jobs")
@@ -205,7 +207,7 @@ class IndustrialAgent(AgentCore):
                 workspace = str(self.projects.workspace(self.current_project_id, owner=self.user_id))
             except KeyError:
                 workspace = str(self.base_dir / "projects" / "_unassigned")
-        return make_tools(
+        tools = make_tools(
             projects=self.projects,
             solutions=self.solutions,
             runs=self.runs,
@@ -230,6 +232,7 @@ class IndustrialAgent(AgentCore):
             delegate=getattr(self.llm, "delegate", None),
             review_llm=self.llm,
         )
+        return tools + industrial_system_tools(self, lambda: _prompt_section("system_overview.md"))
 
     def _approval_scope_key(self, name: str, args: dict[str, Any]) -> str | None:
         if not name.startswith("mcp__"):

@@ -162,6 +162,13 @@ class SearchService:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
 
+    def observed_state(self) -> str:
+        """Report the supervisor's view without probing the external service."""
+        with self._lock:
+            if self._state == "running" and self._proc is not None and self._proc.poll() is not None:
+                return "failed"
+            return self._state
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             generation = self._generation

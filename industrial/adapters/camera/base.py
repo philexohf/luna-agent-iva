@@ -52,6 +52,10 @@ class CameraAdapter(ABC):
     def grab(self, timeout: float = 5.0) -> CameraFrame:
         """抓取一帧；失败/超时抛 CameraError。"""
 
+    def observed_connection(self) -> bool | None:
+        """Return a recent observation without opening or probing hardware."""
+        return None
+
     @abstractmethod
     def get_status(self) -> dict[str, Any]:
         """返回设备状态（是否打开、参数、连接健康等）。"""

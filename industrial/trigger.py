@@ -111,7 +111,7 @@ class TriggerService:
         if not adapter.connected:
             adapter.connect()
 
-    def list_plcs(self) -> list[dict[str, Any]]:
+    def list_plcs(self, *, passive: bool = False) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         for cfg in self._configs:
             pid = str(cfg.get("id"))
@@ -120,7 +120,7 @@ class TriggerService:
             error = None
             if adapter is not None:
                 try:
-                    status = adapter.get_status()
+                    status = {"connected": adapter.connected} if passive else adapter.get_status()
                 except Exception as exc:  # noqa: BLE001
                     error = f"{type(exc).__name__}: {exc}"
             enabled = bool(cfg.get("enabled", True))

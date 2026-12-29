@@ -79,26 +79,28 @@ class SkillStore:
 
     # ---------- 目录 ----------
 
-    def global_dir(self) -> Path:
+    def global_dir(self, *, create: bool = True) -> Path:
         path = self.base_dir / "skills"
-        path.mkdir(parents=True, exist_ok=True)
+        if create:
+            path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def project_dir(self, project_id: str, *, owner: str | None = None) -> Path:
+    def project_dir(self, project_id: str, *, owner: str | None = None, create: bool = True) -> Path:
         self.projects.get(project_id, owner=owner)
         path = self.base_dir / "projects" / safe_segment(project_id, "project_id") / "skills"
-        path.mkdir(parents=True, exist_ok=True)
+        if create:
+            path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def _scope_dir(self, scope: str, project_id: str | None, user_id: str | None) -> Path:
+    def _scope_dir(self, scope: str, project_id: str | None, user_id: str | None, *, create: bool = True) -> Path:
         if scope == "builtin":
             return self.builtin_dir
         if scope == "global":
-            return self.global_dir()
+            return self.global_dir(create=create)
         if scope == "project":
             if not project_id:
                 raise ValueError("参数错误: 项目级技能需要 project_id")
-            return self.project_dir(project_id, owner=user_id)
+            return self.project_dir(project_id, owner=user_id, create=create)
         raise ValueError("参数错误: scope 只支持 builtin / global / project")
 
     @staticmethod
@@ -135,7 +137,7 @@ class SkillStore:
         }
 
     def _scan(self, scope: str, project_id: str | None, user_id: str | None) -> list[dict[str, Any]]:
-        directory = self._scope_dir(scope, project_id, user_id)
+        directory = self._scope_dir(scope, project_id, user_id, create=False)
         if not directory.is_dir():
             return []
         items = [self._entry(scope, p) for p in sorted(directory.glob(f"*{_ALLOWED_SUFFIX}")) if p.is_file()]

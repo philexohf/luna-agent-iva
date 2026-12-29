@@ -386,6 +386,17 @@ class MCPManager:
             "tools": [t["name"] for t in tools],
         }
 
+    def cached_health(self, server_id: str) -> str:
+        """Read the availability gate without probing or refreshing its cache."""
+        hit = self._health.get(server_id)
+        if hit is None:
+            return "unchecked"
+        if time.monotonic() - hit[0] >= self._health_ttl:
+            return "stale"
+        if not hit[1]:
+            return "unavailable"
+        return "available" if self._last_good.get(server_id) == hit[0] else "grace"
+
     def is_available(self, server_id: str) -> bool:
         now = time.monotonic()
         hit = self._health.get(server_id)

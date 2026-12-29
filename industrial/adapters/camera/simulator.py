@@ -87,6 +87,9 @@ class SimulatedCameraAdapter(CameraAdapter):
             },
         )
 
+    def observed_connection(self) -> bool:
+        return self._connected
+
     def get_status(self) -> dict[str, Any]:
         return {
             "camera_id": self.camera_id,
