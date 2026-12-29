@@ -79,6 +79,40 @@ export interface EvaluationRecord {
   }
 }
 
+export interface BatchProfile {
+  run_id: string
+  total: number
+  unique: number
+  duplicates: number
+  labeled_ok: number
+  labeled_ng: number
+  coverage: number
+  predicted_ng_rate: number
+  fp: number | null
+  fn: number | null
+  fpr: number | null
+  fnr: number | null
+  sampled: number
+  median_gray: number
+  bright_fraction: number
+  dark_fraction: number
+  highlight_rate: number
+  focus_count: number
+  median_focus: number | null
+}
+
+export interface BatchReport {
+  current: BatchProfile
+  baseline: BatchProfile | null
+  warnings: string[]
+  comparison: {
+    gray_tv: number
+    shared: number
+    same_model_and_params: boolean
+    delta: Record<string, number | null>
+  } | null
+}
+
 export interface RunRecord {
   id: string
   project_id: string

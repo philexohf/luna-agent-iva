@@ -43,6 +43,7 @@ from .util import (
     stable_hash,
 )
 from .vision.runner import PARAM_DEFAULTS, ULTRALYTICS_FRAMEWORKS, VisionRunner, normalize_params, verified_run
+from .vision.batch import batch_report
 
 _FREE = CostHint(CostTier.FREE, note="本地只读或纯计算")
 _CHEAP = CostHint(CostTier.CHEAP, note="短时本地操作")
@@ -1538,6 +1539,15 @@ def make_tools(
             handler=_safe(vision_run),
             cost_hint=_GPU,
             approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="vision_batch_quality",
+            description="分析一次成功运行的批次质量，或与同项目另一批比较成像分布、样本重复、标注覆盖和误检漏检。只返回统计。",
+            parameters={"run_id": {"type": "string", "description": "当前运行 ID"},
+                        "baseline_id": {"type": "string", "optional": True, "description": "对照运行 ID"}},
+            handler=_safe(lambda args: _json(batch_report(
+                vision_runner, args["run_id"], args.get("baseline_id"), user_id=user_id))),
+            readonly=True, cost_hint=_CHEAP, approval_tier=ApprovalTier.ALLOW,
         ),
         Tool(
             name="vision_inspect_sample",

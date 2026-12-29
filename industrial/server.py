@@ -49,6 +49,7 @@ from .runs import RunStore
 from .solution import SolutionStore
 from .util import file_sha256, now_iso, resolve_within, safe_segment
 from .vision.models import VisionModel
+from .vision.batch import batch_report
 from .evaluation import history as evaluation_history
 from . import joint_review, review_routing
 from .experiments import Experiments
@@ -1060,6 +1061,16 @@ def build_app(
             return _agent_for(uid).vision.inspect_sample(run_id, file, user_id=uid)
         except (KeyError, VisionError, OSError, ValueError) as exc:
             raise HTTPException(404, "运行记录或原始样本不可用") from exc
+
+    @app.get("/api/runs/{run_id}/batch-quality")
+    def batch_quality(request: Request, run_id: str, baseline_id: str | None = None):
+        uid = _uid(request)
+        try:
+            return batch_report(_agent_for(uid).vision, run_id, baseline_id, user_id=uid)
+        except KeyError as exc:
+            raise HTTPException(404, "执行记录不存在") from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.get("/api/runs/{run_id}/evaluations")
     def get_evaluations(request: Request, run_id: str):

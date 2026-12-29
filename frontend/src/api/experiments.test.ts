@@ -5,6 +5,17 @@ import { loadInspection } from './inspection'
 
 afterEach(() => vi.unstubAllGlobals())
 
+it('requests an optional, explicitly selected batch baseline', async () => {
+  const request = vi.fn(async (_url: string) => new Response('{}'))
+  vi.stubGlobal('fetch', request)
+  await endpoints.batchQuality('current')
+  await endpoints.batchQuality('current', 'a&b')
+  expect(request.mock.calls.map(([path]) => path)).toEqual([
+    '/api/runs/current/batch-quality',
+    '/api/runs/current/batch-quality?baseline_id=a%26b',
+  ])
+})
+
 it('pins the selected solution version and separates trial approval from adoption', async () => {
   const request = vi.fn(async (_url: string, _init: RequestInit) => new Response('{}'))
   vi.stubGlobal('fetch', request)

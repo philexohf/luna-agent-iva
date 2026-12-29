@@ -16,6 +16,8 @@ def test_offline_suite(tmp_path, monkeypatch):
     assert rows.keys() == CASES.keys()
     for name, row in rows.items():
         assert len(set(row["review"]["roles"])) == 4
+        assert row["drift"]["shared"] == 0 and row["drift"]["test_sampled"] == 4
+        assert 0 <= row["drift"]["gray_tv"] <= 1
         assert row["review"]["gate"] == row["tune"]["before"]["gate"]
         assert row["test"]["regressed"] == (name == "shift")
         if name in ("clean", "only_ok"):

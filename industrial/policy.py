@@ -32,6 +32,7 @@ _RISK_MATRIX: dict[str, dict[str, Any]] = {
     "experiment_adopt": {"level": RISK_PRODUCTION, "confirm": True, "why": "采用实验参数生成方案新版本"},
     "vision_run": {"level": RISK_COMPUTE, "confirm": True, "why": "批量/GPU 推理占用算力并写执行记录"},
     "vision_inspect_sample": {"level": RISK_READ, "confirm": False, "why": "读取已校验样本的检测证据"},
+    "vision_batch_quality": {"level": RISK_READ, "confirm": False, "why": "读取同项目运行快照和回归标注，比较批次统计"},
     "vision_overlay": {"level": RISK_READ, "confirm": False, "why": "生成派生叠加图"},
     "vision_metrics": {"level": RISK_READ, "confirm": False, "why": "只读指标"},
     "solution_create": {"level": RISK_PARAM, "confirm": True, "why": "创建方案"},

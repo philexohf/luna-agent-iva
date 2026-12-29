@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Button, Image, Input, Modal, Progress, Table, Tag, message } from 'antd'
 import { endpoints } from '../api/endpoints'
+import { BatchQuality } from './BatchQuality'
 import type { EvaluationRecord, Job, RunRecord } from '../api/types'
 
 interface Props {
@@ -184,6 +185,8 @@ export function RunsTab({ projectId, refreshTick, onUnauthorized }: Props) {
               <span className="k">spec_hash</span><span className="mono">{detail.spec_hash}</span>
               {detail.error && (<><span className="k">错误</span><span style={{ color: '#f87171' }}>{detail.error}</span></>)}
             </div>
+            {detail.status === 'succeeded' &&
+              <BatchQuality key={detail.id} current={detail} runs={runs} onError={handleErr} />}
             <Table
               size="small"
               pagination={false}

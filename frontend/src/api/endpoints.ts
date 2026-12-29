@@ -2,6 +2,7 @@ import { api, apiDelete, apiPatch, apiPost, getToken } from './client'
 import type {
   Artifact,
   AuditItem,
+  BatchReport,
   CameraInfo,
   CycleRecord,
   EvaluationRecord,
@@ -277,6 +278,9 @@ export const endpoints = {
     api<{ project_id: string; entries: RegressionEntry[] }>(`/api/projects/${pid}/regression`),
   addRegression: (pid: string, payload: Record<string, unknown>) =>
     apiPost<{ ok: boolean; entry: RegressionEntry }>(`/api/projects/${pid}/regression`, payload),
+  batchQuality: (runId: string, baseline?: string) =>
+    api<BatchReport>('/api/runs/' + encodeURIComponent(runId) + '/batch-quality' +
+      (baseline ? '?baseline_id=' + encodeURIComponent(baseline) : '')),
   inspectSample: (runId: string, file: string) =>
     api<SampleInspection>('/api/runs/' + encodeURIComponent(runId) + '/inspection?file=' + encodeURIComponent(file)),
   runSampleUrl: (runId: string, index: number) => `/api/runs/${runId}/samples/${index}`,

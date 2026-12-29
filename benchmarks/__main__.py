@@ -17,6 +17,7 @@ from luna_industrial.industrial.project import ProjectStore
 from luna_industrial.industrial.runs import RunStore
 from luna_industrial.industrial.solution import SolutionStore
 from luna_industrial.industrial.vision.models import VisionModelRegistry
+from luna_industrial.industrial.vision.batch import batch_report
 from luna_industrial.industrial.vision.runner import VisionRunner
 
 from .samples import CASES, prepare
@@ -67,7 +68,7 @@ def evaluate(service, jobs, pid, sid, splits):
         metrics = build_snapshot(run, test, "benchmark")["metrics"]
         if metrics["matched"] != len(test):
             raise RuntimeError("独立测试集未完整计分")
-        return {k: metrics[k] for k in ("tp", "tn", "fp", "fn", "accuracy", "precision", "recall",
+        return rid, {k: metrics[k] for k in ("tp", "tn", "fp", "fn", "accuracy", "precision", "recall",
                                         "false_positive_rate", "false_negative_rate")}
 
     before = retest()
@@ -87,15 +88,21 @@ def evaluate(service, jobs, pid, sid, splits):
     # Only expose holdout outcomes after selection. No retry based on the holdout.
     baseline = service.vision.get_run(before["run_id"])
     selected = service.vision.get_run(after["run_id"])
-    old = independent(baseline.params)
-    new = independent(selected.params) if changes else old
+    test_id, old = independent(baseline.params)
+    new = independent(selected.params)[1] if changes else old
+    batches = batch_report(service.vision, test_id, before["run_id"])
+    comparison = batches["comparison"]
+    drift = dict(gray_tv=comparison["gray_tv"], shared=comparison["shared"],
+                 tune_sampled=batches["baseline"]["sampled"], test_sampled=batches["current"]["sampled"],
+                 delta={k: comparison["delta"][k] for k in ("median_gray", "bright_fraction",
+                                                            "dark_fraction", "highlight_rate", "median_focus")})
 
     def tuning(review):
         gate = review["gate"]
         return dict(gate=gate["status"], fp=gate["candidate"]["fp"], fn=gate["candidate"]["fn"])
 
     return dict(
-        model_hash=baseline.model_hash, baseline_params=baseline.params,
+        model_hash=baseline.model_hash, baseline_params=baseline.params, drift=drift,
         tune=dict(ok=before["ok"], ng=before["ng"], before=tuning(before), after=tuning(after)),
         review=dict(mode="rules", roles=[r["name"] for r in joint["roles"]], decision=joint["decision"],
                     imaging=[dict(kind=g["kind"], **sample["image_quality"])
@@ -140,7 +147,7 @@ def main():
     try:
         cases = [run_case("external", args.manifest)] if args.manifest else [
             run_case(name) for name in ([args.case] if args.case else CASES)]
-        report = dict(schema=2, model=MODEL, cases=cases)
+        report = dict(schema=3, model=MODEL, cases=cases)
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             with args.output.open("x", encoding="utf-8") as stream:
