@@ -27,6 +27,12 @@ def test_offline_suite(tmp_path, monkeypatch):
                 "same_set": True, "candidate_count": 1, "reproduced": True,
             }
         assert row["tune"]["after"]["gate"] == ("fail" if name in ("only_ok", "blur") else "pass")
+    assert {name: row["review"]["strategy"][0]["code"] for name, row in rows.items()} == {
+        "clean": "validate", "glare": "highlight", "shift": "highlight", "blur": "soft",
+        "overexposed": "bright", "underexposed": "dark", "only_ok": "labels",
+        "faint_defect": "trial", "imbalanced": "trial",
+    }
+    assert len(rows["only_ok"]["review"]["strategy"]) == 1
     assert rows["glare"]["test"]["delta_fp"] == -1
     assert rows["faint_defect"]["test"]["delta_fn"] == -1
     assert rows["blur"]["test"]["after"]["fn"] == 1

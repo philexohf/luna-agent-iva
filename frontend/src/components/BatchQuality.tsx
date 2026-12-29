@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Button } from 'antd'
+import { Strategy } from './Strategy'
 import { endpoints } from '../api/endpoints'
 import type { BatchProfile, BatchReport, RunRecord } from '../api/types'
 
@@ -59,6 +60,7 @@ export function BatchQuality({ current, runs, onError }: Props) {
       <Button loading={busy} onClick={analyze}>{baseline ? '对比两批' : '分析本批'}</Button>
     </div>
     {report && <>
+      <Strategy steps={report.strategy} />
       {report.baseline && <div>对照 · {coverage(report.baseline)}</div>}
       <div>当前 · {coverage(report.current)}</div>
       {report.comparison && <p>灰度分布距离 {report.comparison.gray_tv}（0–1，越大差异越大）</p>}

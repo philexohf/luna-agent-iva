@@ -46,10 +46,12 @@ def image_quality(gray):
     hist = gray.histogram()
     total = sum(hist)
     dark, bright = sum(hist[:41]) / total, sum(hist[215:]) / total
-    hints = []
+    hints, signals = [], []
     if bright >= .6:
+        signals.append("bright")
         hints.append("画面整体偏亮，核对曝光和背景")
     if dark >= .6:
+        signals.append("dark")
         hints.append("画面整体偏暗，核对曝光和光源")
 
     width, height = gray.size
@@ -58,6 +60,7 @@ def image_quality(gray):
     pixels = np.asarray(gray.resize(size) if scale < 1 else gray, dtype=np.float32)
     patch = _highlight(pixels >= max(215, float(np.median(pixels)) + 60), gray.size)
     if patch:
+        signals.append("highlight")
         hints.append("局部高亮，核对反光、亮色结构或真实缺陷")
 
     # Compare second and first differences to reduce sensitivity to contrast.
@@ -71,6 +74,7 @@ def image_quality(gray):
             lap = sum(neighbors) - 4 * center
             focus = round(float((lap**2).mean()) / energy, 4)
     if focus is not None and focus < .25:
+        signals.append("soft")
         hints.append("边缘过渡平缓，核对失焦、运动模糊或表面纹理")
     return dict(dark_fraction=round(dark, 6), bright_fraction=round(bright, 6),
-                focus=focus, analysis_size=list(size), highlight=patch, hints=hints)
+                focus=focus, analysis_size=list(size), highlight=patch, hints=hints, signals=signals)

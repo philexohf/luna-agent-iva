@@ -25,6 +25,10 @@ it('filters baselines and clears the previous result when selection changes', as
     current: profile, baseline: { ...profile, run_id: 'old', fp: 0, fpr: 0 },
     comparison: { gray_tv: .5, shared: 0, same_model_and_params: true, delta: { fpr: .25 } },
     warnings: ['缺少 NG 标注'],
+    strategy: [
+      { code: 'labels', title: '补齐回归标注', evidence: '缺少一个类别', verify: '人工核对' },
+      { code: 'review', title: '对照样本', evidence: '存在误判', verify: '只复核原图' },
+    ],
   })
   const node = document.createElement('div')
   const root = createRoot(node)
@@ -42,8 +46,11 @@ it('filters baselines and clears the previous result when selection changes', as
     expect(request).toHaveBeenCalledWith('now', 'old')
     expect(node.textContent).toContain('+25.00 个百分点')
     expect(node.textContent).toContain('缺少 NG 标注')
+    expect(node.textContent).toContain('优先建议 · 补齐回归标注')
+    expect(node.querySelector('details')?.textContent).toContain('只复核原图')
     choose('')
     expect(node.querySelector('table')).toBeNull()
+    expect(node.textContent).not.toContain('优先建议')
   } finally {
     act(() => root.unmount())
     vi.restoreAllMocks()

@@ -47,6 +47,9 @@ def _plan(review):
     patches = review.get("diagnosis", {}).get("patches", [])
     usable = sum(not row["reason"] for row in review["experiences"])
     facts = [f"可复验的历史经验 {usable} 条，单参数候选 {len(patches)} 组"]
+    if review.get("strategy"):
+        first = review["strategy"][0]
+        facts.append(f"优先排查：{first['title']}。{first['evidence']}{first['verify']}")
     if patches:
         facts.append("逐组对照，不合并调整。候选 " + canonical_json(patches))
     if usable:

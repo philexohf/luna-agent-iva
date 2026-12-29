@@ -101,7 +101,15 @@ export interface BatchProfile {
   median_focus: number | null
 }
 
+export interface StrategyStep {
+  code: string
+  title: string
+  evidence: string
+  verify: string
+}
+
 export interface BatchReport {
+  strategy?: StrategyStep[]
   current: BatchProfile
   baseline: BatchProfile | null
   warnings: string[]
@@ -270,6 +278,7 @@ export interface JointResult {
 }
 
 export interface ExperimentReview {
+  strategy?: StrategyStep[]
   evidence_id?: string
   experience_preview?: Experience | null
   experiences?: Array<Experience & { reason: string; same_set: boolean }>

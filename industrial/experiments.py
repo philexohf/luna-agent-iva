@@ -8,6 +8,7 @@ from .evaluation import build_snapshot, norm_verdict, save_snapshot, verify_snap
 from .feedback import FeedbackStore
 from .quality import quality_gate
 from .requirements import assess_requirements
+from .strategy import review_steps
 from .samples import publish_once
 from .util import canonical_json, file_sha256, read_json, safe_segment, stable_hash
 from .vision.runner import MAX_IMAGES_PER_RUN, ULTRALYTICS_FRAMEWORKS, normalize_params, verified_run
@@ -146,12 +147,13 @@ class Experiments:
             report["diagnosis"] = diagnose(
                 run, labels, framework, lambda index: self.vision.sample_bytes(run, index, self.uid)
             )
+        report["strategy"] = review_steps(report)
         budget = project.spec.get("review_request_budget", 8)
         report["request_budget"] = budget if type(budget) is int and 0 <= budget <= 8 else 0
         report["allow_primary"] = project.spec.get("review_allow_primary") is True
         report["evidence_id"] = stable_hash([
             report["context_id"], project.spec, run.id, gate, snapshot["id"],
-            report.get("diagnosis"), report["experiences"],
+            report.get("diagnosis"), report["experiences"], report["strategy"],
         ])
         if not report["errors"] and gate["status"] == "pass":
             steps.append("回归集未发现误判，保留当前参数并用独立样本复核")

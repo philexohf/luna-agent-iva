@@ -45,6 +45,7 @@ def test_archived_evidence_and_label_coverage(setup):
     assert report["current"]["labeled_ok"] == report["current"]["labeled_ng"] == 1
     assert report["baseline"]["median_gray"] == 65
     assert report["current"]["median_gray"] == 125
+    assert [s["code"] for s in report["strategy"]] == ["overlap", "bright", "drift", "review"]
     assert report["comparison"]["shared"] == 1
     assert report["comparison"]["gray_tv"] == .5
     assert report["comparison"]["delta"]["fpr"] == 1
@@ -64,6 +65,7 @@ def test_unlabeled_and_incompatible_runs(setup):
     assert report["current"]["median_focus"] is None
     old = run([115], size=32, params={"dark_threshold": 30})
     report = batch_report(ag.vision, rid, old)
+    assert [s["code"] for s in report["strategy"]] == ["align", "labels", "drift"]
     assert report["comparison"]["gray_tv"] == 1
     assert report["comparison"]["delta"]["median_focus"] is None
     assert not report["comparison"]["same_model_and_params"]

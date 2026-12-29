@@ -3,6 +3,7 @@ import { Button, Input, Modal, Select, Table, Tag, message } from 'antd'
 import { endpoints } from '../api/endpoints'
 import type { ReviewTarget } from '../api/inspection'
 import { SampleReview } from './SampleReview'
+import { Strategy } from './Strategy'
 import { JobProgress } from './JobProgress'
 import type { DiagnosisSample, Experience, Experiment, ExperimentReview, Job, JointResult, ReviewRoute } from '../api/types'
 
@@ -85,6 +86,7 @@ function ReviewCard({ review, inspect }: { review: ExperimentReview; inspect: (t
       {previous && <>v{previous.version} 漏检 {previous.fn} / 误检 {previous.fp} → </>}
       v{current.version} 漏检 {current.fn} / 误检 {current.fp}
     </p>}
+    <Strategy steps={review.strategy} />
     {diagnosis && review.run_id && <>
       <strong>按图片内容去重后的误判分布</strong>
       {diagnosis.groups.map(group => <div key={group.expected} style={{ marginBlock: 8 }}>

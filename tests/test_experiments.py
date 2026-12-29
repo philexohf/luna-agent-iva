@@ -347,7 +347,7 @@ def test_unavailable_experience_preview_preserves_review(setup, monkeypatch, err
     assert review["experience_preview"] is None
     assert any("跳过经验预览" in w for w in review["warnings"])
     assert "private details" not in response.text
-    for key in ("gate", "diagnosis", "errors", "evidence_id"):
+    for key in ("gate", "diagnosis", "errors", "strategy", "evidence_id"):
         assert review[key] == original[key]
 
 
@@ -372,6 +372,10 @@ def test_experience_preview_save_recall_and_retest(setup):
     target = ag.solutions.create(sol.project_id, "next", {"model": {"id": "builtin-anomaly-v1"}})
     history = json.loads(ag.tool_map["experiment_list"].handler({"solution_id": target.id}))["review"]
     assert history["experiences"][0]["reason"] == "" and history["experiences"][0]["same_set"]
+    ag.vision.run(project_id=sol.project_id, solution_id=target.id, model_id="builtin-anomaly-v1",
+                  images=["ok.png", "ng.png"])
+    strategy = service.review(target.id)["strategy"]
+    assert [s["code"] for s in strategy] == ["replay", "trial"]
     Image.new("RGB", (48, 48), (135,) * 3).save(ws / "extra.png")
     ag.feedback.add_regression(sol.project_id, sample="extra.png", expected_verdict="OK")
     updated = service.review(target.id)

@@ -6,6 +6,7 @@ from statistics import median, mean
 
 from ..evaluation import norm_verdict
 from ..feedback import FeedbackStore
+from ..strategy import batch_steps
 from ..util import stable_hash
 from .imaging import image_quality
 
@@ -17,7 +18,7 @@ def _ratio(n, d):
     return round(n / d, 6) if d else None
 
 
-def _profile(vision, run, uid, labels):
+def _profile(vision, run, uid, labels, groups=None):
     from PIL import Image, ImageStat
 
     if (run.status != "succeeded" or not run.results or len(run.results) != len(run.input_manifest)
@@ -52,6 +53,10 @@ def _profile(vision, run, uid, labels):
             dimensions.add(gray.size)
             brightness.append(ImageStat.Stat(gray).mean[0])
             q = image_quality(gray)
+            truth = labels.get(digest)
+            if groups and truth:
+                bucket = "controls" if truth == unique[digest][1] else "examples"
+                groups[truth][bucket].append(q)
             bright.append(q["bright_fraction"])
             dark.append(q["dark_fraction"])
             highlights += q["highlight"] is not None
@@ -88,7 +93,8 @@ def batch_report(vision, run_id, baseline_id=None, *, user_id="default"):
             if labels.setdefault(digest, truth) != truth:
                 raise ValueError("回归集中同一图片存在冲突标注，请先核对")
 
-    now, hashes, sizes, bins = _profile(vision, current, user_id, labels)
+    groups = {label: dict(kind=kind, examples=[], controls=[]) for label, kind in (("NG", "漏检"), ("OK", "误检"))}
+    now, hashes, sizes, bins = _profile(vision, current, user_id, labels, groups)
     warnings = []
     report = dict(current=now, baseline=None, comparison=None, warnings=warnings)
     profiles = [now]
@@ -124,4 +130,5 @@ def batch_report(vision, run_id, baseline_id=None, *, user_id="default"):
         warnings.append("成像指标按图片哈希顺序抽样，标注和判定统计覆盖整批去重图片。")
     if any(p["focus_count"] < p["sampled"] for p in profiles):
         warnings.append("部分图片缺少可用纹理，清晰度仅统计可计算的样本。")
+    report["strategy"] = batch_steps(report, groups.values())
     return report
