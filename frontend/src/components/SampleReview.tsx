@@ -1,5 +1,5 @@
 import { useContext, useEffect, useRef, useState } from 'react'
-import { ReviewContext, reviewImage, reviewPrompt } from '../lib/reviewDraft'
+import { imagingSummary, ReviewContext, reviewImage, reviewPrompt } from '../lib/reviewDraft'
 import { Button, Checkbox, Modal, Spin, message } from 'antd'
 import { loadInspection, type ReviewTarget } from '../api/inspection'
 import type { SampleInspection } from '../api/types'
@@ -10,6 +10,7 @@ export function SampleReview({ target, close }: { target: ReviewTarget; close: (
   const [data, setData] = useState<{ results: SampleInspection[]; url: string }>()
   const [error, setError] = useState('')
   const [boxes, setBoxes] = useState(true)
+  const [highlights, setHighlights] = useState(true)
   useEffect(() => {
     const controller = new AbortController()
     let url: string | undefined
@@ -24,6 +25,8 @@ export function SampleReview({ target, close }: { target: ReviewTarget; close: (
     }
   }, [target])
   const first = data?.results[0]
+  const quality = first?.image_quality
+  const patch = quality?.highlight?.bbox
   function draft() {
     if (!composer?.current || !original.current || !data) return
     try {
@@ -38,20 +41,30 @@ export function SampleReview({ target, close }: { target: ReviewTarget; close: (
     <strong style={{ overflowWrap: 'anywhere' }}>{target.file}</strong>
     {error ? <p role="alert">{error}</p> : first && data ? <>
       <p>{first.width} × {first.height} 像素 · 灰度范围 {first.gray_range.join('–')} · 平均灰度 {first.gray_mean}</p>
+      {quality && <section aria-label="成像分析">
+        <p>{imagingSummary(quality)}</p>
+        {quality.hints.map(hint => <div key={hint}>{hint}</div>)}
+        <p className="muted">仅供同工况对照，成像线索不参与缺陷判定。</p>
+      </section>}
       {first.orientation === 1
-        ? <Checkbox checked={boxes} onChange={e => setBoxes(e.target.checked)}>显示预测框</Checkbox>
-        : <p>图片含方向标记，为避免坐标错位，仅列出预测框数据。</p>}
+        ? <>
+          <Checkbox checked={boxes} onChange={e => setBoxes(e.target.checked)}>预测框（红色实线）</Checkbox>
+          {patch && <Checkbox checked={highlights} onChange={e => setHighlights(e.target.checked)}>高亮区（蓝色虚线）</Checkbox>}
+        </>
+        : <p>图片含方向标记，为避免坐标错位，不叠加区域框。</p>}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))', gap: 16 }}>
         {data.results.map((r, i) => <section key={r.run_id}>
           <p><strong>{target.candidate ? (i ? '候选' : '基线') : '当前方案'} · {r.verdict}</strong> · 得分 {r.score}</p>
           <div style={{ position: 'relative' }}>
             <img ref={i === 0 ? original : undefined} src={data.url} alt={target.file} onError={() => setError('无法显示原始样本')}
               style={{ display: 'block', width: '100%' }} />
-            {boxes && first.orientation === 1 && <svg viewBox={'0 0 ' + r.width + ' ' + r.height}
+            {first.orientation === 1 && <svg viewBox={'0 0 ' + r.width + ' ' + r.height}
               style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }}>
-              {r.regions.map(({ bbox: [x, y, w, h] }, n) =>
+              {boxes && r.regions.map(({ bbox: [x, y, w, h] }, n) =>
                 <rect key={n} x={x} y={y} width={w} height={h} fill="none" stroke="#ff4d4f"
                   strokeWidth={3} vectorEffect="non-scaling-stroke" />)}
+              {highlights && patch && <rect x={patch[0]} y={patch[1]} width={patch[2]} height={patch[3]}
+                fill="none" stroke="#1677ff" strokeDasharray="6 4" strokeWidth={2} vectorEffect="non-scaling-stroke" />}
             </svg>}
           </div>
           {!r.region_count ? <p>没有预测框，无法据此定位缺陷。</p> :

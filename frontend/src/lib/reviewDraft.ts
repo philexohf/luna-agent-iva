@@ -1,9 +1,18 @@
 import { createContext, type RefObject } from 'react'
 import type { ReviewTarget } from '../api/inspection'
-import type { SampleInspection } from '../api/types'
+import type { ImageQuality, SampleInspection } from '../api/types'
 
 export type ReviewComposer = (prompt: string, image: string) => void
 export const ReviewContext = createContext<RefObject<ReviewComposer> | null>(null)
+
+export function imagingSummary(q: ImageQuality) {
+  const percent = (n: number) => (n * 100).toFixed(1) + '%'
+  const focus = q.focus === null ? '清晰度无法判断' : '边缘清晰度指标 ' + q.focus
+  return ['暗像素 ' + percent(q.dark_fraction), '亮像素 ' + percent(q.bright_fraction),
+    focus + '（分析尺寸 ' + q.analysis_size.join(' × ') + '）',
+    ...(q.highlight ? ['最大高亮区占比 ' + percent(q.highlight.fraction)] : []),
+  ].join(' · ')
+}
 
 export function reviewPrompt(results: SampleInspection[], target: ReviewTarget) {
   const first = results[0]
@@ -14,6 +23,11 @@ export function reviewPrompt(results: SampleInspection[], target: ReviewTarget) 
     '请直接观察这张工业检测样本，先描述可见证据和大致位置，再对照检测结果。请区分观察事实和可能原因，提出人工复核建议。证据不足时说明局限，不要修改方案。',
     '样本尺寸 ' + first.width + ' × ' + first.height + (expected ? '，人工标注 ' + expected : '') + '。预测框按左上角 x、y、宽、高记录，单位为像素。',
   ]
+  const quality = first.image_quality
+  if (quality) {
+    lines.push('本地成像统计：' + imagingSummary(quality))
+    if (quality.hints.length) lines.push('待核实线索（不代表缺陷或根因）：' + quality.hints.join('；'))
+  }
   results.forEach((r, i) => {
     const name = results.length === 1 ? '当前方案' : i ? '候选' : '基线'
     const boxes = r.regions.map(b => [b.type, b.bbox, b.score])

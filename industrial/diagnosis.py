@@ -4,6 +4,7 @@ from collections import Counter
 from io import BytesIO
 
 from .vision.runner import ULTRALYTICS_FRAMEWORKS
+from .vision.imaging import image_quality
 
 
 def _example(row, read):
@@ -17,7 +18,7 @@ def _example(row, read):
         with Image.open(BytesIO(read(index))) as image:
             gray = image.convert("RGB").convert("L")
             result.update(gray_mean=round(ImageStat.Stat(gray).mean[0], 1),
-                          gray_range=list(gray.getextrema()))
+                          gray_range=list(gray.getextrema()), image_quality=image_quality(gray))
     except (OSError, ValueError, KeyError, SyntaxError, Image.DecompressionBombError):
         result["unavailable"] = True
     return result

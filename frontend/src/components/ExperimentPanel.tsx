@@ -70,6 +70,7 @@ function ReviewCard({ review, inspect }: { review: ExperimentReview; inspect: (t
         onClick={() => inspect({ file: sample.file, run: review.run_id!, expected })}>{sample.file}</Button>
       得分 {sample.score ?? '—'} · {sample.boxes} 个框 · {sample.gray_range
         ? '灰度 ' + sample.gray_range.join('–') + '，均值 ' + sample.gray_mean : '原图统计不可用'}
+      {sample.image_quality?.hints.map(hint => <div className="muted" key={hint}>{hint}</div>)}
     </div>
   }
   const current = review.gate?.candidate

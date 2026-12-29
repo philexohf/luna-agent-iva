@@ -98,6 +98,9 @@ def evaluate(service, jobs, pid, sid, splits):
         model_hash=baseline.model_hash, baseline_params=baseline.params,
         tune=dict(ok=before["ok"], ng=before["ng"], before=tuning(before), after=tuning(after)),
         review=dict(mode="rules", roles=[r["name"] for r in joint["roles"]], decision=joint["decision"],
+                    imaging=[dict(kind=g["kind"], **sample["image_quality"])
+                             for g in before.get("diagnosis", {}).get("groups", [])
+                             for sample in g["examples"] if "image_quality" in sample],
                     gate=joint["plan"]["gate_status"], candidates=patches),
         workflow=dict(trials=trials, candidate_count=max(0, len(trials) - 1), changes=changes,
                       experience_replay=experience),
@@ -137,7 +140,7 @@ def main():
     try:
         cases = [run_case("external", args.manifest)] if args.manifest else [
             run_case(name) for name in ([args.case] if args.case else CASES)]
-        report = dict(schema=1, model=MODEL, cases=cases)
+        report = dict(schema=2, model=MODEL, cases=cases)
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             with args.output.open("x", encoding="utf-8") as stream:

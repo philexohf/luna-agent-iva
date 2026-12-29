@@ -229,6 +229,8 @@ def test_inspect_frozen_prediction_and_compare_candidate(setup):
     endpoint = f"/api/runs/{base}/inspection"
     evidence = client.get(endpoint, params={"file": "ng.png"}).json()
     assert evidence["gray_mean"] == 45 and evidence["gray_range"] == [45, 45]
+    assert evidence["image_quality"]["focus"] is None
+    assert evidence["image_quality"]["bright_fraction"] == 0
     assert evidence["verdict"] == "OK" and evidence["regions"] == []
     assert client.get(f"/api/runs/{base}/samples/{evidence['index']}").status_code == 200
     tool = ag.tool_map["vision_inspect_sample"]

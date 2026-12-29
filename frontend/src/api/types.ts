@@ -124,7 +124,17 @@ export interface TrainingHistory {
   model_details: Array<{ id: string; name: string; framework: string; available: boolean; training_id: string }>
 }
 
+export interface ImageQuality {
+  dark_fraction: number
+  bright_fraction: number
+  focus: number | null
+  analysis_size: [number, number]
+  highlight: { bbox: [number, number, number, number]; fraction: number } | null
+  hints: string[]
+}
+
 export interface SampleInspection {
+  image_quality?: ImageQuality
   run_id: string
   file: string
   index: number
@@ -142,6 +152,7 @@ export interface SampleInspection {
 }
 
 export interface DiagnosisSample {
+  image_quality?: ImageQuality
   file: string
   score: number | null
   boxes: number

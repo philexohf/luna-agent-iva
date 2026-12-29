@@ -5,6 +5,18 @@ import type { SampleInspection } from '../api/types'
 
 afterEach(() => vi.restoreAllMocks())
 
+it('labels imaging hints as provisional and reports unavailable focus', () => {
+  const image_quality = {
+    dark_fraction: 0, bright_fraction: .125, focus: null, analysis_size: [80, 40] as [number, number],
+    highlight: null, hints: ['局部高亮'],
+  }
+  const prompt = reviewPrompt([{ ...sample, image_quality }], { run: 'base', file: sample.file })
+  expect(prompt).toContain('亮像素 12.5%')
+  expect(prompt).toContain('清晰度无法判断')
+  expect(prompt).toContain('待核实线索（不代表缺陷或根因）：局部高亮')
+  expect(prompt).not.toContain(sample.file)
+})
+
 const sample: SampleInspection = {
   file: 'private/sample.png', run_id: 'base', width: 80, height: 40, index: 0, sha256: 'hash',
   verdict: 'OK', score: 0, orientation: 1, regions: [], region_count: 0,

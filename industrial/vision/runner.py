@@ -13,6 +13,7 @@ from ..samples import SampleStore
 from ..project import ProjectStore
 from ..solution import SolutionVersion
 from ..runs import RunRecord, RunStore
+from .imaging import image_quality
 from ..util import (
     atomic_write_json,
     canonical_json,
@@ -574,6 +575,7 @@ class VisionRunner:
         return dict(run_id=run_id, file=file, index=index, sha256=item["sha256"],
                     width=width, height=height, orientation=orientation,
                     gray_mean=round(stats.mean[0], 2), gray_range=list(gray.getextrema()),
+                    image_quality=image_quality(gray),
                     verdict=item["verdict"], score=item["score"], params=run.params,
                     region_count=len(defects), regions=[
                         {key: box[key] for key in ("type", "bbox", "score")} for box in regions

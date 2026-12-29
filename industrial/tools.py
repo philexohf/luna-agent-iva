@@ -1541,7 +1541,7 @@ def make_tools(
         ),
         Tool(
             name="vision_inspect_sample",
-            description="按运行记录和相对文件名复核一张原始样本。返回灰度统计、判定、参数及得分最高的前20个预测框（左上角x、y、宽、高，像素），不返回图片。",
+            description="按运行记录和相对文件名复核一张原始样本。返回灰度、明暗占比、清晰度线索、局部高亮区、判定、参数及前20个预测框（左上角x、y、宽、高，像素），不返回图片。",
             parameters={"run_id": {"type": "string", "description": "执行记录 ID"},
                         "file": {"type": "string", "description": "该次运行中完整的相对文件名"}},
             handler=_safe(lambda args: _json(vision_runner.inspect_sample(

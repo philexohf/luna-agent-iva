@@ -29,6 +29,10 @@ def _vision(review):
         facts.append(f"去重后{group['kind']} {group['count']}/{group['total']} 张，"
                      f"其中 {group['no_box']} 张没有预测框")
         control = group["control"]
+        cues = dict.fromkeys(hint for sample in group["examples"]
+                             for hint in sample.get("image_quality", {}).get("hints", []))
+        if cues:
+            facts.append(f"{group['kind']}代表图的成像线索（非根因）：" + "；".join(cues))
         values = [x["gray_mean"] for x in group["examples"] if "gray_mean" in x]
         if control and "gray_mean" in control and values:
             differences = [round(x - control["gray_mean"], 1) for x in values]

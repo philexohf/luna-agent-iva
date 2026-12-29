@@ -28,6 +28,11 @@ def test_offline_suite(tmp_path, monkeypatch):
     assert rows["glare"]["test"]["delta_fp"] == -1
     assert rows["faint_defect"]["test"]["delta_fn"] == -1
     assert rows["blur"]["test"]["after"]["fn"] == 1
+    assert rows["glare"]["review"]["imaging"][0]["highlight"]["bbox"] == [12, 16, 12, 16]
+    assert all(any("模糊" in h for h in item["hints"]) for item in rows["blur"]["review"]["imaging"])
+    assert rows["overexposed"]["review"]["imaging"][0]["bright_fraction"] >= .6
+    assert rows["underexposed"]["review"]["imaging"][0]["dark_fraction"] >= .6
+    assert rows["clean"]["review"]["imaging"] == []
     assert rows["imbalanced"]["tune"]["ng"] == 8
     assert rows["only_ok"]["review"]["decision"].startswith("补齐 OK")
     shift = rows["shift"]
