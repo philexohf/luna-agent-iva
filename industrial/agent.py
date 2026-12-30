@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -492,14 +493,20 @@ class IndustrialAgent(AgentCore):
         return (name in MANDATORY_APPROVALS or name in DEVICE_ACTIONS or name.startswith("mcp__")
                 or super()._needs_confirmation(name, tool))
 
-    def _execution_scope(self, name, tool, arguments):
+    def _check_job_project(self, arguments, project_id):
+        if project_id:
+            if project_id != (arguments.get("project_id") or self.current_project_id):
+                raise PermissionError("后台任务项目与授权不一致")
+            self.projects.get(project_id, owner=self.user_id)
+
+    def _job_scope(self, name, tool, arguments):
         camera = plc = None
         if name in {"camera_capture", "signal_write", "plc_cycle_run", "device_restore"}:
             camera = self.acquisition.approval_state(
                 str(arguments.get("camera_id") or "").strip(), arguments.get("snapshot_id"))
         if name in {"plc_cycle_run", "plc_signal_write", "device_restore"}:
             plc = self.trigger.approval_state(str(arguments.get("plc_id") or "").strip())
-        return (super()._execution_scope(name, tool, arguments), self._tool_signature(),
+        return (super()._job_scope(name, tool, arguments), self._tool_signature(),
                 self.mcp.config_revision, self._confirm_callback, camera, plc)
 
     def _domain_denial(self, name, arguments):
@@ -515,10 +522,12 @@ class IndustrialAgent(AgentCore):
         return self.thresholds.verdict(self.current_project_id)
 
     def _on_turn_start(self) -> None:
+        self._decision_id = None
         self.thresholds.entries.clear()
         self._safe_transit(self._phase_to_state(), "turn_start")
 
     def _on_turn_end(self) -> None:
+        self._decision_id = None
         self.thresholds.entries.clear()
         self._safe_transit(AgentState.IDLE, "turn_end")
 
@@ -595,6 +604,42 @@ class IndustrialAgent(AgentCore):
             )
         except Exception:  # noqa: BLE001
             pass
+
+    def _before_request(self, messages, tools):
+        self._decision_id = None
+        if not self.current_project_id:
+            return
+        config = getattr(self.llm, "config", None)
+        if getattr(self.llm, "mode", None) == "local":
+            model = self.llm.local_model
+        else:
+            route = config.resolve_route() if callable(getattr(config, "resolve_route", None)) else config
+            model = getattr(route, "model", None) or type(self.llm).__name__
+        request = {
+            "decision_id": "dec_" + uuid.uuid4().hex,
+            "phase": self.phase,
+            "model": model,
+            "settings_hash": stable_hash([getattr(config, key, None)
+                                          for key in ("provider", "temperature", "max_tokens")]),
+            "prompt_hash": stable_hash(messages[0]),
+            "context_hash": stable_hash(messages[1:]),
+            "tools_hash": stable_hash(tools),
+            "policy_hash": stable_hash([sorted(self._denied_tools), sorted(MANDATORY_APPROVALS),
+                                        self._guard_revision, self.mcp.config_revision]),
+            "strategy": self.vision.strategies.snapshot().identity,
+        }
+        if self.task_window:
+            self.task_window.before_request(request)
+        self._decision_project = self.current_project_id
+        self._decision_id = request["decision_id"]
+        self._trace_event("decision.request", self._decision_id, request)
+
+    def _record_receipt(self, name, arguments, status, result):
+        if self._decision_id and self.current_project_id == self._decision_project:
+            self._trace_event("decision.receipt", name, {
+                "decision_id": self._decision_id, "status": status,
+                "action_hash": stable_hash([name, arguments]), "result_hash": stable_hash(result),
+            })
 
     def _trace_event(
         self,

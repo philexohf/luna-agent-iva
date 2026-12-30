@@ -189,3 +189,55 @@ def test_task_cannot_accept_missing_run(tmp_path):
     snapshot = ProjectTask(a).snapshot()
     assert list(snapshot["failures"].values()) == ["evidence"]
     assert not snapshot.get("last_success")
+
+
+def test_request_persisted_before_dispatch_and_private_receipt(tmp_path):
+    def inspect(_):
+        checkpoint = json.loads(ProjectTask(a).path.read_text(encoding="utf-8"))
+        request = checkpoint["decisions"][-1]
+        assert request["round"] == 1 and request["receipts"] == []
+        assert request["revision"] == checkpoint["revision"]
+        assert len(request["context_hash"]) == len(request["tools_hash"]) == 64
+        return call("project_update", patch={"workpiece": "private-part"})
+
+    a = agent_for(tmp_path, inspect, confirm=lambda *_: True)
+    a.chat("/task 1 更新项目 private-goal")
+    raw = ProjectTask(a).path.read_text(encoding="utf-8")
+    assert "private-goal" not in raw and "private-part" not in raw
+    data = json.loads(raw)
+    request = data["decisions"][0]
+    assert request["receipts"][0]["action_hash"] == data["effects"][0]
+    assert "intent" not in data and "pending" not in data
+    assert request["decision_id"] in a.chat("/task-status")
+    events = [t for t in a.projects.list_traces(a.current_project_id) if t["type"].startswith("decision.")]
+    assert [e["type"] for e in events] == ["decision.request", "decision.receipt"]
+    assert all(e["detail"]["decision_id"] == request["decision_id"] for e in events)
+
+
+def test_no_model_dispatch_without_request_checkpoint(tmp_path, monkeypatch):
+    a = agent_for(tmp_path, "never called")
+    def fail(self):
+        raise OSError("write failed")
+    monkeypatch.setattr(ProjectTask, "_save", fail)
+    with pytest.raises(OSError, match="write failed"):
+        a.chat("/task test")
+    assert not a.llm.calls and a.task_window is None
+
+
+def test_unknown_write_result_blocks_batch_and_restart(tmp_path):
+    first = call("project_update", patch={"workpiece": "x"})
+    first["tool_calls"].append(call("project_update", patch={"workpiece": "y"})["tool_calls"][0])
+    a = agent_for(tmp_path, first, "never called", confirm=lambda *_: True)
+    calls = []
+
+    def lost(args):
+        intent = json.loads(ProjectTask(a).path.read_text(encoding="utf-8"))["intent"]
+        calls.append(intent)
+        raise RuntimeError("lost acknowledgement")
+
+    a.tool_map["project_update"].handler = lost
+    assert "禁止自动重放" in a.chat("/task 3 更新项目")
+    assert len(calls) == len(a.llm.calls) == 1
+    b = agent_for(tmp_path, "never called", pid=a.current_project_id)
+    assert "禁止重放" in b.chat("/resume")
+    assert not b.llm.calls

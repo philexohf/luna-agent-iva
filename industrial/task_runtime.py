@@ -69,6 +69,8 @@ class ProjectTask:
         self.pending = None
         self.last_job_states = {}
         self.segment_started = False
+        self.decision = None
+        self.uncertain = False
 
     def _revision(self):
         project = self.agent.projects.get(self.pid, owner=self.uid)
@@ -94,6 +96,11 @@ class ProjectTask:
                 or not all(isinstance(data.get(key), list) and all(isinstance(v, str) for v in data[key])
                            for key in ("jobs", "effects"))):
             raise ValueError("Invalid task checkpoint")
+        decisions = data.get("decisions", [])
+        if (not isinstance(decisions, list) or len(decisions) > 16
+                or any(not isinstance(d, dict) or not isinstance(d.get("decision_id"), str)
+                       or not re.fullmatch(r"dec_[a-f0-9]{32}", d["decision_id"]) for d in decisions)):
+            raise ValueError("Invalid task decisions")
         failures = data.get("failures", {})
         if not isinstance(failures, dict) or any(v not in _RECOVERY for v in failures.values()):
             raise ValueError("Invalid task failures")
@@ -105,7 +112,10 @@ class ProjectTask:
         if not self.data:
             return None
         keys = ("id", "state", "updated_at", "rounds", "limit", "last_success", "last_success_round", "pending", "failures")
-        return {k: self.data[k] for k in keys if k in self.data}
+        public = {k: self.data[k] for k in keys if k in self.data}
+        if self.data.get("decisions"):
+            public["decision_id"] = self.data["decisions"][-1]["decision_id"]
+        return public
 
     def _jobs(self):
         statuses = {}
@@ -127,8 +137,10 @@ class ProjectTask:
             return "当前项目没有任务检查点。"
         last = f"第 {d['last_success_round']} 轮 {d['last_success']}" if d.get("last_success") else "无"
         pending = d.get("pending")
+        decision = d["decisions"][-1]["decision_id"] if d.get("decisions") else None
         jobs = "、".join(f"{k} {v}" for k, v in self._jobs().items())
         return (f"任务 {d['id']}｜{_STATES[d['state']]}｜累计 {d['rounds']} 轮｜最近成功工具 {last}"
+                + (f"｜最近决策 {decision}" if decision else "")
                 + (f"｜待核实动作 {pending}" if pending else "")
                 + (f"｜后台任务 {jobs}" if jobs else "")
                 + (f"｜{self._recovery()}" if d.get("failures") else ""))
@@ -137,7 +149,7 @@ class ProjectTask:
         d = self.data
         if not d or d["state"] in _TERMINAL:
             return "当前项目没有可恢复的任务。"
-        if d.get("pending"):
+        if d.get("pending") or d.get("intent"):
             return "上次动作没有完整回执，禁止重放。请先核实现场和执行记录，再取消旧任务并重新规划。"
         if d["phase"] != self.agent.phase or not self.agent._tools_enabled:
             return "当前阶段或工具权限与检查点不一致，未恢复。"
@@ -179,15 +191,23 @@ class ProjectTask:
 
     def begin_round(self):
         self.data["rounds"] += 1
-        if not self.segment_started:
-            self.checkpoint()
-            self.segment_started = True
+
+    def before_request(self, request):
+        if self.agent.current_project_id != self.pid or self.agent.user_id != self.uid:
+            raise PermissionError("任务身份或项目已变化")
+        request.update(task_id=self.data["id"], round=self.data["rounds"])
+        self.decision = dict(request, receipts=[])
+        self.data["decisions"] = [*self.data.get("decisions", [])[-15:], self.decision]
+        self.checkpoint()
+        self.segment_started = True
 
     def _needs_receipt(self, name):
         return (not self.agent.tool_map[name].readonly or name in DEVICE_ACTIONS
                 or name.startswith("mcp__"))
 
     def check_tool(self, name, arguments):
+        if self.uncertain:
+            return "前一个操作的回执不确定，已停止执行。"
         if name == "project_open" or arguments.get("project_id") not in (None, "", self.pid):
             return "工程任务只能操作启动时的项目。"
         sid = arguments.get("solution_id")
@@ -215,10 +235,13 @@ class ProjectTask:
         self.pending = stable_hash([name, arguments])
         # Write ahead. A crash before the next complete batch must block replay.
         self.data["pending"] = name
+        self.data["intent"] = {"action_hash": self.pending, "decision_id": self.decision["decision_id"]}
         self._save()
         return None
 
     def after_tool(self, name, arguments, status, result):
+        if self.uncertain:
+            return
         failures = self.data.setdefault("failures", {})
         try:
             payload = json.loads(result)
@@ -245,14 +268,33 @@ class ProjectTask:
             self.data.update(last_success=name, last_success_round=self.data["rounds"])
         elif not submitted:
             failures[key] = _failure(status, result)
+        entry = dict(tool=name, action_hash=stable_hash([name, arguments]),
+                     result_hash=stable_hash(result), status=status)
+        if submitted:
+            entry["job_id"] = job
+        self.decision["receipts"].append(entry)
+        if self.pending:
+            # A raised handler may already have submitted a physical operation.
+            if result.startswith("工具执行异常") or (name in DEVICE_ACTIONS and not submitted
+                                                   and status == "unverified"):
+                self.uncertain = True
+                self.data["state"] = "paused"
+                entry["uncertain"] = True
+                self._save()
+                return
+            # Keep the replay barrier until the entire tool batch and history agree.
+            self._save()
         self.pending = None
 
     def checkpoint(self):
         self.agent.sessions.autosave(self.pid, self.agent.messages, user_id=self.uid)
         self.data.update(history_size=len(self.agent.messages), history_hash=stable_hash(self.agent.messages),
                          revision=self._revision())
+        if self.decision and "revision" not in self.decision:
+            self.decision["revision"] = self.data["revision"]
         if not self.pending:
             self.data.pop("pending", None)
+            self.data.pop("intent", None)
         self._save()
 
     def pause(self):

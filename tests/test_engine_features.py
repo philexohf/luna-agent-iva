@@ -302,3 +302,65 @@ def test_hook_identity_protects_builtin_and_surviving_anonymous_guard(tmp_path):
     assert drop()
     agent.add_tool_hook("guard", lambda *_: None)
     assert "stop" in agent._execute_tool("risky", {})
+
+
+@pytest.mark.parametrize("stage", ["queued", "running", "succeeded"])
+def test_job_checkpoint_failures_do_not_report_success(tmp_path, monkeypatch, stage):
+    from luna_industrial.engine import jobs
+
+    save = jobs.atomic_write_json
+    calls = []
+    def write(path, data):
+        if data["status"] == stage:
+            raise OSError("storage unavailable")
+        save(path, data)
+
+    monkeypatch.setattr(jobs, "atomic_write_json", write)
+    manager = JobManager(state_dir=tmp_path)
+    try:
+        if stage == "queued":
+            with pytest.raises(RuntimeError, match="检查点"):
+                manager.submit(calls.append)
+            assert not manager.list()
+        else:
+            job = manager.submit(lambda _: calls.append("executed"))
+            result = manager.wait(job.id, timeout=3)
+            assert result.status == "failed"
+            if stage == "succeeded":
+                assert "勿重复执行" in result.error
+        assert calls == (["executed"] if stage == "succeeded" else [])
+    finally:
+        manager.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("change", ["device", "guard", "project", "none"])
+def test_queued_capture_rechecks_authorization(tmp_path, change):
+    jobs = JobManager(max_workers=1, state_dir=tmp_path / "jobs")
+    release = threading.Event()
+    jobs.submit(lambda _: release.wait(10))
+    a = IndustrialAgent(llm=FakeLLM([{"tool_calls": [{"name": "camera_capture", "args": {
+        "camera_id": "sim-camera-01", "count": 1, "background": True}}]}]),
+        data_dir=tmp_path, confirm=lambda *_: True, job_manager=jobs)
+    a.set_current_project(a.projects.create("demo").id)
+    calls = []
+    a.acquisition.capture = lambda **kw: calls.append("capture") or {
+        "frames": [], "acquisition_id": "test", "status": "succeeded"}
+    try:
+        a.chat("/task 1 采集")
+        queued = jobs.list(kind="camera_capture")[0]
+        assert queued.status == "queued" and queued.decision_id
+        if change == "device":
+            a.acquisition._configs[0]["enabled"] = False
+        elif change == "guard":
+            a.add_tool_hook("guard", lambda *_: "disabled")
+        elif change == "project":
+            a.set_current_project(a.projects.create("other").id)
+        release.set()
+        job = jobs.wait(queued.id, timeout=5)
+        if change == "none":
+            assert calls == ["capture"] and job.status == "succeeded", job.error
+        else:
+            assert not calls and job.status == "failed" and "权限" in job.error
+    finally:
+        release.set()
+        jobs.shutdown(wait=True)

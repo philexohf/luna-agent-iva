@@ -42,6 +42,7 @@ from typing import Any, Callable
 
 from .audit import AuditLogger
 from .discovery import ToolDiscovery
+from .jobs import job_preflight
 from .events import Event, EventBus, EventType
 from .logging_setup import setup_logger
 from .messages import (
@@ -279,6 +280,7 @@ class AgentCore:
         self.approval_callback: Callable[[str, dict[str, Any]], bool] | None = None
         self.turn_trace_id: str = ""
         self.task_window: TaskWindow | None = None
+        self._decision_id = None
 
     def refresh_tools(self) -> None:
         """刷新 tools 与 tool_map 的一致性（应用层工具集变化后调用）。"""
@@ -383,6 +385,12 @@ class AgentCore:
 
     def _trace_event(self, event_type: str, summary: str, detail: dict[str, Any] | None = None, surface: str = "") -> None:
         """事件追踪钩子（应用层追踪器，默认不追踪）。"""
+
+    def _before_request(self, messages, tools):
+        """Application checkpoint after projection and before model dispatch."""
+
+    def _record_receipt(self, name, arguments, status, result):
+        """Record the business outcome, not just the handler return value."""
 
     def _phase_denied_message(self, name: str) -> str:
         """非流程场景下工具被拒的文案（装配层可覆盖为带模式的版本）。"""
@@ -728,6 +736,7 @@ class AgentCore:
         self._advertised = frozenset(t.name for t in exposed)
         tools = [t.schema() for t in exposed] or None
         options = {"stop": cancel_event} if getattr(self.llm, "mode", None) == "local" else {}
+        self._before_request(messages, tools)
         response = self.llm.chat_stream(messages, tools=tools, **options)
         tool_calls: dict[int, dict[str, Any]] = {}
         text_parts: list[str] = []
@@ -905,6 +914,7 @@ class AgentCore:
             else:
                 result = self._execute_tool(name, arguments, cancel_event=cancel_event)
             status, result = self._tool_outcome(name, arguments, result)
+            self._record_receipt(name, arguments, status, result)
             if self.task_window:
                 self.task_window.after_tool(name, arguments, status, result)
             if self._chain is not None and self._chain.active:
@@ -1094,7 +1104,16 @@ class AgentCore:
             set_tool_cancel(cancel_event)
             if cancel_event is not None and cancel_event.is_set():
                 return "已中断：用户停止。"
-            result = self._dispatch_tool(name, tool, args_json)
+
+            def recheck(owner, project_id):
+                if (owner != self.user_id or self.tool_map.get(name) is not tool
+                        or self._job_scope(name, tool, arguments) != scope[0]
+                        or self._domain_denial(name, arguments)):
+                    raise PermissionError("后台执行环境或权限已变化，任务未执行")
+                self._check_job_project(arguments, project_id)
+
+            with job_preflight(recheck, self._decision_id):
+                result = self._dispatch_tool(name, tool, args_json)
         finally:
             set_tool_cancel(None)
             clear_tool_approval()
@@ -1115,8 +1134,15 @@ class AgentCore:
         return None
 
     def _execution_scope(self, name, tool, arguments):
-        return (self.user_id, self._guard_revision, self._tools_enabled, self._advertised,
-                self._chain, self._chain.current() if self._chain else None, self.task_window,
+        return (self._job_scope(name, tool, arguments), self._advertised,
+                self._chain, self._chain.current() if self._chain else None, self.task_window)
+
+    def _check_job_project(self, arguments, project_id):
+        pass
+
+    def _job_scope(self, name, tool, arguments):
+        # Request and task lifetimes may end before a queued job starts.
+        return (self.user_id, self._guard_revision, self._tools_enabled,
                 self._denied_tools, tool.readonly, tool.handler, self._needs_confirmation(name, tool),
                 getattr(self, "approval_callback", None))
 
@@ -1697,6 +1723,10 @@ class AgentCore:
                 if window:
                     if step.tool_calls:
                         window.checkpoint()
+                        if window.uncertain:
+                            notice = "操作回执不确定，任务已暂停。请核实执行记录，禁止自动重放。"
+                            on_text(notice)
+                            return notice
                     if cancel_event is not None and cancel_event.is_set():
                         self._mark_interrupted()
                         return ""

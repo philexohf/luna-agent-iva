@@ -12,11 +12,26 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 JOB_STATUS = ("queued", "running", "succeeded", "failed", "cancelled")
+
+
+# Only submissions made inside a tool dispatch inherit this application check.
+_preflight = ContextVar("job_preflight", default=None)
+
+
+@contextmanager
+def job_preflight(check, decision_id):
+    token = _preflight.set((check, decision_id))
+    try:
+        yield
+    finally:
+        _preflight.reset(token)
 
 
 def now_iso() -> str:
@@ -65,6 +80,7 @@ class Job:
     finished_at: str | None = None
     cancel_requested: bool = False
     finalizing: bool = False
+    decision_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -86,6 +102,7 @@ class Job:
             finished_at=data.get("finished_at"),
             cancel_requested=bool(data.get("cancel_requested")),
             finalizing=bool(data.get("finalizing")),
+            decision_id=data.get("decision_id"),
         )
 
 
@@ -130,16 +147,17 @@ class JobManager:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def _save(self, job: Job) -> None:
-        path = self._jobs_dir()
-        if path is None:
-            return
+    def _save(self, job: Job, *, required: bool = False) -> None:
         try:
+            path = self._jobs_dir()
+            if path is None:
+                return
             # Serialize snapshot and replace so a slow progress write cannot overwrite a terminal state.
             with self._save_lock:
                 atomic_write_json(path / f"{job.id}.json", job.to_dict())
-        except Exception:  # noqa: BLE001 - 落盘失败不阻断任务
-            pass
+        except Exception:
+            if required:
+                raise RuntimeError("任务检查点写入失败") from None
 
     def _load_existing(self) -> None:
         path = self._jobs_dir()
@@ -182,7 +200,9 @@ class JobManager:
         metadata: dict[str, Any] | None = None,
         reuse_active: bool = False,
     ) -> Job:
-        job = Job(id=f"job_{uuid.uuid4().hex[:12]}", owner=str(owner), kind=str(kind), metadata=dict(metadata or {}))
+        preflight, decision_id = _preflight.get() or (None, None)
+        job = Job(id=f"job_{uuid.uuid4().hex[:12]}", owner=str(owner), kind=str(kind),
+                  metadata=dict(metadata or {}), decision_id=decision_id)
         cancel = threading.Event()
         with self._lock:
             if reuse_active:
@@ -190,12 +210,17 @@ class JobManager:
                     if (current.status in ("queued", "running") and current.owner == job.owner
                             and current.kind == job.kind and current.metadata == job.metadata):
                         return Job.from_dict(current.to_dict())
+            # Do not publish or reuse a job whose intent could not be saved.
+            self._save(job, required=True)
             self._jobs[job.id] = job
             self._cancels[job.id] = cancel
             self._trim_locked()
-        self._save(job)
         self._emit("job.created", job)
-        self._executor.submit(self._run, job.id, fn)
+        try:
+            self._executor.submit(self._run, job.id, fn, preflight)
+        except RuntimeError:
+            self.cancel(job.id, owner=job.owner)
+            raise
         return job
 
     def _trim_locked(self) -> None:
@@ -207,7 +232,7 @@ class JobManager:
             self._jobs.pop(job.id, None)
             self._cancels.pop(job.id, None)
 
-    def _run(self, job_id: str, fn: Callable[[JobContext], Any]) -> None:
+    def _run(self, job_id: str, fn: Callable[[JobContext], Any], preflight=None) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
             cancel = self._cancels.get(job_id)
@@ -219,10 +244,14 @@ class JobManager:
             job.status = "running"
             job.started_at = now_iso()
             job.message = "running"
-        self._save(job)
-        self._emit("job.started", job)
         ctx = JobContext(self, job_id, cancel)
         try:
+            self._save(job, required=True)
+            self._emit("job.started", job)
+            if preflight is not None:
+                preflight(job.owner, job.metadata.get("project_id"))
+            if cancel.is_set():
+                raise RuntimeError("任务已取消")
             result = fn(ctx)
         except Exception as exc:  # noqa: BLE001
             with self._lock:
@@ -256,7 +285,13 @@ class JobManager:
                 job.message = "done"
             job.finalizing = False
             job.finished_at = now_iso()
-        self._save(job)
+            # wait()/get() must not observe success before its receipt is saved.
+            try:
+                self._save(job, required=True)
+            except RuntimeError:
+                job.status = "failed"
+                job.error = job.message = "任务回执写入失败，请人工核实结果，勿重复执行"
+                self._save(job)
         self._emit(f"job.{job.status}", job)
 
     def _begin_commit(self, job_id: str, message: str) -> None:
@@ -267,7 +302,7 @@ class JobManager:
             job.finalizing = True
             job.message = message
             job.progress = .99
-        self._save(job)
+        self._save(job, required=True)
 
     def _update(self, job_id: str, *, progress: float | None = None, message: str | None = None) -> None:
         with self._lock:
