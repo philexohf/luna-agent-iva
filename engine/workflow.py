@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -194,6 +195,24 @@ class WorkflowRun:
         )
 
 
+@contextmanager
+def exclusive_run(path: Path):
+    """Coordinate CLI and web workers. OS releases the lock on process exit."""
+    with path.open("a+b") as stream:
+        stream.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
+
+
 class WorkflowStore:
     """SQLite 持久化；每次操作使用独立连接，便于 CLI/Web 多进程协作。"""
 
@@ -201,6 +220,7 @@ class WorkflowStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._local = threading.local()
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -211,8 +231,33 @@ class WorkflowStore:
         return conn
 
     @contextmanager
+    def transaction(self):
+        """Share a single SQLite transaction across a state transition on this thread."""
+        if getattr(self._local, "connection", None) is not None:
+            raise RuntimeError("nested workflow transaction")
+        with self._write() as conn:
+            self._local.connection = conn
+            try:
+                yield
+            finally:
+                del self._local.connection
+
+    @contextmanager
+    def _read(self):
+        conn = getattr(self._local, "connection", None)
+        if conn is not None:
+            yield conn
+        else:
+            with closing(self._connect()) as conn:
+                yield conn
+
+    @contextmanager
     def _write(self):
         """Serialize writes in-process and take an immediate SQLite write lock across processes."""
+        active = getattr(self._local, "connection", None)
+        if active is not None:
+            yield active
+            return
         with self._lock:
             with closing(self._connect()) as conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -225,7 +270,7 @@ class WorkflowStore:
                     conn.commit()
 
     def _init_schema(self) -> None:
-        with closing(self._connect()) as conn, conn:
+        with self._read() as conn:
             conn.executescript(_SCHEMA)
 
     def create_run(self, run: WorkflowRun) -> None:
@@ -268,12 +313,12 @@ class WorkflowStore:
             sql += " AND owner = ?"
             params.append(owner)
         sql += " ORDER BY updated_at DESC, created_at DESC LIMIT 1"
-        with closing(self._connect()) as conn, conn:
+        with self._read() as conn:
             row = conn.execute(sql, params).fetchone()
         return WorkflowRun.from_record(row) if row is not None else None
 
     def get_run(self, run_id: str) -> WorkflowRun | None:
-        with closing(self._connect()) as conn, conn:
+        with self._read() as conn:
             row = conn.execute("SELECT * FROM workflow_runs WHERE run_id = ?", (run_id,)).fetchone()
         return WorkflowRun.from_record(row) if row is not None else None
 
@@ -326,7 +371,7 @@ class WorkflowStore:
         if limit is not None:
             sql += " LIMIT ?"
             params.append(max(1, int(limit)))
-        with closing(self._connect()) as conn, conn:
+        with self._read() as conn:
             rows = [dict(row) for row in conn.execute(sql, params)]
         return rows
 
@@ -366,7 +411,7 @@ class WorkflowStore:
             )
 
     def list_steps(self, run_id: str) -> list[dict[str, Any]]:
-        with closing(self._connect()) as conn, conn:
+        with self._read() as conn:
             rows = [dict(row) for row in conn.execute(
                 "SELECT * FROM step_runs WHERE run_id = ? ORDER BY started_at, step_run_id",
                 (run_id,),
@@ -375,7 +420,7 @@ class WorkflowStore:
 
     def dump_all(self) -> dict[str, list[dict[str, Any]]]:
         """诊断/测试用只读导出；不隐藏任何已持久化字段。"""
-        with closing(self._connect()) as conn, conn:
+        with self._read() as conn:
             runs = [dict(row) for row in conn.execute("SELECT * FROM workflow_runs")]
             steps = [dict(row) for row in conn.execute("SELECT * FROM step_runs")]
             events = [dict(row) for row in conn.execute("SELECT * FROM workflow_events ORDER BY run_id, seq")]
@@ -482,15 +527,16 @@ class WorkflowRuntime:
             current_step_id=self.definition.entry,
             metadata=dict(metadata or {}),
         )
-        self.store.create_run(run)
-        self.store.append_event(
-            run.run_id, "run.created", "system",
-            idempotency_key=f"created:{run.run_id}",
-            payload_ref=json.dumps({
-                "workflow_key": run.workflow_key, "workflow_version": run.workflow_version,
-                "definition_hash": run.definition_hash,
-            }, ensure_ascii=False, sort_keys=True),
-        )
+        with self.store.transaction():
+            self.store.create_run(run)
+            self.store.append_event(
+                run.run_id, "run.created", "system",
+                idempotency_key=f"created:{run.run_id}",
+                payload_ref=json.dumps({
+                    "workflow_key": run.workflow_key, "workflow_version": run.workflow_version,
+                    "definition_hash": run.definition_hash,
+                }, ensure_ascii=False, sort_keys=True),
+            )
         return run
 
     def _step_id(self, run_id: str, step_id: str, attempt: int = 1) -> str:
@@ -544,7 +590,7 @@ class WorkflowRuntime:
 
     def _fail(self, run: WorkflowRun, step_id: str, node_id: str, error_class: str,
               error: str, *, retryable: bool = False) -> WorkflowRun:
-        step = self._step(run.run_id, step_id)
+        step = self._step(run.run_id, node_id)
         if step is not None:
             step.update({
                 "status": "failed", "error_class": error_class,
@@ -566,10 +612,6 @@ class WorkflowRuntime:
 
     def _transition(self, run: WorkflowRun, step_id: str, node: WorkflowNode,
                     target: str | None) -> WorkflowRun | None:
-        step = self._step(run.run_id, step_id)
-        if step is not None:
-            step.update({"status": "succeeded", "finished_at": _now_iso()})
-            self.store.upsert_step(step)
         self._append_step_event(run.run_id, step_id, "step.ended",
                                 key=f"step-end:{run.run_id}:{node.id}:{uuid.uuid4().hex[:8]}",
                                 payload={"step_id": node.id, "target": target})
@@ -586,6 +628,14 @@ class WorkflowRuntime:
 
     def advance(self, run_id: str) -> WorkflowRun:
         """Continue a run until terminal, waiting, or paused."""
+        path = self.store.db_path
+        lock = path.with_name(f"{path.name}.{_sha256(run_id)}.lock")
+        with exclusive_run(lock) as acquired:
+            if not acquired:
+                return self._checked_run(run_id)
+            return self._advance(run_id)
+
+    def _checked_run(self, run_id: str) -> WorkflowRun:
         run = self.store.get_run(run_id)
         if run is None:
             raise KeyError(f"workflow run not found: {run_id}")
@@ -593,108 +643,127 @@ class WorkflowRuntime:
                 or run.workflow_version != self.definition.version
                 or run.definition_hash != self.definition.definition_hash):
             raise ValueError("workflow definition does not match persisted run")
-        if run.status in ("cancelled", "finished", "paused", "uncertain"):
-            return run
+        return run
+
+    def _advance(self, run_id: str) -> WorkflowRun:
         for _ in range(100):
-            node_id = run.current_step_id
-            if not node_id or node_id not in self.definition.nodes:
-                return self._fail(run, self._step_id(run_id, node_id or "unknown"), node_id or "unknown",
-                                  "execution", "invalid current node")
-            node = self.definition.nodes[node_id]
-            step_id = self._step_id(run_id, node_id)
-            if node.type == "end":
-                existing = self._step(run_id, node_id)
-                if existing is None:
-                    self.store.upsert_step({
+            with self.store.transaction():
+                run = self._checked_run(run_id)
+                if run.status not in ("running", "waiting_job", "waiting_approval"):
+                    return run
+                node_id = run.current_step_id
+                if not node_id or node_id not in self.definition.nodes:
+                    return self._fail(run, self._step_id(run_id, node_id or "unknown"), node_id or "unknown",
+                                      "execution", "invalid current node")
+                node = self.definition.nodes[node_id]
+                step_id = self._step_id(run_id, node_id)
+                if node.type == "end":
+                    existing = self._step(run_id, node_id)
+                    if existing is None:
+                        self.store.upsert_step({
+                            "step_run_id": step_id, "run_id": run.run_id, "step_id": node_id,
+                            "node_type": "end", "status": "succeeded", "idempotency_key": step_id,
+                            "started_at": _now_iso(), "finished_at": _now_iso(),
+                        })
+                        self._append_step_event(run.run_id, step_id, "step.started",
+                                                key=f"step-start:{run.run_id}:{node_id}:1",
+                                                payload={"step_id": node_id, "node_type": "end"})
+                        self._append_step_event(run.run_id, step_id, "step.ended",
+                                                key=f"step-end:{run.run_id}:{node_id}",
+                                                payload={"step_id": node_id})
+                    self._finish(run)
+                    return run
+                if node.type == "wait_approval":
+                    return self._enter_wait_approval(run, node)
+                step = self._step(run_id, node_id)
+                if step is not None and step["status"] != "waiting_job":
+                    # A prior worker disappeared after dispatch or before committing its result.
+                    return self._fail(run, step_id, node_id, "uncertain", "incomplete step checkpoint")
+                if step is None:
+                    step = {
                         "step_run_id": step_id, "run_id": run.run_id, "step_id": node_id,
-                        "node_type": "end", "status": "succeeded", "idempotency_key": step_id,
-                        "started_at": _now_iso(), "finished_at": _now_iso(),
-                    })
+                        "node_type": node.type, "attempt": 1, "status": "running",
+                        "idempotency_key": step_id, "metadata_json": {"node": node_id},
+                        "started_at": _now_iso(),
+                    }
+                    self.store.upsert_step(step)
                     self._append_step_event(run.run_id, step_id, "step.started",
                                             key=f"step-start:{run.run_id}:{node_id}:1",
-                                            payload={"step_id": node_id, "node_type": "end"})
-                    self._append_step_event(run.run_id, step_id, "step.ended",
-                                            key=f"step-end:{run.run_id}:{node_id}",
-                                            payload={"step_id": node_id})
-                self._finish(run)
-                return run
-            if node.type == "wait_approval":
-                return self._enter_wait_approval(run, node)
-            step = self._step(run_id, node_id)
-            if step is None:
-                step = {
-                    "step_run_id": step_id, "run_id": run.run_id, "step_id": node_id,
-                    "node_type": node.type, "attempt": 1, "status": "running",
-                    "idempotency_key": step_id, "metadata_json": {"node": node_id},
-                    "started_at": _now_iso(),
-                }
-                self.store.upsert_step(step)
-                self._append_step_event(run.run_id, step_id, "step.started",
-                                        key=f"step-start:{run.run_id}:{node_id}:1",
-                                        payload={"step_id": node_id, "node_type": node.type})
+                                            payload={"step_id": node_id, "node_type": node.type})
+
+            # Do not hold the database write lock while a handler runs.
             handler = self.handlers.get(node.handler)
-            if handler is None:
-                return self._fail(run, step_id, node_id, "execution", f"missing handler: {node.handler}")
             try:
-                raw = handler(self._context(run, node, step))
-            except KeyError as exc:
-                return self._fail(run, step_id, node_id, "execution", f"handler error: {exc}")
-            except Exception as exc:  # noqa: BLE001 - persist failure and pause
-                return self._fail(run, step_id, node_id, "uncertain", f"{type(exc).__name__}: {exc}")
-            if not isinstance(raw, dict):
-                return self._fail(run, step_id, node_id, "execution", "handler returned non-object")
-            outcome = str(raw.get("status") or "succeeded")
-            output = raw.get("output")
-            outputs = dict(run.projection.get("outputs") or {})
-            if output is not None:
-                outputs[node_id] = output
-                run.projection["outputs"] = outputs
-            if outcome == "waiting_job":
-                job_id = raw.get("job_id")
-                if not isinstance(job_id, str) or not job_id:
-                    return self._fail(run, step_id, node_id, "execution", "waiting_job requires job_id")
-                step.update({"status": "waiting_job", "job_id": job_id,
-                             "result_ref": raw.get("result_ref")})
+                if handler is None:
+                    raw = {"status": "failed", "error": f"missing handler: {node.handler}"}
+                else:
+                    raw = handler(self._context(run, node, step))
+            except Exception as exc:
+                raw = {"status": "failed", "error_class": "uncertain",
+                       "error": f"{type(exc).__name__}: {exc}"}
+            with self.store.transaction():
+                current = self._checked_run(run_id)
+                if current.status != run.status or current.current_step_id != node_id:
+                    return current
+                if not isinstance(raw, dict):
+                    return self._fail(run, step_id, node_id, "execution", "handler returned non-object")
+                outcome = str(raw.get("status") or "succeeded")
+                output = raw.get("output")
+                outputs = dict(run.projection.get("outputs") or {})
+                if output is not None:
+                    outputs[node_id] = output
+                    run.projection["outputs"] = outputs
+                if outcome == "waiting_job":
+                    job_id = raw.get("job_id")
+                    if not isinstance(job_id, str) or not job_id:
+                        return self._fail(run, step_id, node_id, "execution", "waiting_job requires job_id")
+                    step.update({"status": "waiting_job", "job_id": job_id,
+                                 "result_ref": raw.get("result_ref")})
+                    self.store.upsert_step(step)
+                    run.status = "waiting_job"
+                    run.pause_reason = None
+                    self._save(run)
+                    self.store.append_event(
+                        run.run_id, "job.submitted", "system",
+                        idempotency_key=f"job-submitted:{run.run_id}:{node_id}:{job_id}",
+                        payload_ref=json.dumps({"node": node_id, "job_id": job_id}, ensure_ascii=False),
+                        step_run_id=step_id,
+                    )
+                    return run
+                if outcome == "failed":
+                    return self._fail(run, step_id, node_id, str(raw.get("error_class") or "execution"),
+                                      str(raw.get("error") or "node failed"))
+                if outcome != "succeeded":
+                    return self._fail(run, step_id, node_id, "execution", f"unknown handler status: {outcome}")
+                step.update({
+                    "status": "succeeded",
+                    "result_ref": raw.get("result_ref"),
+                    "output_hash": _sha256(json.dumps(output, ensure_ascii=False, sort_keys=True))
+                    if output is not None else None,
+                    "finished_at": _now_iso(),
+                })
                 self.store.upsert_step(step)
-                run.status = "waiting_job"
-                run.pause_reason = None
-                self._save(run)
-                self.store.append_event(
-                    run.run_id, "job.submitted", "system",
-                    idempotency_key=f"job-submitted:{run.run_id}:{node_id}:{job_id}",
-                    payload_ref=json.dumps({"node": node_id, "job_id": job_id}, ensure_ascii=False),
-                    step_run_id=step_id,
-                )
+                if node.type == "decision":
+                    branch = str(raw.get("branch") or "")
+                    target = node.branches.get(branch) or node.next
+                    if target is None:
+                        return self._fail(run, step_id, node_id, "evidence", f"unknown decision branch: {branch}")
+                else:
+                    target = node.next
+                transitioned = self._transition(run, step_id, node, target)
+                if transitioned is not None:
+                    return transitioned
+        with self.store.transaction():
+            run = self._checked_run(run_id)
+            if run.status != "running":
                 return run
-            if outcome == "failed":
-                return self._fail(run, step_id, node_id, str(raw.get("error_class") or "execution"),
-                                  str(raw.get("error") or "node failed"))
-            if outcome != "succeeded":
-                return self._fail(run, step_id, node_id, "execution", f"unknown handler status: {outcome}")
-            step.update({
-                "status": "succeeded",
-                "result_ref": raw.get("result_ref"),
-                "output_hash": _sha256(json.dumps(output, ensure_ascii=False, sort_keys=True))
-                if output is not None else None,
-                "finished_at": _now_iso(),
-            })
-            self.store.upsert_step(step)
-            if node.type == "decision":
-                branch = str(raw.get("branch") or "")
-                target = node.branches.get(branch) or node.next
-                if target is None:
-                    return self._fail(run, step_id, node_id, "evidence", f"unknown decision branch: {branch}")
-            else:
-                target = node.next
-            transitioned = self._transition(run, step_id, node, target)
-            if transitioned is not None:
-                return transitioned
-        return self._fail(run, self._step_id(run_id, "loop"), "loop", "execution", "workflow loop exceeded")
+            return self._fail(run, self._step_id(run_id, "loop"), "loop", "execution", "workflow loop exceeded")
 
     def _enter_wait_approval(self, run: WorkflowRun, node: WorkflowNode) -> WorkflowRun:
         step_id = self._step_id(run.run_id, node.id)
         step = self._step(run.run_id, node.id)
-        if run.projection.get("pending_approval") or (step and step.get("status") == "waiting_approval"):
+        if (run.status == "waiting_approval" and run.projection.get("pending_approval")
+                and step and step.get("status") == "waiting_approval"):
             return run
         if step is None:
             step = {
@@ -725,79 +794,76 @@ class WorkflowRuntime:
 
     def resolve_approval(self, run_id: str, approved: bool, *, actor: str = "user",
                          reason: str = "") -> WorkflowRun:
-        run = self.store.get_run(run_id)
-        if run is None:
-            raise KeyError(f"workflow run not found: {run_id}")
-        if (run.workflow_key != self.definition.key
-                or run.workflow_version != self.definition.version
-                or run.definition_hash != self.definition.definition_hash):
-            raise ValueError("workflow definition does not match persisted run")
-        if run.status != "waiting_approval" or not run.current_step_id:
-            raise ValueError("workflow is not waiting for approval")
-        node = self.definition.nodes.get(run.current_step_id)
-        if node is None or node.type != "wait_approval":
-            raise ValueError("current node is not wait_approval")
-        step_id = self._step_id(run.run_id, node.id)
-        step = self._step(run.run_id, node.id) or {
-            "step_run_id": step_id, "run_id": run.run_id, "step_id": node.id,
-            "node_type": "wait_approval", "attempt": 1, "idempotency_key": step_id,
-            "started_at": _now_iso(),
-        }
-        approved = bool(approved)
-        self.store.append_event(
-            run.run_id, "approval.resolved", actor,
-            idempotency_key=f"approval-resolved:{run.run_id}:{node.id}:1",
-            payload_ref=json.dumps({"node": node.id, "approved": approved, "reason": reason},
-                                   ensure_ascii=False, sort_keys=True),
-            step_run_id=step_id,
-        )
-        run.projection.pop("pending_approval", None)
-        if approved:
-            step.update({"status": "succeeded", "finished_at": _now_iso()})
-            self.store.upsert_step(step)
-            self._append_step_event(run.run_id, step_id, "step.ended",
-                                    key=f"step-end:{run.run_id}:{node.id}",
-                                    payload={"step_id": node.id, "approved": True})
-            if node.next is None:
-                self._finish(run)
-            else:
-                run.current_step_id = node.next
-                run.status = "running"
-                run.pause_reason = None
-                self._save(run)
-        else:
-            step.update({"status": "failed", "error_class": "denied", "finished_at": _now_iso()})
-            self.store.upsert_step(step)
-            run.status = "paused"
-            run.pause_reason = "denied"
-            run.current_step_id = node.id
-            self._save(run)
-        return run
-
-    def cancel(self, run_id: str, *, actor: str = "user", reason: str = "") -> WorkflowRun:
-        run = self.store.get_run(run_id)
-        if run is None:
-            raise KeyError(f"workflow run not found: {run_id}")
-        if run.status in ("cancelled", "finished"):
-            return run
-        previous = run.status
-        node_id = run.current_step_id
-        step_id = self._step_id(run.run_id, node_id or "cancelled")
-        if node_id:
-            step = self._step(run.run_id, node_id)
-            if step is not None and step.get("status") not in ("succeeded", "failed", "cancelled"):
-                step.update({"status": "cancelled", "error_class": "cancelled", "finished_at": _now_iso()})
+        if type(approved) is not bool:
+            raise ValueError("approval requires a boolean")
+        with self.store.transaction():
+            run = self._checked_run(run_id)
+            if run.status != "waiting_approval" or not run.current_step_id:
+                raise ValueError("workflow is not waiting for approval")
+            node = self.definition.nodes.get(run.current_step_id)
+            if node is None or node.type != "wait_approval":
+                raise ValueError("current node is not wait_approval")
+            step_id = self._step_id(run.run_id, node.id)
+            step = self._step(run.run_id, node.id) or {
+                "step_run_id": step_id, "run_id": run.run_id, "step_id": node.id,
+                "node_type": "wait_approval", "attempt": 1, "idempotency_key": step_id,
+                "started_at": _now_iso(),
+            }
+            self.store.append_event(
+                run.run_id, "approval.resolved", actor,
+                idempotency_key=f"approval-resolved:{run.run_id}:{node.id}:1",
+                payload_ref=json.dumps({"node": node.id, "approved": approved, "reason": reason},
+                                       ensure_ascii=False, sort_keys=True),
+                step_run_id=step_id,
+            )
+            run.projection.pop("pending_approval", None)
+            if approved:
+                step.update({"status": "succeeded", "finished_at": _now_iso()})
                 self.store.upsert_step(step)
                 self._append_step_event(run.run_id, step_id, "step.ended",
-                                        key=f"step-end:{run.run_id}:{node_id}:cancelled",
-                                        payload={"step_id": node_id, "reason": "cancelled"})
-        run.status = "cancelled"
-        run.pause_reason = reason or None
-        self._save(run)
-        self.store.append_event(
-            run.run_id, "run.state_changed", actor,
-            idempotency_key=f"cancelled:{run.run_id}:{uuid.uuid4().hex[:8]}",
-            payload_ref=json.dumps({"from": previous, "to": "cancelled", "reason": reason}, ensure_ascii=False),
-            step_run_id=step_id,
-        )
-        return run
+                                        key=f"step-end:{run.run_id}:{node.id}",
+                                        payload={"step_id": node.id, "approved": True})
+                if node.next is None:
+                    self._finish(run)
+                else:
+                    run.current_step_id = node.next
+                    run.status = "running"
+                    run.pause_reason = None
+                    self._save(run)
+            else:
+                step.update({"status": "failed", "error_class": "denied", "finished_at": _now_iso()})
+                self.store.upsert_step(step)
+                run.status = "paused"
+                run.pause_reason = "denied"
+                run.current_step_id = node.id
+                self._save(run)
+            return run
+
+    def cancel(self, run_id: str, *, actor: str = "user", reason: str = "") -> WorkflowRun:
+        with self.store.transaction():
+            run = self.store.get_run(run_id)
+            if run is None:
+                raise KeyError(f"workflow run not found: {run_id}")
+            if run.status in ("cancelled", "finished"):
+                return run
+            previous = run.status
+            node_id = run.current_step_id
+            step_id = self._step_id(run.run_id, node_id or "cancelled")
+            if node_id:
+                step = self._step(run.run_id, node_id)
+                if step is not None and step.get("status") not in ("succeeded", "failed", "cancelled"):
+                    step.update({"status": "cancelled", "error_class": "cancelled", "finished_at": _now_iso()})
+                    self.store.upsert_step(step)
+                    self._append_step_event(run.run_id, step_id, "step.ended",
+                                            key=f"step-end:{run.run_id}:{node_id}:cancelled",
+                                            payload={"step_id": node_id, "reason": "cancelled"})
+            run.status = "cancelled"
+            run.pause_reason = reason or None
+            self._save(run)
+            self.store.append_event(
+                run.run_id, "run.state_changed", actor,
+                idempotency_key=f"cancelled:{run.run_id}:{uuid.uuid4().hex[:8]}",
+                payload_ref=json.dumps({"from": previous, "to": "cancelled", "reason": reason}, ensure_ascii=False),
+                step_run_id=step_id,
+            )
+            return run

@@ -771,8 +771,8 @@ class AgentCore:
         blocked = self._budget_blocked()
         if blocked:
             raise BudgetExceeded(blocked)
-        self._before_request(messages, tools)
         self.budget.record_request()
+        self._before_request(messages, tools)
         response = self.llm.chat_stream(messages, tools=tools, **options)
         tool_calls: dict[int, dict[str, Any]] = {}
         text_parts: list[str] = []
@@ -912,7 +912,6 @@ class AgentCore:
         statuses: list[tuple[str, str, str]] = []
         run_failure: str | None = None
         blocked = False
-        self.budget.record_tool_calls(len(tool_calls))
         for tc in tool_calls.values():
             if not tc["id"] or not tc["name"]:
                 continue
@@ -937,19 +936,28 @@ class AgentCore:
             # Detach from mutable tool-call data before publishing any callbacks.
             arguments = json.loads(args_str)
 
-            if cancel_event is not None and cancel_event.is_set():
-                # 停止路径：不执行，补中断结果保持历史结构完整
-                self.messages.append({"role": "tool", "tool_call_id": tcid, "content": "interrupted by user"})
+            # Preserve a reply for every tool_call_id, including the skipped tail.
+            cancelled = cancel_event is not None and cancel_event.is_set()
+            reason = None if cancelled else self.budget.blocked_reason(for_tool=True)
+            if cancelled or reason:
+                result = "interrupted by user"
+                if reason:
+                    self.budget.stop(reason)
+                    self.budget_stop_reason = reason
+                    result = f"已中断：{reason}，未执行。"
+                self.messages.append({"role": "tool", "tool_call_id": tcid, "content": result})
                 if on_tool:
                     on_tool(tcid, name, args_str, "interrupted")
                 self.events.emit(Event(EventType.TOOL_DONE, {
-                    "id": tcid, "name": name, "args": args_str, "result": "", "status": "interrupted",
+                    "id": tcid, "name": name, "args": args_str, "result": result, "status": "interrupted",
                 }))
-                results.append((name, "interrupted by user"))
-                statuses.append((name, "interrupted", ""))
-                self.logger.info("工具 %s 未执行（已停止，补中断结果）", name)
+                results.append((name, result))
+                statuses.append((name, "interrupted", result))
                 continue
 
+            self.budget.record_tool_calls(1)
+            if self.task_window:
+                self.task_window.reserve_tool_budget()
             if on_tool_start:
                 on_tool_start(tcid, name, args_str)
             self.events.emit(Event(EventType.TOOL_START, {"id": tcid, "name": name, "args": args_str}))

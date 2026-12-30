@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import time
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
@@ -102,9 +102,14 @@ def test_tool_call_budget_stops_before_next_step(tmp_path):
     assert agent.budget_status()["used"]["tool_calls"] == 1
 
 
-def test_time_budget_stops_before_next_step(tmp_path):
+def test_time_budget_stops_before_next_step(tmp_path, monkeypatch):
+    from luna_industrial.engine import budget
+
+    clock = [0.0]
+    monkeypatch.setattr(budget, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
     def slow(_messages):
-        time.sleep(0.05)
+        clock[0] += 0.05
         return _tool_call()
 
     agent, _ = _agent(tmp_path, slow, "should not run",
@@ -196,3 +201,39 @@ def test_usage_and_system_status_expose_budget(tmp_path):
     assert "max_requests" in status["budget"]["limits"]
     pid = agent.projects.create("demo").id
     assert client.get(f"/api/projects/{pid}/task").json()["task"] is None
+
+
+def test_batch_tool_budget_preserves_all_replies(tmp_path):
+    batch = {"tool_calls": [_tool_call()["tool_calls"][0] for _ in range(3)]}
+    agent, _ = _agent(tmp_path, batch, budget_limits=BudgetLimits(max_tool_calls=1))
+    seen = []
+    agent.tool_map["vision_models"].handler = lambda _: seen.append(True) or "ok"
+    assert "预算上限" in agent.chat("查看模型")
+    assert seen == [True]
+    assert agent.budget_status()["used"]["tool_calls"] == 1
+    assert len([m for m in agent.messages if m["role"] == "tool"]) == 3
+
+
+def test_task_budget_persisted_before_dispatch_and_definition_checked(tmp_path):
+    snapshots = []
+
+    def first(_):
+        snapshots.append(task.snapshot()["task_budget"]["used"])
+        return _tool_call()
+
+    agent, project = _agent(tmp_path, first, "done", budget_limits=BudgetLimits(max_requests=1))
+    task = ProjectTask(agent)
+    agent.tool_map["vision_models"].handler = lambda _: snapshots.append(
+        task.snapshot()["task_budget"]["used"]) or "ok"
+    assert "预算上限" in agent.chat("/task 3 查看模型")
+    assert [(u["requests"], u["tool_calls"]) for u in snapshots] == [(1, 0), (1, 1)]
+    assert task.snapshot()["task_budget"]["used"]["requests"] == 1
+    run = task.store.latest_run(project.id)
+    run.definition_hash = "old-definition"
+    task.store.save_run(run)
+    assert "定义已变化" in agent.chat("/resume")
+    assert len(agent.llm.calls) == 1
+    assert task.store.latest_run(project.id).definition_hash == "old-definition"
+    assert "已取消" in agent.chat("/cancel-task")
+    assert task.store.latest_run(project.id).status == "cancelled"
+    assert task.store.list_steps(run.run_id)[0]["status"] == "cancelled"

@@ -194,11 +194,11 @@ class BudgetTracker:
     def estimated_cost(self) -> float:
         return _estimate_cost(self.limits, self.prompt_tokens, self.completion_tokens)
 
-    def blocked_reason(self) -> str | None:
+    def blocked_reason(self, *, for_tool: bool = False) -> str | None:
         if self.stop_reason:
             return self.stop_reason
         limits = self.limits
-        if limits.max_requests and self.requests >= limits.max_requests:
+        if not for_tool and limits.max_requests and self.requests >= limits.max_requests:
             return f"模型请求次数上限（{self.requests}/{limits.max_requests}）"
         if limits.max_tokens and self.total_tokens >= limits.max_tokens:
             return f"Token 用量上限（{self.total_tokens}/{limits.max_tokens}）"

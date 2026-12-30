@@ -115,6 +115,7 @@ python industrial_server.py --host 127.0.0.1 --port 8000 --data-dir data
 | `LUNA_EDGE_CONTEXT` | 本地主对话的上下文预算，默认 4096，按实际模型配置。 |
 | `LUNA_EDGE_TOOLS` | 本地模式默认纯文本。仅当服务和模型都支持流式工具调用时设为 `1`。 |
 | `LUNA_EDGE_WORKERS` | 每个工作台进程共享的本地并发数，默认 2，可设 1 至 16。前台对话优先排队。 |
+| `LUNA_EDGE_WORKER_REASONING` | 默认留空，沿用本地服务设置。支持该参数的服务可设为 `none`，只对本地子任务发送 `reasoning_effort=none`，减少短评审被截断的风险。主对话和摘要不受影响。 |
 | `LUNA_EDGE_TIMEOUT` | 本地请求超时秒数，默认 90，最大 600。取消在排队和流式读取间检查，阻塞读取需等待响应或超时。 |
 
 配置本地模型后，对话模型可申请调用 `parallel_review`（`hybrid` 模式由主模型调用，`local` 模式需同时设置 `LUNA_EDGE_TOOLS=1`）。经确认后，本地模型分别处理 1 至 8 条文本任务（每条最多 4096 字符），按顺序返回结果。子任务没有独立的文件访问或工具权限。可在 `GET /api/edge/metrics` 查看当前用户最近的请求耗时和状态，不含对话正文。

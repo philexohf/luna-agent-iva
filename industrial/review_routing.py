@@ -64,6 +64,8 @@ def prepare(review, llm):
             reason = "没有符合项目权限、模型能力和预算的推理路径，使用规则"
     plan = dict(reason=reason, local_calls=local_calls, budget=budget,
                 primary_calls=int(primary is not None), local_model=getattr(llm, "local_model", "") if local_calls else "")
+    if local_calls and getattr(llm, "worker_reasoning", ""):
+        plan["worker_reasoning"] = llm.worker_reasoning
     if primary:
         plan.update(destination=url.netloc, model=route.model, summary=_summary(review))
     plan["id"] = stable_hash([review["evidence_id"], plan, primary.effective_base_url() if primary else None])

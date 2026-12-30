@@ -77,6 +77,9 @@ class EdgeLLM(LLMClient):
         self.timeout = timeout
         self.slots = slots or local_slots()
         self.local_model = model
+        self.worker_reasoning = os.getenv("LUNA_EDGE_WORKER_REASONING", "").strip().lower()
+        if self.worker_reasoning not in ("", "none"):
+            raise ValueError("LUNA_EDGE_WORKER_REASONING must be empty or none")
         self.local_context = int(os.getenv("LUNA_EDGE_CONTEXT", "4096"))
         if self.local_context < 512:
             raise ValueError("LUNA_EDGE_CONTEXT must be at least 512")
@@ -109,6 +112,8 @@ class EdgeLLM(LLMClient):
                     kwargs = dict(model=self.local_model, messages=messages, stream=True,
                                   temperature=0, max_tokens=512 if purpose == "worker" else 2048,
                                   timeout=max(.01, deadline-time.monotonic()))
+                    if purpose == "worker" and self.worker_reasoning:
+                        kwargs["reasoning_effort"] = self.worker_reasoning
                     if tools and self.text_only:
                         raise ValueError("Local text worker does not support tools")
                     if tools:
@@ -120,12 +125,17 @@ class EdgeLLM(LLMClient):
                                 raise TimeoutError("local generation interrupted")
                             if chunk.usage:
                                 usage = chunk.usage
+                            if (purpose == "worker" and chunk.choices
+                                    and getattr(chunk.choices[0], "finish_reason", None) == "length"):
+                                stat["status"] = "truncated"
                             self._observe(stat, chunk, start)
                             yield chunk
                     finally:
                         stream.close()
             else:
                 yield from self._primary(messages, tools, model, stat, start)
+            if stat["status"] == "truncated":
+                raise ValueError("Incomplete worker output")
             stat["status"] = "ok" if stat["ttft_ms"] is not None else "empty"
         except GeneratorExit:
             stat["status"] = "cancelled"

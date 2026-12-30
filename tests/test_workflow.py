@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import threading
 
+import pytest
+
 from _fakes import FakeLLM
 from luna_industrial.engine.workflow import (
     WorkflowDefinition,
@@ -248,3 +250,100 @@ def test_project_task_emits_workflow_events_and_step(tmp_path):
     assert len(steps) == 1 and steps[0]["node_type"] == "agent"
     assert steps[0]["run_id"] == task.data["id"]
     assert task.store.latest_run(project.id).workflow_key == "agent_task"
+
+def test_interrupted_commit_never_replays_handler(tmp_path, monkeypatch):
+    store = WorkflowStore(tmp_path / "workflow.db")
+    calls = []
+    handlers = {"bind": lambda ctx: calls.append(ctx["run_id"]) or {"status": "succeeded"}}
+    runtime = WorkflowRuntime(store, _node_definition(), handlers)
+    rid = runtime.create("alice", "scope").run_id
+
+    def fail(run):
+        raise OSError("simulated disk failure")
+
+    monkeypatch.setattr(store, "save_run", fail)
+    with pytest.raises(OSError):
+        runtime.advance(rid)
+    assert store.list_steps(rid)[0]["status"] == "running"
+    assert "step.ended" not in [e["type"] for e in store.list_events(rid)]
+    restarted = WorkflowRuntime(WorkflowStore(store.db_path), _node_definition(), handlers)
+    assert restarted.advance(rid).status == "uncertain"
+    assert restarted.advance(rid).status == "uncertain"
+    assert calls == [rid]
+
+
+def test_concurrent_advance_and_cancel_during_handler(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def bind(ctx):
+        calls.append(ctx["run_id"])
+        entered.set()
+        assert release.wait(5)
+        return {"status": "succeeded"}
+
+    store = WorkflowStore(tmp_path / "workflow.db")
+    first = WorkflowRuntime(store, _node_definition(), {"bind": bind})
+    other = WorkflowRuntime(WorkflowStore(store.db_path), _node_definition(), {"bind": bind})
+    rid = first.create("alice", "scope").run_id
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(first.advance, rid)
+        try:
+            assert entered.wait(3)
+            assert other.advance(rid).status == "running"
+            assert other.cancel(rid).status == "cancelled"
+        finally:
+            release.set()
+        assert future.result().status == "cancelled"
+    assert calls == [rid]
+    assert store.get_run(rid).status == "cancelled"
+    assert store.list_steps(rid)[0]["status"] == "cancelled"
+
+
+def test_approval_atomicity_and_boolean_required(tmp_path, monkeypatch):
+    store = WorkflowStore(tmp_path / "workflow.db")
+    definition = WorkflowDefinition("gate", "1", "ask", {"ask": WorkflowNode("ask", "wait_approval")})
+    rt = WorkflowRuntime(store, definition, {})
+    rid = rt.create("alice", "test").run_id
+
+    def fail(run):
+        raise OSError("simulated disk failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "save_run", fail)
+        with pytest.raises(OSError):
+            rt.advance(rid)
+    assert not store.list_steps(rid)
+    # A pre-upgrade worker may have committed the step only.
+    store.upsert_step(dict(step_run_id=f"{rid}:ask:1", run_id=rid, step_id="ask",
+                           node_type="wait_approval", status="waiting_approval"))
+    assert rt.advance(rid).status == "waiting_approval"
+    for bad in ("false", 1, None):
+        with pytest.raises(ValueError):
+            rt.resolve_approval(rid, bad)
+    assert rt.resolve_approval(rid, False).status == "paused"
+
+
+def test_process_exit_after_dispatch_keeps_replay_barrier(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    definition = WorkflowDefinition("exit", "1", "write", {"write": WorkflowNode("write", "task", handler="f")})
+    store = WorkflowStore(tmp_path / "workflow.db")
+    rid = WorkflowRuntime(store, definition, {}).create("alice", "exit").run_id
+    child = """
+import os, sys
+from _bootstrap import ensure_package_importable
+ensure_package_importable()
+from luna_industrial.engine.workflow import WorkflowStore, WorkflowRuntime, WorkflowDefinition, WorkflowNode
+definition = WorkflowDefinition("exit", "1", "write", {"write": WorkflowNode("write", "task", handler="f")})
+WorkflowRuntime(WorkflowStore(sys.argv[1]), definition, {"f": lambda ctx: os._exit(41)}).advance(sys.argv[2])
+"""
+    result = subprocess.run([sys.executable, "-c", child, str(store.db_path), rid],
+                            cwd=Path(__file__).resolve().parents[1], timeout=30)
+    assert result.returncode == 41
+    resumed = WorkflowRuntime(store, definition, {"f": lambda ctx: pytest.fail("replayed after exit")})
+    assert resumed.advance(rid).status == "uncertain"

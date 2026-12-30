@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import uuid
-from contextlib import contextmanager
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..engine.budget import budget_snapshot, effective_segment_limits, empty_usage
 from ..engine.messages import content_text
-from ..engine.workflow import WorkflowRun, WorkflowStore
+from ..engine.workflow import WorkflowRun, WorkflowStore, exclusive_run as _exclusive
 from .util import now_iso, safe_segment, stable_hash
 
 if TYPE_CHECKING:
@@ -57,26 +54,10 @@ def _failure(status, result):
     return "evidence" if status == "unverified" else "execution"
 
 
-@contextmanager
-def _exclusive(path: Path):
-    """Coordinate CLI and web workers. OS releases the lock on process exit."""
-    with path.open("a+b") as stream:
-        stream.seek(0)
-        try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            yield False
-            return
-        yield True
-
-
 class ProjectTask:
     def __init__(self, agent: IndustrialAgent, project_id: str | None = None):
+        self._budget_base = None
+        self._definition_matches = True
         self.agent = agent
         self.pid = project_id or agent.current_project_id
         self.uid = agent.user_id
@@ -202,7 +183,33 @@ class ProjectTask:
             step_run_id=step_run_id or f"{self.data['id']}:agent:1",
         )
 
+    def _sync_budget(self):
+        # The tracker is cumulative within this segment. Rebuild from the fixed
+        # starting balance so repeated checkpoints never charge a request twice.
+        if self._budget_base is None:
+            return
+        used = self.agent.budget.status()["used"]
+        usage = self._task_budget_usage()
+        for key, value in self._budget_base.items():
+            total = value + used[key]
+            usage[key] = round(total, 3) if key == "elapsed_seconds" else int(total)
+
+    def reserve_tool_budget(self):
+        # Persist the reservation without committing incomplete tool history.
+        if self._budget_base is not None:
+            self._save()
+
     def _save(self):
+        self._sync_budget()
+        before = self._exists, self._prev_state
+        try:
+            with self.store.transaction():
+                self._save_checkpoint()
+        except BaseException:
+            self._exists, self._prev_state = before
+            raise
+
+    def _save_checkpoint(self):
         self.data["updated_at"] = now_iso()
         self.data.setdefault("created_at", self.data["updated_at"])
         run = self._to_run()
@@ -281,6 +288,10 @@ class ProjectTask:
         if run is not None:
             if run.scope_id != self.pid or run.owner != self.uid:
                 raise ValueError("Invalid task checkpoint")
+            self._definition_matches = (
+                run.workflow_key == _WORKFLOW_KEY and run.workflow_version == _WORKFLOW_VERSION
+                and run.definition_hash == _DEFINITION_HASH
+            )
             self.data = self._from_run(run)
             self._exists = True
             self._prev_state = self.data["state"]
@@ -456,6 +467,21 @@ class ProjectTask:
 
     def prepare(self, command):
         self._load()
+        if not self._definition_matches:
+            if command == "/cancel-task" and self.data["state"] not in _TERMINAL:
+                with self.store.transaction():
+                    run = self.store.get_run(self.data["id"])
+                    run.status = "cancelled"
+                    run.updated_at = run.finished_at = now_iso()
+                    self.store.save_run(run)
+                    for step in self.store.list_steps(run.run_id):
+                        if step["step_id"] == run.current_step_id:
+                            step.update(status="cancelled", finished_at=run.finished_at, error_class="cancelled")
+                            self.store.upsert_step(step)
+                    self._event("run.finished", f"finished:{run.run_id}", {"status": run.status})
+                return "旧版本任务已取消。后台作业独立运行，未被取消。"
+            if command != "/task" or self.data["state"] not in _TERMINAL:
+                return "工作流定义已变化，禁止恢复旧任务。请核实执行记录后用 /cancel-task 取消并重新规划。"
         if command == "/task-status":
             return self._summary()
         if command == "/cancel-task":
@@ -694,6 +720,7 @@ class ProjectTask:
                 args = (f"恢复工程任务 {self.data['id']}。原目标：{goal}\n"
                         f"已核对后台任务：{self.last_job_states}。依据已有回执继续，禁止重放已完成动作。")
             a.task_window = self
+            self._budget_base = {k: self._task_budget_usage()[k] for k in empty_usage()}
             original_limits = a.budget.limits
             a.budget.limits = effective
             try:
@@ -724,13 +751,8 @@ class ProjectTask:
                 self.data["state"] = "paused"
                 raise
             finally:
-                used = a.budget.status()["used"]
-                task_usage = self._task_budget_usage()
-                for key in ("requests", "prompt_tokens", "completion_tokens", "total_tokens", "tool_calls"):
-                    task_usage[key] = int(task_usage.get(key, 0)) + int(used.get(key, 0) or 0)
-                task_usage["elapsed_seconds"] = round(
-                    float(task_usage.get("elapsed_seconds", 0.0)) + float(used.get("elapsed_seconds", 0.0)), 3,
-                )
+                self._sync_budget()
+                self._budget_base = None
                 a.budget.limits = original_limits
                 a.task_window = None
                 a.clear_session_approvals()

@@ -252,3 +252,25 @@ def test_auto_review_avoids_unnecessary_model_calls():
         route, primary = prepare({**review, **patch}, llm)
         assert primary is None and route["local_calls"] == route["primary_calls"] == 0
     llm.local.close()
+
+
+def test_worker_reasoning_opt_in_and_truncated_output(monkeypatch):
+    monkeypatch.setenv("LUNA_EDGE_WORKER_REASONING", "none")
+    llm = client("local")
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return fake_stream(request)
+        chunk = {"choices": [{"index": 0, "delta": {"content": "partial"}, "finish_reason": "length"}]}
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                              text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+
+    mock_local(llm, handler)
+    assert llm.summarize_local([{"role": "user", "content": "summary"}]) == "summary"
+    assert "reasoning_effort" not in requests[0]
+    assert llm.delegate(["check"]) == [{"status": "error"}]
+    assert requests[1]["reasoning_effort"] == "none"
+    assert llm.metrics()[-1]["status"] == "truncated"
+    assert llm.slots.active == 0
