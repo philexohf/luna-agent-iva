@@ -43,7 +43,7 @@ from .util import (
     resolve_within,
     stable_hash,
 )
-from .vision.runner import PARAM_DEFAULTS, ULTRALYTICS_FRAMEWORKS, VisionRunner, normalize_params, verified_run
+from .vision.runner import PARAM_DEFAULTS, ULTRALYTICS_FRAMEWORKS, VisionError, VisionRunner, normalize_params, verified_run
 from .vision.batch import batch_report
 
 _FREE = CostHint(CostTier.FREE, note="本地只读或纯计算")
@@ -313,11 +313,18 @@ def make_tools(
             return denied
         if args.get("background"):
             if job_manager is None:
-                return f"{FAILED_EXEC} 任务管理器未装配，无法后台执行"
+                return f"{FAILED_EXEC} 后台任务未装配，无法后台执行"
             image_list = [str(x) for x in images]
             _sid = args.get("solution_id") or None
             _sver = args.get("solution_version")
             _seed = args.get("seed")
+            try:
+                binding = vision_runner.resolve_binding(
+                    model_id=model_id, images=image_list, params=params, project_id=pid,
+                    user_id=user_id, solution_id=_sid, solution_version=_sver, seed=_seed, device=device,
+                )
+            except VisionError as exc:
+                return _fail(f"无法绑定后台检测输入: {exc}")
 
             def _task(job_ctx: Any) -> dict[str, Any]:
                 run_id = vision_runner.run(
@@ -332,14 +339,28 @@ def make_tools(
                     device=device,
                     cancel_event=job_ctx.cancel_event,
                 )
+                record = vision_runner.get_run(run_id, user_id=user_id)
+                if record.status != "succeeded":
+                    raise VisionError(f"后台检测未成功: {record.status}")
                 job_ctx.update(progress=1.0, message=f"run_id={run_id}")
-                return {"run_id": run_id}
+                return {
+                    "run_id": run_id,
+                    "status": record.status,
+                    "input_hash": record.input_hash,
+                    "model_hash": record.model_hash,
+                    "spec_hash": record.spec_hash,
+                }
 
             job = job_manager.submit(
                 _task,
                 owner=user_id,
                 kind="vision_run",
-                metadata={"project_id": pid, "model_id": model_id, "images": len(image_list)},
+                metadata={
+                    "project_id": pid,
+                    "model_id": binding["model_id"],
+                    "images": len(image_list),
+                    "binding": binding,
+                },
             )
             return _json({"ok": True, "job_id": job.id, "status": job.status, "run_id": None})
         run_id = vision_runner.run(

@@ -438,7 +438,7 @@ class VisionRunner:
             return self._run_ultralytics(model, image_path, params, device=device)
         raise VisionError(f"参数错误: 模型框架暂不支持本地执行: {model.framework}")
 
-    def run(
+    def _binding(
         self,
         *,
         model_id: str,
@@ -451,8 +451,7 @@ class VisionRunner:
         spec_hash: str | None = None,
         device: str = "cpu",
         seed: int | None = None,
-        cancel_event: threading.Event | None = None,
-    ) -> str:
+    ) -> tuple[dict[str, Any], VisionModel]:
         self.projects.get(project_id, owner=user_id)
         try:
             model = project_model(self.registry, self.projects, project_id, user_id, model_id)
@@ -473,7 +472,6 @@ class VisionRunner:
             else:
                 resolved_device = "cpu"
         _, manifest = self._resolve_images(project_id, images, user_id)
-        samples = SampleStore(self.projects, project_id, user_id)
         resolved_spec_hash = spec_hash or ""
         if solution_id is not None:
             from ..solution import SolutionStore
@@ -502,6 +500,118 @@ class VisionRunner:
             "device": resolved_device,
             "seed": seed,
         }
+        return meta, model
+
+    def resolve_binding(
+        self,
+        *,
+        model_id: str,
+        images: list[str],
+        params: dict[str, Any] | None = None,
+        project_id: str,
+        user_id: str = "default",
+        solution_id: str | None = None,
+        solution_version: int | None = None,
+        spec_hash: str | None = None,
+        device: str = "cpu",
+        seed: int | None = None,
+    ) -> dict[str, Any]:
+        """Resolve immutable run inputs without executing inference (background binding)."""
+        meta, _ = self._binding(
+            model_id=model_id, images=images, params=params, project_id=project_id,
+            user_id=user_id, solution_id=solution_id, solution_version=solution_version,
+            spec_hash=spec_hash, device=device, seed=seed,
+        )
+        return meta
+
+    def verify_background_run(
+        self,
+        run_id: str,
+        *,
+        project_id: str,
+        user_id: str = "default",
+        expected: dict[str, Any],
+    ) -> RunRecord:
+        """Verify a completed background run against its submitted binding and evidence."""
+        try:
+            record = self.runs.get(run_id, user_id=user_id)
+        except KeyError as exc:
+            raise VisionError("执行记录不存在") from exc
+        if record.project_id != project_id or record.owner != str(user_id):
+            raise VisionError("执行记录归属不匹配")
+        if record.status != "succeeded":
+            raise VisionError(f"执行记录未成功: {record.status}")
+        expected_binding = isinstance(expected, dict) and "input_hash" in expected
+        for attr in ("model_id", "model_hash", "input_hash", "params", "spec_hash",
+                     "solution_id", "solution_version", "device", "seed"):
+            if expected_binding and attr in expected and getattr(record, attr) != expected.get(attr):
+                raise VisionError(f"执行记录与提交绑定不一致: {attr}")
+        if expected_binding and "input_manifest" in expected and record.input_manifest != expected.get("input_manifest"):
+            raise VisionError("执行记录与提交样本不一致")
+        if not record.input_manifest or record.input_hash != stable_hash(record.input_manifest):
+            raise VisionError("执行输入清单校验失败")
+        if len(record.results) != len(record.input_manifest):
+            raise VisionError("执行结果与输入数量不一致")
+        for src, result in zip(record.input_manifest, record.results):
+            if (not isinstance(src, dict) or not isinstance(result, dict)
+                    or src.get("file") != result.get("file") or src.get("sha256") != result.get("sha256")
+                    or result.get("verdict") not in ("OK", "NG")):
+                raise VisionError("执行结果与输入样本不一致")
+        try:
+            model = project_model(self.registry, self.projects, project_id, user_id, record.model_id)
+            if not model.available() or model.model_hash() != record.model_hash:
+                raise VisionError("执行记录模型与当前模型不一致")
+        except (KeyError, ValueError, TypeError, OSError) as exc:
+            raise VisionError("执行记录模型不可核验") from exc
+        workspace = self.projects.workspace(project_id, owner=user_id)
+        try:
+            for src in record.input_manifest:
+                path = resolve_within(workspace, src["file"])
+                if file_sha256(path) != src["sha256"]:
+                    raise VisionError(f"输入样本已变化: {src['file']}")
+            for index in range(len(record.results)):
+                self.sample_bytes(record, index, user_id)
+        except (ValueError, OSError, KeyError) as exc:
+            raise VisionError(str(exc) or "输入样本不可核验") from exc
+        if record.solution_id is not None:
+            from ..solution import SolutionStore
+
+            try:
+                solutions = SolutionStore(self.projects)
+                solution = solutions.get(record.solution_id, user_id=user_id)
+                if solution.project_id != project_id:
+                    raise VisionError("执行记录方案归属不匹配")
+                ver = solutions.get_version(record.solution_id, int(record.solution_version or 0), user_id=user_id)
+                if ver.spec_hash != record.spec_hash:
+                    raise VisionError("执行记录方案版本不一致")
+            except (KeyError, ValueError, TypeError) as exc:
+                raise VisionError("执行记录方案不可核验") from exc
+        return record
+
+    def run(
+        self,
+        *,
+        model_id: str,
+        images: list[str],
+        params: dict[str, Any] | None = None,
+        project_id: str,
+        user_id: str = "default",
+        solution_id: str | None = None,
+        solution_version: int | None = None,
+        spec_hash: str | None = None,
+        device: str = "cpu",
+        seed: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        meta, model = self._binding(
+            model_id=model_id, images=images, params=params, project_id=project_id,
+            user_id=user_id, solution_id=solution_id, solution_version=solution_version,
+            spec_hash=spec_hash, device=device, seed=seed,
+        )
+        normalized = meta["params"]
+        resolved_device = meta["device"]
+        manifest = meta["input_manifest"]
+        samples = SampleStore(self.projects, project_id, user_id)
         run_id = self.runs.create_pending(project_id, meta, user_id=user_id)
         self.runs.set_running(project_id, run_id, user_id=user_id)
         results: list[dict[str, Any]] = []

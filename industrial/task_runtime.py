@@ -25,7 +25,7 @@ PLC_ACTIONS = frozenset({"plc_cycle_run", "plc_signal_write", "device_restore"})
 DEVICE_ACTIONS = CAMERA_ACTIONS | PLC_ACTIONS
 _STATES = {"running": "上次执行中断", "paused": "已暂停", "cancelled": "已取消", "finished": "本轮已结束"}
 _PROJECTION_KEYS = ("effects", "jobs", "failures", "decisions", "pending", "intent")
-_DOMAIN_KEYS = ("goal_job",)
+_DOMAIN_KEYS = ("goal_job", "job_evidence")
 _WORKFLOW_KEY = "agent_task"
 _WORKFLOW_VERSION = "1"
 _DEFINITION_HASH = stable_hash([_WORKFLOW_KEY, _WORKFLOW_VERSION])
@@ -336,10 +336,95 @@ class ProjectTask:
             self._save()
         return goal_report(self.agent, self.pid, self.uid, spec)
 
+    def _verify_background_jobs(self) -> str | None:
+        """Verify completed background jobs and record evidence idempotently."""
+        job_ids = self.data.get("jobs") or []
+        if not job_ids:
+            return None
+        from .vision.runner import VisionError
+
+        evidence = self.data.setdefault("job_evidence", {})
+        failures = self.data.setdefault("failures", {})
+        changed = False
+        error = None
+        for jid in job_ids:
+            try:
+                job = self.agent.jobs.get(jid, owner=self.uid)
+            except KeyError:
+                key = f"job/{jid}"
+                if failures.get(key) != "evidence":
+                    failures[key] = "evidence"
+                    changed = True
+                if evidence.get(jid) != {"verified": False, "error": "missing"}:
+                    evidence[jid] = {"verified": False, "error": "missing"}
+                    changed = True
+                error = error or f"后台任务 {jid} 不存在，无法核验证据"
+                continue
+            if job.status != "succeeded":
+                continue
+            if job.kind == "vision_run":
+                result = job.result if isinstance(job.result, dict) else {}
+                run_id = str(result.get("run_id") or "")
+                metadata = job.metadata if isinstance(job.metadata, dict) else {}
+                binding = metadata.get("binding") if isinstance(metadata.get("binding"), dict) else None
+                if binding is None and not run_id:
+                    # Legacy/hand-written job without run payload: keep status-only semantics.
+                    summary = {"verified": True, "kind": "vision_run", "legacy": True}
+                    if evidence.get(jid) != summary:
+                        evidence[jid] = summary
+                        changed = True
+                    if failures.pop(f"job/{jid}", None) is not None:
+                        changed = True
+                    continue
+                expected = binding if binding is not None else metadata
+                try:
+                    if not run_id:
+                        raise VisionError("缺少 run_id")
+                    record = self.agent.vision.verify_background_run(
+                        run_id, project_id=self.pid, user_id=self.uid, expected=expected,
+                    )
+                except (VisionError, KeyError, ValueError, OSError, TypeError):
+                    key = f"job/{jid}"
+                    if failures.get(key) != "evidence":
+                        failures[key] = "evidence"
+                        changed = True
+                    summary = {"verified": False, "error": "evidence"}
+                    if evidence.get(jid) != summary:
+                        evidence[jid] = summary
+                        changed = True
+                    error = error or f"后台任务 {jid} 证据核验失败"
+                    continue
+                summary = {
+                    "verified": True,
+                    "run_id": record.id,
+                    "input_hash": record.input_hash,
+                    "model_hash": record.model_hash,
+                    "spec_hash": record.spec_hash,
+                }
+                if evidence.get(jid) != summary:
+                    evidence[jid] = summary
+                    changed = True
+                if failures.pop(f"job/{jid}", None) is not None:
+                    changed = True
+            else:
+                summary = {"verified": True, "kind": job.kind}
+                if evidence.get(jid) != summary:
+                    evidence[jid] = summary
+                    changed = True
+                if failures.pop(f"job/{jid}", None) is not None:
+                    changed = True
+        if changed:
+            self._save()
+        return error
+
     def _summary(self):
         d = self.data
         if not d:
             return "当前项目没有任务检查点。"
+        try:
+            self._verify_background_jobs()
+        except Exception:  # noqa: BLE001 - status display remains available
+            pass
         last = f"第 {d['last_success_round']} 轮 {d['last_success']}" if d.get("last_success") else "无"
         pending = d.get("pending")
         decision = d["decisions"][-1]["decision_id"] if d.get("decisions") else None
@@ -373,6 +458,9 @@ class ProjectTask:
         self.last_job_states = jobs
         if any(state != "succeeded" for state in jobs.values()):
             return "后台任务尚未成功或无法核实，未恢复。请检查 " + "、".join(f"{k} {v}" for k, v in jobs.items())
+        evidence_error = self._verify_background_jobs()
+        if evidence_error:
+            return f"{evidence_error}，未恢复。请核对运行记录和样本后重试。"
         return None
 
     def prepare(self, command):
@@ -618,7 +706,12 @@ class ProjectTask:
                         self.data["state"] = "paused"
                         answer += reply("\n后台任务尚未确认成功，已保留检查点。请用 /task-status 查看。")
                     else:
-                        self.data["state"] = "finished"
+                        evidence_error = self._verify_background_jobs()
+                        if evidence_error:
+                            self.data["state"] = "paused"
+                            answer += reply(f"\n{evidence_error}，任务暂停。请核对运行记录后重试。")
+                        else:
+                            self.data["state"] = "finished"
                 return answer
             except Exception:
                 self.data["state"] = "paused"

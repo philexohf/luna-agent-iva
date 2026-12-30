@@ -5,6 +5,7 @@ import threading
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
 
 from _fakes import FakeLLM
 from luna_industrial.engine.jobs import Job
@@ -68,6 +69,78 @@ def test_resume_checks_before_model_call(tmp_path, change, expected):
         task._save()
     assert expected in a.chat("/resume")
     assert len(a.llm.calls) == 1
+
+
+def _image(agent, name="ng.png"):
+    workspace = agent.projects.workspace(agent.current_project_id)
+    img = Image.new("RGB", (100, 100), (128, 128, 128))
+    ImageDraw.Draw(img).rectangle([10, 10, 49, 49], fill=(5, 5, 5))
+    img.save(workspace / name)
+    return workspace / name
+
+
+def test_background_vision_evidence_verified_before_resume(tmp_path):
+    a = agent_for(
+        tmp_path,
+        call("vision_run", model_id="builtin-anomaly-v1", images=["ng.png"], background=True),
+        "done",
+        confirm=lambda *_: True,
+    )
+    _image(a)
+    a.chat("/task 1 后台检测")
+    jobs = a.jobs.list(kind="vision_run")
+    assert len(jobs) == 1
+    job = a.jobs.wait(jobs[0].id, timeout=10)
+    assert job.status == "succeeded", job.error
+    assert job.result["status"] == "succeeded"
+    assert a.runs.get(job.result["run_id"]).status == "succeeded"
+    assert "未解决" not in a.chat("/task-status")
+    task = ProjectTask(a)
+    task._load()
+    assert task.data["job_evidence"][job.id]["verified"] is True
+    assert task.data["job_evidence"][job.id]["run_id"] == job.result["run_id"]
+    assert f"job/{job.id}" not in task.data.get("failures", {})
+    assert a.chat("/resume") == "done"
+    task._load()
+    assert task.data["state"] == "finished"
+    assert task.data["job_evidence"][job.id]["verified"] is True
+
+
+def test_background_vision_evidence_change_blocks_and_recovers(tmp_path):
+    a = agent_for(
+        tmp_path,
+        call("vision_run", model_id="builtin-anomaly-v1", images=["ng.png"], background=True),
+        "done",
+        confirm=lambda *_: True,
+    )
+    image_path = _image(a)
+    original = image_path.read_bytes()
+    a.chat("/task 1 后台检测")
+    job = a.jobs.list(kind="vision_run")[0]
+    job = a.jobs.wait(job.id, timeout=10)
+    assert job.status == "succeeded", job.error
+    a.chat("/task-status")
+    task = ProjectTask(a)
+    task._load()
+    assert task.data["job_evidence"][job.id]["verified"] is True
+
+    image_path.write_bytes(b"changed-input")
+    status = a.chat("/task-status")
+    assert "核实运行记录" in status
+    task._load()
+    assert task.data["failures"][f"job/{job.id}"] == "evidence"
+    assert task.data["job_evidence"][job.id]["verified"] is False
+    calls = len(a.llm.calls)
+    blocked = a.chat("/resume")
+    assert "证据核验失败" in blocked
+    assert len(a.llm.calls) == calls
+
+    image_path.write_bytes(original)
+    assert a.chat("/resume") == "done"
+    task._load()
+    assert task.data["state"] == "finished"
+    assert task.data["job_evidence"][job.id]["verified"] is True
+    assert f"job/{job.id}" not in task.data.get("failures", {})
 
 
 def test_stop_and_cancel_are_distinct(tmp_path):
