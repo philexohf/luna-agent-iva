@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, contextmanager
 import base64
 import json
 import mimetypes
+import os
 import queue
 import re
 import threading
@@ -452,6 +453,12 @@ def build_app(
 
     app.state.agent = agent
     app.state.agents = agents
+
+    def service_busy() -> bool:
+        with active_chats_lock:
+            return bool(active_chats or agent.jobs.list(active_only=True, limit=1))
+
+    app.state.service_busy = service_busy
     app.state.search_service = search_service
 
     def _search_service() -> SearchService:
@@ -467,6 +474,8 @@ def build_app(
         app.mount("/assets", StaticFiles(directory=str(dist_root / "assets")), name="assets")
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
+        if getattr(app.state, "stopping", False):
+            return JSONResponse({"detail": "服务正在停止"}, status_code=503)
         if authenticator is None:
             return await call_next(request)
         path = request.url.path
@@ -509,7 +518,9 @@ def build_app(
         return resp
 
     @app.get("/api/health")
-    def health() -> dict[str, Any]:
+    def health(response: Response) -> dict[str, Any]:
+        if instance := getattr(app.state, "service_instance", None):
+            response.headers["X-Luna-Instance"] = instance
         return {"ok": True, "service": "luna-industrial", "time": now_iso()}
 
     @app.get("/api/edge/metrics")
@@ -2383,7 +2394,30 @@ def main(argv: list[str] | None = None) -> int:
         base_url=args.base_url,
         auto_start_search=True,
     )
-    uvicorn.run(app, host=args.host, port=args.port)
+    instance = os.environ.pop("LUNA_SERVICE_INSTANCE", "")
+    directory = os.environ.pop("LUNA_SERVICE_DIR", "")
+    if not directory or not re.fullmatch(r"[0-9a-f]{32}", instance):
+        uvicorn.run(app, host=args.host, port=args.port)
+        return 0
+
+    app.state.service_instance = instance
+    request = Path(directory) / f"{instance}.stop"
+
+    class ManagedServer(uvicorn.Server):
+        async def on_tick(self, counter: int) -> bool:
+            if request.is_file():
+                # This runs on the HTTP event loop. Block new work before yielding.
+                if self.server_state.tasks or app.state.service_busy():
+                    try:
+                        request.replace(request.with_suffix(".busy"))
+                    except FileNotFoundError:
+                        pass
+                else:
+                    app.state.stopping = True
+                    return True
+            return await super().on_tick(counter)
+
+    ManagedServer(uvicorn.Config(app, host=args.host, port=args.port)).run()
     return 0
 
 

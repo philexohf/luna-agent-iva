@@ -84,6 +84,29 @@ cd ..
 python industrial_server.py --host 127.0.0.1 --port 8000 --data-dir data
 ```
 
+#### 使用启停脚本
+
+先激活装有项目依赖的 Python 环境。旧环境请重新执行 `python -m pip install -r requirements.txt`，启停脚本使用 `psutil` 核验进程身份。脚本按仓库位置解析相对路径。
+
+| 操作 | Windows | Linux / macOS |
+| --- | --- | --- |
+| 启动 | `.\start.bat` | `sh start.sh` |
+| 停止 | `.\stop.bat` | `sh stop.sh` |
+| 查看状态 | `python scripts/service.py status` | `python3 scripts/service.py status` |
+
+默认启动后端（8000）和 Vite 开发服务（5173）。前端需要 PATH 中有 Node.js 并已安装 `frontend/node_modules`。缺少前端依赖时保留后端。只操作一个服务可加 `--backend-only` 或 `--frontend-only`。
+
+~~~sh
+python scripts/service.py start --port 9000 --frontend-port 5174 --data-dir data-dev
+python scripts/service.py status
+python scripts/service.py stop
+~~~
+
+- Vite 的 `/api` 自动指向所选后端。单独启动前端时，可用 `--port` 指定后端端口，省略时优先使用本仓库托管的后端。默认仅监听本机，`--host` 同时决定前后端监听地址。
+- 重复启动会检查配置和实例健康状态。更换端口、数据目录或代理前先停止旧服务。日志和进程记录位于 `logs/service/`。
+- 普通停止会等待服务退出。后端忙碌时会拒绝停止，保留前端。确认允许中断作业时才使用 `python scripts/service.py stop --force`，强制停止可能丢失未保存的工作。
+- 旧版 PID 记录缺少进程创建时间和入口信息。升级前请先正常关闭旧服务。升级后若无法核验，请手动确认并关闭原进程，再重新启动。`--force` 也不会跳过身份检查。
+
 打开 [工作台](http://127.0.0.1:8000/) 或检查 [服务状态](http://127.0.0.1:8000/api/health)。服务从 `frontend/dist/` 托管前端；如果未构建前端，访问根路径会提示先在 `frontend` 目录执行 `npm install && npm run build`。
 
 ### 单次对话资源预算（可选）
