@@ -1,14 +1,15 @@
 """Parallel read-only reviews of a single verified regression record."""
 
 import json
-from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from time import time_ns
 
+from ..engine.parallel import analyze_snapshot
 from . import review_routing
 from .util import canonical_json
 
 
-def _data(review):
+def _data(review, stopped):
     repeats = review["ok"] + review["ng"] - review["unique_images"]
     facts = [f"OK {review['ok']} 张，NG {review['ng']} 张，重复路径样本 {repeats} 张"]
     if review["missing"]:
@@ -18,12 +19,14 @@ def _data(review):
     return facts
 
 
-def _vision(review):
+def _vision(review, stopped):
     if not review["errors"]:
         return ["当前回归集未发现误判，尚不能判断其他工况的表现"]
     diagnosis = review["diagnosis"]
     facts = []
     for group in diagnosis["groups"]:
+        if stopped():
+            return []
         if not group["count"]:
             continue
         facts.append(f"去重后{group['kind']} {group['count']}/{group['total']} 张，"
@@ -43,7 +46,7 @@ def _vision(review):
     return facts or ["相同图片判定不一致，请先验证推理稳定性"]
 
 
-def _plan(review):
+def _plan(review, stopped):
     patches = review.get("diagnosis", {}).get("patches", [])
     usable = sum(not row["reason"] for row in review["experiences"])
     facts = [f"可复验的历史经验 {usable} 条，单参数候选 {len(patches)} 组"]
@@ -59,7 +62,7 @@ def _plan(review):
     return facts
 
 
-def _quality(review):
+def _quality(review, stopped):
     gate = review["gate"]
     candidate = gate.get("candidate")
     if not candidate:
@@ -138,12 +141,35 @@ def _resolve(review, peers):
                 objections=len(objections), incomplete=incomplete)
 
 
-def _request(delegate, tasks, job):
+@dataclass
+class _Requests:
+    local_limit: int
+    primary_limit: int
+    local: int = 0
+    primary: int = 0
+
+    def summary(self):
+        return dict(limit=self.local_limit + self.primary_limit, local=self.local, primary=self.primary)
+
+
+def _request(delegate, tasks, job, budget):
+    # One oversized prompt must not invalidate the entire local batch.
+    selected = [i for i, task in enumerate(tasks) if len(task) <= 4096]
+    if len(selected) > budget.local_limit - budget.local:
+        raise ValueError("评审请求超出授权预算")
+    if job.cancel_event.is_set():
+        return
+    budget.local += len(selected)
     try:
-        responses = delegate(tasks, cancelled=job.cancel_event.is_set)
+        responses = delegate([tasks[i] for i in selected], cancelled=job.cancel_event.is_set) if selected else []
     except Exception:
         responses = []
-    for index in range(len(tasks)):
+    indices = {pos: i for i, pos in enumerate(selected)}
+    for position in range(len(tasks)):
+        if position not in indices:
+            yield "oversized", ""
+            continue
+        index = indices[position]
         answer = responses[index] if isinstance(responses, list) and index < len(responses) else None
         if not isinstance(answer, dict):
             yield "error", ""
@@ -155,7 +181,7 @@ def _request(delegate, tasks, job):
             yield status if status in ("timeout", "cancelled", "empty") else "error", ""
 
 
-def _cross_review(roles, delegate, job):
+def _cross_review(roles, delegate, job, budget):
     peers, pending, tasks = [], [], []
     for reviewer, target in zip(roles, (roles[2], roles[3], roles[0], roles[1])):
         entry = dict(source=reviewer["name"], target=target["name"], status="skipped")
@@ -171,7 +197,7 @@ def _cross_review(roles, delegate, job):
             "判断依据和具体验证方法，各不超过100字。\n" + canonical_json(evidence))
     if not tasks or job.cancel_event.is_set():
         return peers
-    for entry, (status, text) in zip(pending, _request(delegate, tasks, job)):
+    for entry, (status, text) in zip(pending, _request(delegate, tasks, job, budget)):
         entry["status"] = status
         if status != "ok":
             continue
@@ -187,19 +213,28 @@ def _cross_review(roles, delegate, job):
     return peers
 
 
-def _analyze(review, delegate, job, cross_review, check_current):
+def _analyze(review, delegate, job, cross_review, check_current, budget):
     job.update(.1, "并行核对数据、视觉、实验与质量证据")
-    with ThreadPoolExecutor(max_workers=len(_ROLES), thread_name_prefix="iva-review") as pool:
-        futures = [(name, pool.submit(fn, review)) for name, fn in _ROLES]
-        roles = [dict(name=name, facts=future.result()) for name, future in futures]
+    rows = analyze_snapshot(_ROLES, review, job.cancel_event.is_set)
+    if job.cancel_event.is_set():
+        return None
+    roles = []
+    for name, status, facts in rows:
+        if status == "ok" and (not isinstance(facts, list) or not facts
+                               or not all(isinstance(f, str) and f.strip() for f in facts)):
+            status = "error"
+        roles.append(dict(name=name, facts=facts if status == "ok" else [], analysis_status=status))
+    ready = [role for role in roles if role["analysis_status"] == "ok"]
+    if not ready:
+        raise ValueError("全部评审角色未完成，请核对证据后重试")
     if delegate and not job.cancel_event.is_set():
         job.update(.45, "本地模型正在分角色复核统计摘要")
         tasks = [
             f"你负责工业检测的{r['name']}。只根据下列统计给出一项风险和一项验证建议，"
             "不假设见过原图，不执行操作，不作验收结论。中文回答，不超过120字。\n" + "\n".join(r["facts"])
-            for r in roles
+            for r in ready
         ]
-        for role, (status, text) in zip(roles, _request(delegate, tasks, job)):
+        for role, (status, text) in zip(ready, _request(delegate, tasks, job, budget)):
             role["status"] = status
             if status == "ok":
                 role["suggestion"] = text[:600]
@@ -207,8 +242,13 @@ def _analyze(review, delegate, job, cross_review, check_current):
     if cross_review and not job.cancel_event.is_set():
         check_current()
         job.update(.7, "本地模型交叉核对首轮意见")
-        peers = _cross_review(roles, delegate, job)
+        peers = _cross_review(roles, delegate, job, budget)
+    if job.cancel_event.is_set():
+        return None
     plan = _resolve(review, peers)
+    missing = [r["name"] for r in roles if r["analysis_status"] != "ok"]
+    if missing:
+        plan["steps"].insert(0, "评审不完整，请补做" + "、".join(missing) + "，再核对验证计划")
     return dict(roles=roles, peers=peers, plan=plan, decision=plan["steps"][0], run_id=review["run_id"],
                 version=review["version"], evidence_id=review["evidence_id"])
 
@@ -244,28 +284,41 @@ def submit(service, jobs, sid, evidence_id, use_model=False, delegate=None, *, c
             raise ValueError("模型配置变化，请重新确认评审路由")
 
     def execute(job):
-        if route:
-            check_current()
-        result = _analyze(review, delegate if use_model else None, job, cross_review, check_current)
         if job.cancel_event.is_set():
+            return None
+        check_current()
+        local_limit = 8 if cross_review else 4 if use_model else 0
+        budget = _Requests(local_limit, int(primary is not None))
+        if route and budget.summary()["limit"] > route["budget"]:
+            raise ValueError("模型请求超出项目自动评审预算")
+        result = _analyze(review, delegate if use_model else None, job, cross_review, check_current, budget)
+        if result is None or job.cancel_event.is_set():
             return None
         if route:
             result["route"] = route
         if primary:
-            if use_model and any(r.get("status") != "ok" for r in result["roles"]):
+            if any(r["analysis_status"] != "ok" or (use_model and r.get("status") != "ok")
+                   for r in result["roles"]):
                 result["primary"] = dict(status="skipped")
             else:
                 job.update(.8, "复核主模型授权与统计摘要")
                 check_current()
+                if job.cancel_event.is_set():
+                    return None
+                budget.primary += 1
                 result["primary"] = review_routing.primary_review(
                     llm, primary, route["summary"], job.cancel_event.is_set)
+        if job.cancel_event.is_set():
+            return None
+        result["requests"] = budget.summary()
         job.update(.9, "复核版本及证据是否发生变化")
         check_current()
         result["finished_ns"] = str(time_ns())
         return result
 
     return jobs.submit(execute, owner=service.uid, kind="joint_review", reuse_active=True,
-                       metadata=dict(solution_id=sid, evidence_id=evidence_id, use_model=use_model,
+                       metadata=dict(project_id=service.solutions.get(sid, user_id=service.uid).project_id,
+                                     solution_id=sid, evidence_id=evidence_id, use_model=use_model,
                                      cross_review=cross_review, route_id=route_id))
 
 

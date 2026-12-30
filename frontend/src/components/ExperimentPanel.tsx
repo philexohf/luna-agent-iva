@@ -59,6 +59,7 @@ function ReviewPlan({ result }: { result: JointResult }) {
           </Tag>{peer.reason}
           <div>建议验证 · {peer.verify}</div>
         </> : <span className="muted">{peer.status === 'skipped' ? '缺少首轮意见，已跳过'
+          : peer.status === 'oversized' ? '摘要过长，已跳过'
           : peer.status === 'invalid' ? '回复格式无效' : peer.status === 'timeout' ? '互审超时' : '互审未完成'}</span>}
       </div>)}
     </details>}
@@ -308,11 +309,19 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
         </>}
         {result && result.evidence_id === review.evidence_id && <>
           <p>v{result.version} · {result.run_id}</p>
+          {result.requests && <p className="muted">
+            已分派模型请求 {result.requests.local + result.requests.primary} / {result.requests.limit}
+           　· 本地 {result.requests.local}　· 主模型 {result.requests.primary}
+          </p>}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(min(100%,270px),1fr))', gap: 12 }}>
             {result.roles.map(role => <div key={role.name}>
               <strong>{role.name}</strong>
+              {role.analysis_status && role.analysis_status !== 'ok' && <Tag color="orange">
+                {role.analysis_status === 'timeout' ? '分析超时' : '分析未完成'}，请重新评审
+              </Tag>}
               {role.facts.map(fact => <div key={fact}>{fact}</div>)}
               {role.status && <p className="muted">{role.status === 'ok' ? '本地模型建议 · ' + role.suggestion :
+                role.status === 'oversized' ? '摘要过长，未发送本地模型' :
                 role.status === 'timeout' ? '本地模型超时，仅显示规则结果' : '本地模型未返回建议，仅显示规则结果'}</p>}
             </div>)}
           </div>

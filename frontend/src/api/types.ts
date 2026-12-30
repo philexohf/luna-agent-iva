@@ -257,6 +257,7 @@ export interface ReviewRoute {
 }
 
 export interface JointResult {
+  requests?: { limit: number; local: number; primary: number }
   route?: ReviewRoute
   primary?: { status: string; suggestion?: string }
   plan?: {
@@ -281,7 +282,8 @@ export interface JointResult {
   roles: Array<{
     name: string
     facts: string[]
-    status?: 'ok' | 'timeout' | 'cancelled' | 'empty' | 'error'
+    analysis_status?: 'ok' | 'timeout' | 'cancelled' | 'error'
+    status?: 'ok' | 'timeout' | 'cancelled' | 'empty' | 'error' | 'oversized'
     suggestion?: string
   }>
 }

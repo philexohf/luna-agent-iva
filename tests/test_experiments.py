@@ -776,6 +776,7 @@ def test_hybrid_auto_does_not_escalate_on_local_failure(setup, monkeypatch):
                                                            route_id=route["id"], approve_primary=True))
     job = ag.jobs.wait(response.json()["job"]["id"], timeout=12)
     assert job.status == "succeeded" and job.result["primary"]["status"] == "skipped"
+    assert job.result["requests"] == dict(local=4, primary=0, limit=5)
     for budget, expected in [(0, 0), (3, 0), (4, 4), (8, 8), (True, 0)]:
         ag.projects.update_spec(sol.project_id, {"review_request_budget": budget})
         plan = client.get(url + "/experiments").json()["review_route"]
@@ -783,3 +784,48 @@ def test_hybrid_auto_does_not_escalate_on_local_failure(setup, monkeypatch):
     monkeypatch.setattr(llm, "mode", "local", raising=False)
     ag.projects.update_spec(sol.project_id, {"review_request_budget": 5})
     assert not client.get(url + "/experiments").json()["review_route"]["primary_calls"]
+
+
+@pytest.mark.parametrize("failure", ["exception", "oversized", "all"])
+def test_controlled_review_partial_failure(setup, monkeypatch, failure):
+    from luna_industrial.industrial import joint_review
+
+    ag, client, sol, _ = setup
+    url, body = _review_input(ag, client, sol)
+    sent = []
+
+    def broken(snapshot, stopped):
+        snapshot["gate"]["status"] = "pass"
+        if failure == "oversized":
+            return ["x" * 5000]
+        raise ValueError("private failure details")
+
+    def delegate(tasks, cancelled):
+        sent.append(len(tasks))
+        assert all(len(t) <= 4096 for t in tasks)
+        answer = "建议" if len(sent) == 1 else json.dumps(dict(position="agree", reason="证据", verify="复测"))
+        return [dict(status="ok", text=answer) for _ in tasks]
+
+    roles = [(name, broken if i == 0 or failure == "all" else fn)
+             for i, (name, fn) in enumerate(joint_review._ROLES)]
+    monkeypatch.setattr(joint_review, "_ROLES", roles)
+    monkeypatch.setattr(ag.llm, "delegate", delegate, raising=False)
+    response = client.post(url + "/joint-review", json=dict(body, use_model=True, cross_review=True))
+    job = ag.jobs.wait(response.json()["job"]["id"], timeout=10)
+    assert job.metadata["project_id"] == sol.project_id
+    assert "private failure details" not in str(job.to_dict())
+    if failure == "all":
+        assert job.status == "failed" and not sent
+        return
+    assert job.status == "succeeded", job.error
+    result = job.result
+    assert result["plan"]["gate_status"] == "fail"
+    assert result["requests"] == dict(local=5, primary=0, limit=8)
+    assert sent == [3, 2]
+    assert result["plan"]["incomplete"] == 2
+    assert result["roles"][1]["name"] == "视觉诊断" and result["roles"][1]["status"] == "ok"
+    if failure == "exception":
+        assert result["roles"][0]["analysis_status"] == "error"
+        assert "补做数据分析" in result["decision"]
+    else:
+        assert result["roles"][0]["status"] == "oversized"
