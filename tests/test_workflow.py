@@ -5,7 +5,13 @@ from __future__ import annotations
 import threading
 
 from _fakes import FakeLLM
-from luna_industrial.engine.workflow import WorkflowRun, WorkflowStore
+from luna_industrial.engine.workflow import (
+    WorkflowDefinition,
+    WorkflowNode,
+    WorkflowRun,
+    WorkflowRuntime,
+    WorkflowStore,
+)
 from luna_industrial.industrial.agent import IndustrialAgent
 from luna_industrial.industrial.task_runtime import ProjectTask
 
@@ -56,6 +62,118 @@ def test_workflow_engine_has_no_industrial_fields():
     source = Path(__file__).resolve().parents[1].joinpath("engine", "workflow.py").read_text(encoding="utf-8")
     for field in ("project_id", "goal_job", "solution_id", "evidence_id"):
         assert field not in source
+
+
+def _node_definition():
+    return WorkflowDefinition(
+        key="experiment_goal", version="1", entry="bind",
+        nodes={
+            "bind": WorkflowNode("bind", "agent", next="approve", handler="bind",
+                                 config={"tools": ["experiment_list"], "round_limit": 2}),
+            "approve": WorkflowNode("approve", "wait_approval", next="run_job",
+                                    config={"operation": "experiment_start", "goal": {"max_fn": 0}}),
+            "run_job": WorkflowNode("run_job", "task", next="verify", handler="job",
+                                    config={"job_mode": True}),
+            "verify": WorkflowNode("verify", "decision", handler="verify",
+                                   branches={"met": "end", "missed": "end"}),
+            "end": WorkflowNode("end", "end"),
+        },
+    )
+
+
+def test_workflow_runtime_nodes_wait_approval_job_and_restart(tmp_path):
+    store = WorkflowStore(tmp_path / "workflow.db")
+    definition = _node_definition()
+    calls = {"bind": 0, "job": 0, "verify": 0}
+    job_round = {"n": 0}
+
+    def bind(ctx):
+        calls["bind"] += 1
+        return {"status": "succeeded", "output": {"solution_id": "s1", "context_id": "c1"}}
+
+    def job(ctx):
+        calls["job"] += 1
+        if not ctx["job_id"]:
+            return {"status": "waiting_job", "job_id": "job_1"}
+        job_round["n"] += 1
+        if job_round["n"] == 1:
+            return {"status": "waiting_job", "job_id": "job_1"}
+        return {"status": "succeeded", "output": {"experiment_id": "exp_1"}, "result_ref": "exp_1"}
+
+    def verify(ctx):
+        calls["verify"] += 1
+        return {"status": "succeeded", "branch": "met", "output": {"met": True}}
+
+    handlers = {"bind": bind, "job": job, "verify": verify}
+    runtime = WorkflowRuntime(store, definition, handlers)
+    run = runtime.create("alice", "scope-1", metadata={"goal": {"max_fn": 0, "max_fp": 0}})
+    run = runtime.advance(run.run_id)
+    assert run.status == "waiting_approval"
+    assert calls["bind"] == 1
+    assert store.list_events(run.run_id)[-1]["type"] == "approval.requested"
+    assert run.projection["outputs"]["bind"]["context_id"] == "c1"
+
+    # 未批准前无法继续推进
+    assert runtime.advance(run.run_id).status == "waiting_approval"
+    run = runtime.resolve_approval(run.run_id, False)
+    assert run.status == "paused" and run.pause_reason == "denied"
+
+    # 新建一次，批准后进入作业等待，并在新 Store/Runtime 实例上恢复
+    run = runtime.create("alice", "scope-2", metadata={"goal": {"max_fn": 0, "max_fp": 0}})
+    run = runtime.advance(run.run_id)
+    run = runtime.resolve_approval(run.run_id, True, actor="alice")
+    assert run.status == "running" and run.current_step_id == "run_job"
+    run = runtime.advance(run.run_id)
+    assert run.status == "waiting_job"
+    assert calls["job"] == 1
+    restarted = WorkflowRuntime(WorkflowStore(tmp_path / "workflow.db"), definition, handlers)
+    run = restarted.advance(run.run_id)
+    assert run.status == "waiting_job"  # handler 观察到作业仍未完成
+    run = restarted.advance(run.run_id)
+    assert run.status == "finished"
+    assert calls["verify"] == 1
+    steps = store.list_steps(run.run_id)
+    assert {(s["step_id"], s["status"]) for s in steps} == {
+        ("bind", "succeeded"), ("approve", "succeeded"), ("run_job", "succeeded"),
+        ("verify", "succeeded"), ("end", "succeeded"),
+    }
+    types = [event["type"] for event in store.list_events(run.run_id)]
+    assert "approval.resolved" in types and "job.submitted" in types and "run.finished" in types
+    # 定义与持久化运行不匹配时拒绝继续
+    other = WorkflowDefinition(
+        key="experiment_goal", version="1", entry="end", nodes={"end": WorkflowNode("end", "end")},
+    )
+    try:
+        WorkflowRuntime(store, other, handlers).advance(run.run_id)
+        assert False
+    except ValueError:
+        pass
+
+
+def test_workflow_definition_validation_and_missing_handler(tmp_path):
+    import pytest
+
+    with pytest.raises(ValueError):
+        WorkflowDefinition(key="bad", version="1", entry="missing", nodes={"end": WorkflowNode("end", "end")})
+    with pytest.raises(ValueError):
+        WorkflowDefinition(key="bad", version="1", entry="t",
+                           nodes={"t": WorkflowNode("t", "task", handler="", next="e"),
+                                  "e": WorkflowNode("e", "end")})
+    with pytest.raises(ValueError):
+        WorkflowDefinition(key="bad", version="1", entry="t",
+                           nodes={"t": WorkflowNode("t", "task", handler="x", next="absent"),
+                                  "e": WorkflowNode("e", "end")})
+    definition = WorkflowDefinition(
+        key="missing-handler", version="1", entry="t",
+        nodes={"t": WorkflowNode("t", "task", handler="nope", next="e"),
+               "e": WorkflowNode("e", "end")},
+    )
+    store = WorkflowStore(tmp_path / "workflow.db")
+    runtime = WorkflowRuntime(store, definition, {})
+    run = runtime.create("alice", "scope-3")
+    run = runtime.advance(run.run_id)
+    assert run.status == "paused" and run.pause_reason == "execution"
+    assert store.list_events(run.run_id)[-1]["type"] == "failure.recorded"
 
 
 def test_project_task_emits_workflow_events_and_step(tmp_path):
