@@ -72,6 +72,40 @@ def test_save_upload_sanitizes_lone_surrogates(tmp_path, monkeypatch):
     assert uploads.upload_meta(str(tmp_path), file_id)["preview"].startswith("公式")
 
 
+def test_upload_raw_downloads_active_content_and_serves_images_inline(tmp_path):
+    client, _ = _client(tmp_path)
+    pid = _project(client)
+    html = b"<html><script>alert(1)</script></html>"
+    up = client.post(
+        f"/api/projects/{pid}/uploads",
+        files={"file": ("evil.html", html, "text/html")},
+    )
+    assert up.status_code == 200, up.text
+    fid = up.json()["file_id"]
+    raw = client.get(f"/api/projects/{pid}/uploads/{fid}/raw")
+    assert raw.status_code == 200 and "<script>" in raw.text
+    assert raw.headers["content-type"].startswith("application/octet-stream")
+    assert "attachment" in raw.headers.get("content-disposition", "")
+    assert raw.headers.get("x-content-type-options") == "nosniff"
+    dl = client.get(f"/api/projects/{pid}/uploads/{fid}/raw?download=1")
+    assert dl.status_code == 200 and "attachment" in dl.headers.get("content-disposition", "")
+
+    png = b"\x89PNG\r\n\x1a\n" + b"demo"
+    up_img = client.post(
+        f"/api/projects/{pid}/uploads",
+        files={"file": ("ok.png", png, "image/png")},
+    )
+    assert up_img.status_code == 200, up_img.text
+    img_id = up_img.json()["file_id"]
+    inline = client.get(f"/api/projects/{pid}/uploads/{img_id}/raw")
+    assert inline.status_code == 200 and inline.content == png
+    assert inline.headers["content-type"].startswith("image/png")
+    assert "attachment" not in inline.headers.get("content-disposition", "")
+    assert inline.headers.get("x-content-type-options") == "nosniff"
+    img_dl = client.get(f"/api/projects/{pid}/uploads/{img_id}/raw?download=1")
+    assert img_dl.status_code == 200 and "attachment" in img_dl.headers.get("content-disposition", "")
+
+
 def test_upload_rejects_invalid_image_and_unknown_attachment(tmp_path):
     client, _ = _client(tmp_path, script=["ok"])
     pid = _project(client)

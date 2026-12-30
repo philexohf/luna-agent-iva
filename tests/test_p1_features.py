@@ -109,6 +109,40 @@ def test_ask_broker_waits_for_answer_and_fails_closed_on_timeout():
     assert out["answer"] == "" and out["skipped"] is True
 
 
+def test_pending_owner_cannot_resolve_other_users_request():
+    import time as _time
+
+    store = PendingStore()
+    broker = ApprovalBroker(store, timeout=2.0)
+    events: list[tuple[str, object]] = []
+    result: dict[str, object] = {}
+
+    def runner():
+        broker.bind("chat-a", lambda kind, payload: events.append((kind, payload)), user_id="alice")
+        result["approved"] = broker.confirm("solution_apply", {"patch": {}})
+
+    th = threading.Thread(target=runner)
+    th.start()
+    for _ in range(100):
+        if events:
+            break
+        _time.sleep(0.01)
+    kind, payload = events[0]
+    assert kind == "confirm"
+    req_id = payload["id"]  # type: ignore[index]
+    assert store.resolve(req_id, True, user_id="bob") is False
+    assert result.get("approved") is None
+    assert store.resolve(req_id, True, user_id="alice") is True
+    th.join(timeout=2)
+    assert result["approved"] is True
+
+    ask_id, _ = store.create_ask("chat-b", "问题", [], user_id="alice")
+    assert store.resolve_ask(ask_id, "越权回答", user_id="bob") is False
+    assert store.ask_result(ask_id) == ("", False)
+    assert store.resolve_ask(ask_id, "正确回答", user_id="alice") is True
+    assert store.ask_result(ask_id) == ("正确回答", True)
+
+
 def test_ask_user_and_step_confirm_tools_and_agent(tmp_path):
     asked = []
 

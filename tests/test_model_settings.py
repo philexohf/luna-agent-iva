@@ -71,6 +71,21 @@ def test_models_api_upload_register_delete(tmp_path):
     })
     assert r.status_code == 200, r.text
     assert r.json()["model"]["input_spec"]["conf"] == 0.25
+    # 数据目录内绝对路径可用，目录外绝对路径拒绝
+    inside = (tmp_path / "data" / "models" / "my-onnx" / "model.onnx").resolve()
+    r = client.post("/api/models", json={
+        "id": "by-abs-path", "name": "By Abs Path", "framework": "onnx",
+        "path": str(inside), "labels": ["x"],
+    })
+    assert r.status_code == 200, r.text
+    outside = tmp_path / "outside.onnx"
+    outside.write_bytes(b"outside")
+    r = client.post("/api/models", json={
+        "id": "outside", "name": "Outside", "framework": "onnx",
+        "path": str(outside.resolve()), "labels": ["x"],
+    })
+    assert r.status_code == 400 and "数据目录" in r.json()["detail"]
+    assert client.delete("/api/models/by-abs-path").status_code == 200
     assert client.delete("/api/models/my-onnx").status_code == 200
     assert client.delete("/api/models/builtin-anomaly-v1").status_code == 400
     assert client.delete("/api/models/nope").status_code == 404

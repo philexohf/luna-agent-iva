@@ -20,6 +20,7 @@ from typing import Any, Callable
 from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 from .acquisition import DeviceBusyError
 from ..engine.auth import Authenticator, hash_password
@@ -94,13 +95,14 @@ class PendingStore:
         self._lock = threading.Lock()
         self._items: dict[str, dict[str, Any]] = {}
 
-    def create(self, owner: str, name: str, detail: str) -> tuple[str, threading.Event]:
+    def create(self, owner: str, name: str, detail: str, *, user_id: str | None = None) -> tuple[str, threading.Event]:
         req_id = f"req_{uuid.uuid4().hex[:12]}"
         event = threading.Event()
         with self._lock:
             self._items[req_id] = {
                 "kind": "confirm",
                 "owner": owner,
+                "user_id": user_id,
                 "name": name,
                 "detail": detail,
                 "event": event,
@@ -108,13 +110,15 @@ class PendingStore:
             }
         return req_id, event
 
-    def create_ask(self, owner: str, question: str, options: list[str]) -> tuple[str, threading.Event]:
+    def create_ask(self, owner: str, question: str, options: list[str], *,
+                   user_id: str | None = None) -> tuple[str, threading.Event]:
         req_id = f"ask_{uuid.uuid4().hex[:12]}"
         event = threading.Event()
         with self._lock:
             self._items[req_id] = {
                 "kind": "ask",
                 "owner": owner,
+                "user_id": user_id,
                 "name": "ask_user",
                 "detail": question,
                 "options": list(options or []),
@@ -124,10 +128,12 @@ class PendingStore:
             }
         return req_id, event
 
-    def resolve(self, req_id: str, approved: bool) -> bool:
+    def resolve(self, req_id: str, approved: bool, *, user_id: str | None = None) -> bool:
         with self._lock:
             item = self._items.get(req_id)
             if item is None or item.get("kind") != "confirm":
+                return False
+            if item.get("user_id") is not None and item.get("user_id") != user_id:
                 return False
             item["approved"] = bool(approved)
             item["event"].set()
@@ -138,10 +144,12 @@ class PendingStore:
             item = self._items.get(req_id)
             return bool(item and item.get("approved"))
 
-    def resolve_ask(self, req_id: str, answer: Any) -> bool:
+    def resolve_ask(self, req_id: str, answer: Any, *, user_id: str | None = None) -> bool:
         with self._lock:
             item = self._items.get(req_id)
             if item is None or item.get("kind") != "ask":
+                return False
+            if item.get("user_id") is not None and item.get("user_id") != user_id:
                 return False
             item["answer"] = "" if answer is None else str(answer)
             item["answered"] = True
@@ -185,17 +193,19 @@ class ApprovalBroker:
         self.ask_timeout = float(ask_timeout)
         self._local = threading.local()
 
-    def bind(self, owner: str, put: Callable[[str, Any], None]) -> None:
+    def bind(self, owner: str, put: Callable[[str, Any], None], *, user_id: str | None = None) -> None:
         self._local.owner = owner
         self._local.put = put
+        self._local.user_id = user_id
 
     def confirm(self, name: str, args: dict[str, Any]) -> bool:
         owner = getattr(self._local, "owner", None)
         put = getattr(self._local, "put", None)
+        user_id = getattr(self._local, "user_id", None)
         if not owner or put is None:
             return False
         detail = args.get("command") or args.get("path") or json.dumps(args, ensure_ascii=False)[:500]
-        req_id, event = self.store.create(owner, name, str(detail))
+        req_id, event = self.store.create(owner, name, str(detail), user_id=user_id)
         try:
             put("confirm", {"id": req_id, "name": name, "detail": str(detail)})
             if event.wait(timeout=self.timeout):
@@ -213,9 +223,10 @@ class ApprovalBroker:
     ) -> dict[str, Any]:
         owner = getattr(self._local, "owner", None)
         put = getattr(self._local, "put", None)
+        user_id = getattr(self._local, "user_id", None)
         if not owner or put is None:
             return {"answer": "", "skipped": True, "error": "no active chat stream"}
-        req_id, event = self.store.create_ask(owner, str(question or ""), list(options or []))
+        req_id, event = self.store.create_ask(owner, str(question or ""), list(options or []), user_id=user_id)
         try:
             put("ask", {
                 "id": req_id,
@@ -339,6 +350,8 @@ def build_app(
     agent.search_state = lambda: _search_service().observed_state()
     agent.search_diagnostics = lambda: _search_service().diagnostic_snapshot()
     agents: dict[str, Any] = {agent.user_id: agent}
+    active_chats: set[str] = set()
+    active_chats_lock = threading.Lock()
 
     def _uid(request: Request) -> str:
         return str(getattr(request.state, "user_id", user_id) or user_id)
@@ -690,13 +703,20 @@ def build_app(
         path = upload_orig_path(str(uploads_dir), file_id)
         if path is None or not path.is_file():
             raise HTTPException(status_code=404, detail="附件不存在或已删除")
-        media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        if download:
-            meta = upload_meta(str(uploads_dir), file_id) or {}
-            return FileResponse(
-                str(path), media_type=media_type, filename=str(meta.get("name") or path.name)
-            )
-        return FileResponse(str(path), media_type=media_type)
+        ext = path.suffix.lower()
+        headers = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"}
+        if ext in IMAGE_EXTS and not download:
+            media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            return FileResponse(str(path), media_type=media_type, headers=headers)
+        meta = upload_meta(str(uploads_dir), file_id) or {}
+        media_type = (
+            mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            if download and ext in IMAGE_EXTS else "application/octet-stream"
+        )
+        return FileResponse(
+            str(path), media_type=media_type,
+            filename=str(meta.get("name") or path.name), headers=headers,
+        )
 
     @app.get("/api/projects/{pid}/uploads/{file_id}/text")
     def get_project_upload_text(request: Request, pid: str, file_id: str) -> dict[str, Any]:
@@ -1618,11 +1638,12 @@ def build_app(
             raw_path = str(body.get("path") or "").strip()
             if not raw_path:
                 raise HTTPException(status_code=400, detail="需要 weight 文件（content_base64）或 path")
-            p = Path(raw_path)
-            if not p.is_absolute():
-                p = (model_root / p).resolve()
+            try:
+                p = resolve_within(model_root, raw_path)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="模型路径必须位于数据目录内") from exc
             if not p.is_file():
-                raise HTTPException(status_code=400, detail=f"模型路径不存在: {p}")
+                raise HTTPException(status_code=400, detail="模型路径不存在")
             digest = str(body.get("sha256") or "").strip() or file_sha256(p)
             if digest != file_sha256(p):
                 raise HTTPException(status_code=400, detail="模型 sha256 与文件不一致")
@@ -2037,6 +2058,20 @@ def build_app(
                 {"error": f"当前模型 {ag._current_model_name()} 不支持图片输入；请切换到支持视觉的模型，或在设置中配置多模态模型。"},
                 status_code=400,
             )
+        with active_chats_lock:
+            if uid in active_chats:
+                raise HTTPException(status_code=409, detail="当前用户已有对话进行中，请稍后重试")
+            active_chats.add(uid)
+        released = False
+
+        def release_chat() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            with active_chats_lock:
+                active_chats.discard(uid)
+
         owner = f"chat_{uuid.uuid4().hex[:10]}"
         merged: queue.Queue = queue.Queue()
         cancel = threading.Event()
@@ -2049,7 +2084,7 @@ def build_app(
                 # Called inside the agent's turn lock, before touching history or tools.
                 if ag.current_project_id != project_id:
                     raise RuntimeError(mismatch)
-                broker.bind(owner, put)
+                broker.bind(owner, put, user_id=uid)
 
             def pump() -> None:
                 try:
@@ -2082,8 +2117,15 @@ def build_app(
             finally:
                 pending.reject_all(owner)
                 cancel.set()
+                release_chat()
 
-        return StreamingResponse(event_stream(), media_type="text/event-stream")
+        try:
+            return StreamingResponse(
+                event_stream(), media_type="text/event-stream", background=BackgroundTask(release_chat)
+            )
+        except BaseException:
+            release_chat()
+            raise
 
     @app.get("/api/history")
     def get_history(request: Request) -> dict[str, Any]:
@@ -2158,20 +2200,20 @@ def build_app(
         return {"ok": True}
 
     @app.post("/api/confirm")
-    def confirm(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    def confirm(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         req_id = str(body.get("id") or "")
-        ok = pending.resolve(req_id, bool(body.get("approved")))
+        ok = pending.resolve(req_id, bool(body.get("approved")), user_id=_uid(request))
         if not ok:
             raise HTTPException(status_code=404, detail="审批请求不存在或已过期")
         return {"ok": True}
 
     @app.post("/api/answer")
-    def answer_ask(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    def answer_ask(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         req_id = str(body.get("id") or "")
         answer = body.get("answer")
         if answer is None:
             answer = ""
-        ok = pending.resolve_ask(req_id, answer)
+        ok = pending.resolve_ask(req_id, answer, user_id=_uid(request))
         if not ok:
             raise HTTPException(status_code=404, detail="问答请求不存在或已过期")
         return {"ok": True}

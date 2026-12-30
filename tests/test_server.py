@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 
 from fastapi.testclient import TestClient
 
@@ -86,6 +88,44 @@ def test_frontend_dist_served_when_built(tmp_path):
     # SPA 回退不吞掉未知 API
     assert client.get("/some/client/route").status_code == 200
     assert client.get("/api/no-such-route").status_code == 404
+
+
+def test_concurrent_chat_rejected_for_same_user(tmp_path):
+    entered, release = threading.Event(), threading.Event()
+
+    def block(_messages):
+        entered.set()
+        assert release.wait(5)
+        return "完成"
+
+    app = build_app(data_dir=tmp_path / "data", llm=FakeLLM([block]))
+    client = TestClient(app)
+    pid = client.post("/api/projects", json={"name": "P"}).json()["project"]["id"]
+    assert client.post("/api/projects/switch", json={"project_id": pid}).status_code == 200
+    result: dict[str, object] = {}
+
+    def first():
+        with client.stream("POST", "/api/chat", json={"message": "第一轮"}) as resp:
+            result["status"] = resp.status_code
+            result["body"] = "".join(resp.iter_text())
+
+    th = threading.Thread(target=first)
+    th.start()
+    try:
+        for _ in range(200):
+            if entered.is_set():
+                break
+            time.sleep(0.01)
+        assert entered.is_set()
+        second = client.post("/api/chat", json={"message": "并发第二轮"})
+        assert second.status_code == 409
+    finally:
+        release.set()
+        th.join(timeout=5)
+    assert result["status"] == 200
+    # 首轮结束后释放占用
+    with client.stream("POST", "/api/chat", json={"message": "再来一轮"}) as resp:
+        assert resp.status_code == 200
 
 
 def test_confirm_route_unknown_fails_closed(tmp_path):
