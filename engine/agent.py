@@ -1723,6 +1723,9 @@ class AgentCore:
                 if window:
                     if step.tool_calls:
                         window.checkpoint()
+                        if window.handoff:
+                            on_text(window.handoff)
+                            return window.handoff
                         if window.uncertain:
                             notice = "操作回执不确定，任务已暂停。请核实执行记录，禁止自动重放。"
                             on_text(notice)

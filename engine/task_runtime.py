@@ -8,6 +8,7 @@ from typing import Protocol
 class TaskWindow(Protocol):
     limit: int
     uncertain: bool
+    handoff: str | None
 
     def begin_round(self) -> None: ...
     def before_request(self, request: dict) -> None: ...

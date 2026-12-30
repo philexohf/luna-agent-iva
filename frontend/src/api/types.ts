@@ -309,8 +309,14 @@ export interface ExperimentReview {
   gate: QualityGate | null
 }
 
+export interface RegressionGoal {
+  max_fn: number
+  max_fp: number
+}
+
 export interface Experiment {
   adaptive?: {
+    goal?: RegressionGoal & { met: boolean; fn: number; fp: number }
     budget: number
     used: number
     stop: string

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Button, Input, Modal, Select, Table, Tag, message } from 'antd'
+import { Button, Checkbox, Input, InputNumber, Modal, Select, Table, Tag, message } from 'antd'
 import { endpoints } from '../api/endpoints'
 import type { ReviewTarget } from '../api/inspection'
 import { SampleReview } from './SampleReview'
@@ -134,6 +134,14 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
   const [target, setTarget] = useState<ReviewTarget>()
   const [selected, setSelected] = useState('')
   const [budget, setBudget] = useState(4)
+  const [goalEvidence, setGoalEvidence] = useState<string>()
+  const [maxFn, setMaxFn] = useState<number | null>(0)
+  const [maxFp, setMaxFp] = useState<number | null>(0)
+  const targeted = !!goalEvidence && goalEvidence === review?.evidence_id
+  const goal = targeted && maxFn !== null && maxFp !== null &&
+    Number.isInteger(maxFn) && Number.isInteger(maxFp) &&
+    maxFn >= 0 && maxFn <= (review?.ng ?? 0) && maxFp >= 0 && maxFp <= (review?.ok ?? 0)
+    ? { max_fn: maxFn, max_fp: maxFp } : undefined
   const [custom, setCustom] = useState('')
   const [revision, setRevision] = useState(0)
   const report = history.find(e => e.id === selected) ?? history[0]
@@ -244,18 +252,19 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
   function startAdaptive() {
     const context = review?.context_id
     const evidence = review?.evidence_id
-    if (!context || !evidence || disabled) return
+    if (!context || !evidence || disabled || (targeted && !goal)) return
     Modal.confirm({
       title: '确认多轮调参预算？',
       content: <div>
         <p>在 v{version} 的 {review.unique_images} 张回归图上复测一次基线，再试跑最多 {budget} 组候选，共不超过 {budget + 1} 次完整检测。</p>
+        {goal && <p>漏检不超过 {goal.max_fn} 张，误检不超过 {goal.max_fp} 张。基线或保留候选达标即停，未达标不推荐采用。</p>}
         <p>从诊断建议出发，每轮调整一个参数。只沿修复误判且未新增错误的方向继续，可能组合多轮改动。遇到新增错误时回退并尝试其他候选或缩小步长。</p>
         <p>可取消。只保存运行和评估记录，采用结果需要另外确认。</p>
       </div>,
       okText: '开始多轮调参', cancelText: '取消',
       async onOk() {
         setBusy(true)
-        try { setJob((await endpoints.startAdaptive(sid, version, context, evidence, budget)).job) }
+        try { setJob((await endpoints.startAdaptive(sid, version, context, evidence, budget, goal)).job) }
         catch (e) { onError(e); setRevision(n => n + 1) }
         finally { setBusy(false) }
       },
@@ -366,12 +375,27 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
       </section>}
       {!!review?.diagnosis?.patches.length && review.evidence_id && <section className="card" style={{ marginBlock: 12 }}>
         <strong>多轮调参</strong>
-        <p>根据每轮剩余误判选择下一组参数。回归集误判清零、没有可用候选或预算耗尽时结束。</p>
+        <p>根据剩余误判选择参数。达标、连续三组未改善、没有可用候选或预算耗尽时停止。</p>
+        <Checkbox checked={targeted} disabled={disabled} onChange={e => {
+          setGoalEvidence(e.target.checked ? review.evidence_id ?? undefined : undefined)
+          setMaxFn(0)
+          setMaxFp(0)
+        }}>设定回归目标</Checkbox>
+        {targeted && <div style={{ marginBlock: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            漏检上限 <InputNumber aria-label="漏检张数上限" min={0} max={review.ng} disabled={disabled}
+              value={maxFn} onChange={setMaxFn} /> 张
+            误检上限 <InputNumber aria-label="误检张数上限" min={0} max={review.ok} disabled={disabled}
+              value={maxFp} onChange={setMaxFp} /> 张
+          </div>
+          <p className="muted">{goal ? '仅按当前回归集判断。未达标保留实验记录，不推荐采用。' :
+            '请填写两项非负整数，分别不超过 NG 和 OK 样本数。'}</p>
+        </div>}
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           候选上限
           <Select aria-label="多轮调参候选上限" value={budget} disabled={disabled} onChange={setBudget}
             options={Array.from({ length: 8 }, (_, i) => ({ value: i + 1, label: (i + 1) + ' 组' }))} />
-          <Button disabled={disabled || reviewing || !review.ok || !review.ng || review.unique_images !== review.ok + review.ng}
+          <Button disabled={disabled || reviewing || (targeted && !goal) || !review.ok || !review.ng || review.unique_images !== review.ok + review.ng}
             onClick={startAdaptive}>确认多轮调参…</Button>
         </div>
       </section>}
@@ -392,6 +416,13 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
         {report.experience_id && <div className="mono" style={{ overflowWrap: 'anywhere' }}>来源经验 {report.experience_id}</div>}
         {report.adaptive && <details open>
           <summary>多轮调参 · 已试跑 {report.adaptive.used} / {report.adaptive.budget} 组候选</summary>
+          {report.adaptive.goal && <p>
+            <Tag color={report.adaptive.goal.met ? 'green' : 'orange'}>
+              {report.adaptive.goal.met ? '回归目标达成' : '回归目标未达成'}
+            </Tag>
+            保留结果漏检 {report.adaptive.goal.fn} 张（上限 {report.adaptive.goal.max_fn}），
+            误检 {report.adaptive.goal.fp} 张（上限 {report.adaptive.goal.max_fp}）
+          </p>}
           <ol>
             {report.adaptive.rounds.slice(1).map(step => {
               const row = report.rows.find(r => r.index === step.index)

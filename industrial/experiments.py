@@ -8,6 +8,7 @@ from .decision import best_trial
 from .diagnosis import diagnose
 from .evaluation import build_snapshot, norm_verdict, save_snapshot, verify_snapshot
 from .feedback import FeedbackStore
+from .goals import RegressionGoal
 from .quality import quality_gate
 from .requirements import assess_requirements
 from .strategy import review_steps
@@ -194,7 +195,7 @@ class Experiments:
         return experience.save(self, sid, expected_id)
 
     def submit(self, jobs, sid, patches=None, *, expected_version=None, expected_context=None,
-               baseline_only=False, experience_id=None, adaptive_budget=None, evidence_id=None):
+               baseline_only=False, experience_id=None, adaptive_budget=None, evidence_id=None, goal=None):
         context, labels, bindings, base, framework = self._inputs(sid)
         if expected_version is not None and expected_version != context["version"]:
             raise ValueError("方案版本已变化，请刷新后再开始实验")
@@ -202,7 +203,7 @@ class Experiments:
             raise ValueError("预检后方案、模型或回归集已变化，请刷新预检后重新确认")
         if not isinstance(baseline_only, bool) or (baseline_only and patches is not None):
             raise ValueError("baseline_only 必须为布尔值，单独复测时不能指定候选")
-        if adaptive_budget is not None or evidence_id is not None:
+        if adaptive_budget is not None or evidence_id is not None or goal is not None:
             if type(adaptive_budget) is not int or not 1 <= adaptive_budget <= 8:
                 raise ValueError("多轮实验预算必须是 1 至 8 的整数")
             if patches is not None or baseline_only or experience_id is not None:
@@ -215,15 +216,18 @@ class Experiments:
             review = self._review(sid, None, strategy)
             if review.get("context_id") != expected_context or review.get("evidence_id") != evidence_id:
                 raise ValueError("复测证据已变化，请刷新后重新确认")
-            if not review.get("diagnosis", {}).get("patches"):
+            target = RegressionGoal.parse(goal, labels) if goal is not None else None
+            met = target and target.evaluate(labels, {e["file"] for e in review["errors"]})["met"]
+            if not met and not review.get("diagnosis", {}).get("patches"):
                 raise ValueError("没有可试跑的诊断候选，请先核查样本")
             scope = inspection_scope(self.projects.get(context["project_id"], owner=self.uid).spec)
             if self.vision.get_run(review["run_id"], user_id=self.uid).scope_hash != scope:
                 raise ValueError("工况已变化，请重新复测当前版本")
-            search = AdaptiveSearch(adaptive_budget, review, base, framework, scope, strategy=strategy)
+            search = AdaptiveSearch(adaptive_budget, review, base, framework, scope, strategy=strategy, goal=target)
             return jobs.submit(lambda job: self._execute(job, context, labels, bindings, [base], search=search),
                                owner=self.uid, kind="experiment", reuse_active=True,
-                               metadata={**context, "adaptive_budget": adaptive_budget,
+                               metadata={**context, **({"goal": dict(goal)} if target else {}),
+                                         "adaptive_budget": adaptive_budget,
                                          "evidence_id": evidence_id, "trials": adaptive_budget + 1})
         if experience_id is not None:
             if not expected_context or patches is not None or baseline_only:
@@ -250,6 +254,10 @@ class Experiments:
 
     def _execute(self, job, context, labels, bindings, params, experience_id=None, *, search=None):
         sid = context["solution_id"]
+        if search and search.goal:
+            current = self._review(sid, None, search.strategy)
+            if current.get("evidence_id") != search.evidence_id:
+                raise ValueError("排队期间目标实验依据发生变化，请重新确认")
         rows = []
         baseline_errors = set()
         maximum = search.budget + 1 if search else len(params)
@@ -265,7 +273,10 @@ class Experiments:
                     raise ValueError("复验输入已变化，请刷新预检")
                 experience.require_source(self, context, params[0], experience_id)
             trial = params[index]
-            job.update(index / maximum, f"参数试跑 {index + 1}/{maximum}")
+            message = f"参数试跑 {index + 1}/{maximum}"
+            if search and search.progress:
+                message += f" · 当前保留结果漏检 {search.progress['fn']}，误检 {search.progress['fp']}"
+            job.update(index / maximum, message)
             rid = self.vision.run(project_id=context["project_id"], user_id=self.uid,
                                   model_id=context["model_id"], images=sorted(labels), params=trial,
                                   solution_id=sid if index == 0 else None, device="auto",
@@ -297,6 +308,12 @@ class Experiments:
             if (best["index"] if best else 0) != search.best:
                 raise ValueError("调参轨迹与最优候选不一致，请重新实验")
             note = ("推荐候选未引入新误判。" if best else "无安全改善，保留原方案。") + search.stop
+            if search.goal:
+                if not search.progress["met"]:
+                    best = None
+                    note = "目标未达成，不推荐采用。" + search.stop
+                elif not best:
+                    note = "基线已达标，保留原方案。" + search.stop
         elif len(rows) == 1:
             note = "仅复测当前版本，请查看回归检查与误判分布"
         elif len(set(labels.values())) < 2:
@@ -322,7 +339,8 @@ class Experiments:
         job.begin_commit("正在保存实验结果")
         publish_once(self._root(sid) / (eid + ".json"), canonical_json(body).encode())
         return {"experiment_id": eid, "recommended": body["recommended"], "note": body["note"],
-                "decision": body["decision"]}
+                "decision": body["decision"],
+                **({"goal": search.progress} if search and search.goal else {})}
 
     def get(self, sid, eid):
         path = self._root(sid) / (safe_segment(eid, "experiment_id") + ".json")
@@ -367,6 +385,12 @@ class Experiments:
             errors.append({m["file"] for m in snapshot["metrics"]["mismatches"]})
         if not errors[1] < errors[0]:
             raise ValueError("候选未减少误判或引入新误判，拒绝采用")
+        goal = data.get("adaptive", {}).get("goal")
+        if goal is not None:
+            target = RegressionGoal.parse({k: goal.get(k) for k in ("max_fn", "max_fp")}, labels)
+            verified = target.evaluate(labels, errors[1])
+            if not verified["met"] or verified != goal:
+                raise ValueError("复核结果与回归目标不一致，拒绝采用")
         if data.get("experience_id"):
             if data.get("experience_policy", experience.POLICY) != experience.POLICY:
                 raise ValueError("复验策略版本已变化，请重新实验")

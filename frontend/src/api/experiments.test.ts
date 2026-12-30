@@ -116,3 +116,13 @@ it('submits only the pinned route and explicit primary approval, never the summa
     confirm: true, evidence_id: 'proof', route_id: 'route', approve_primary: true,
   })
 })
+
+it('sends both approved regression limits with the evidence and cap', async () => {
+  const request = vi.fn(async (_url: string, _init: RequestInit) => new Response('{}'))
+  vi.stubGlobal('fetch', request)
+  const goal = { max_fn: 0, max_fp: 2 }
+  await endpoints.startAdaptive('sol', 2, 'ctx', 'ev', 3, goal)
+  expect(JSON.parse(String(request.mock.calls[0][1].body))).toEqual({
+    confirm: true, version: 2, context_id: 'ctx', evidence_id: 'ev', adaptive_budget: 3, goal,
+  })
+})

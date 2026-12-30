@@ -24,7 +24,7 @@ def _example(row, read):
     return result
 
 
-def diagnose(run, labels, framework, read):
+def diagnose(run, labels, framework, read, *, focus=None):
     """Count each hash once. Decode only score extremes and one same-label control per group."""
     unique = {}
     for index, item in enumerate(run.results):
@@ -50,7 +50,7 @@ def diagnose(run, labels, framework, read):
                      no_box=sum(not item.get("defects") for _, item in errors),
                      types=types.most_common(3), examples=[], control=None)
         groups.append(group)
-        if not errors:
+        if not errors or (focus and expected not in focus):
             continue
         selected = [errors[0], errors[-1]] if len(errors) > 1 else errors
         group["examples"] = [_example(row, read) for row in selected]

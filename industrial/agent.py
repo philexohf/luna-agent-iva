@@ -275,6 +275,13 @@ class IndustrialAgent(AgentCore):
             self._trace_event("approval.reuse", name, {"scope": scope, "session": True})
             return True
         payload = dict(args) if isinstance(args, dict) else {}
+        if name == "experiment_start" and isinstance(payload.get("goal"), dict):
+            goal = payload["goal"]
+            budget = payload.get("adaptive_budget")
+            if type(budget) is not int or not 1 <= budget <= 8:
+                return False
+            payload = {"漏检上限（张）": goal.get("max_fn"), "误检上限（张）": goal.get("max_fp"),
+                       "完整检测次数上限（含基线）": budget + 1, "自动采用参数": False, **payload}
         if name == "inspection_review" and payload.get("route_id"):
             from .experiments import Experiments
             from .review_routing import prepare

@@ -71,6 +71,7 @@ class ProjectTask:
         self.segment_started = False
         self.decision = None
         self.uncertain = False
+        self.handoff = None
 
     def _revision(self):
         project = self.agent.projects.get(self.pid, owner=self.uid)
@@ -131,6 +132,36 @@ class ProjectTask:
         return "；".join(f"{name}：{_RECOVERY[category]}"
                         for name, category in self.data.get("failures", {}).items())
 
+    def _goal_report(self):
+        """Resolve a submitted goal against the stored report without another model call."""
+        from .experiments import Experiments
+
+        spec = self.data.get("goal_job")
+        if not spec:
+            return None
+        if not isinstance(spec, dict) or spec["id"] not in self.data["jobs"]:
+            raise ValueError("目标任务记录无效")
+        job = self.agent.jobs.get(spec["id"], owner=self.uid)
+        if job.kind != "experiment" or job.metadata.get("project_id") != self.pid:
+            raise ValueError("目标任务归属不匹配")
+        if job.status != "succeeded":
+            return None
+        if not isinstance(job.result, dict):
+            raise ValueError("缺少实验回执")
+        service = Experiments(self.agent.solutions, self.agent.vision, self.uid)
+        report = service.get(spec["solution_id"], job.result["experiment_id"])
+        search = report["adaptive"]
+        goal = search["goal"]
+        if (report["job_id"] != job.id or report["context"]["project_id"] != self.pid
+                or search["evidence_id"] != spec["evidence_id"] or search["budget"] != spec["budget"]
+                or goal != job.result.get("goal")
+                or {k: goal[k] for k in ("max_fn", "max_fp")} != spec["goal"]):
+            raise ValueError("目标与实验记录不匹配")
+        outcome = "达成" if goal["met"] else "未达成"
+        return (f"回归目标{outcome}，保留结果漏检 {goal['fn']} 张（上限 {goal['max_fn']}），"
+                f"误检 {goal['fp']} 张（上限 {goal['max_fp']}）。候选用量 {search['used']}/{search['budget']}。"
+                f"{search['stop']}。未自动采用参数。实验 {report['id']}")
+
     def _summary(self):
         d = self.data
         if not d:
@@ -139,10 +170,15 @@ class ProjectTask:
         pending = d.get("pending")
         decision = d["decisions"][-1]["decision_id"] if d.get("decisions") else None
         jobs = "、".join(f"{k} {v}" for k, v in self._jobs().items())
+        try:
+            goal = self._goal_report()
+        except (KeyError, TypeError, ValueError, OSError):
+            goal = "目标结果无法核实，请检查实验记录"
         return (f"任务 {d['id']}｜{_STATES[d['state']]}｜累计 {d['rounds']} 轮｜最近成功工具 {last}"
                 + (f"｜最近决策 {decision}" if decision else "")
                 + (f"｜待核实动作 {pending}" if pending else "")
                 + (f"｜后台任务 {jobs}" if jobs else "")
+                + (f"｜{goal}" if goal else "")
                 + (f"｜{self._recovery()}" if d.get("failures") else ""))
 
     def _resume_error(self):
@@ -180,6 +216,13 @@ class ProjectTask:
             error = self._resume_error()
             if error:
                 return error
+            if self.data.get("goal_job"):
+                report = self._goal_report()
+                if not report or self.data.get("failures"):
+                    return "目标任务仍有未核实的执行记录，未恢复。请检查 /task-status。"
+                self.data["state"] = "finished"
+                self._save()
+                return report
         elif self.data and self.data["state"] not in _TERMINAL:
             return "当前项目有未完成的任务，请先 /resume 或 /cancel-task。"
         if not self.resuming:
@@ -206,6 +249,8 @@ class ProjectTask:
                 or name.startswith("mcp__"))
 
     def check_tool(self, name, arguments):
+        if self.handoff:
+            return "已暂停等待目标实验核验，本批不再追加操作。"
         if self.uncertain:
             return "前一个操作的回执不确定，已停止执行。"
         if name == "project_open" or arguments.get("project_id") not in (None, "", self.pid):
@@ -240,7 +285,7 @@ class ProjectTask:
         return None
 
     def after_tool(self, name, arguments, status, result):
-        if self.uncertain:
+        if self.uncertain or self.handoff:
             return
         failures = self.data.setdefault("failures", {})
         try:
@@ -272,11 +317,23 @@ class ProjectTask:
                      result_hash=stable_hash(result), status=status)
         if submitted:
             entry["job_id"] = job
+            if name == "experiment_start" and arguments.get("goal") is not None:
+                self.data["goal_job"] = dict(id=job, solution_id=arguments["solution_id"],
+                                             evidence_id=arguments["evidence_id"], goal=arguments["goal"],
+                                             budget=arguments["adaptive_budget"])
+                self.data["state"] = "paused"
+                self.handoff = (f"目标实验已提交（{job}），按批准的预算自动推进。"
+                                "用 /task-status 查看进度，完成后用 /resume 核对报告。")
+        elif name == "experiment_start" and arguments.get("goal") is not None:
+            self.data["state"] = "paused"
+            self.handoff = "目标实验没有有效提交回执，任务已暂停。请核对审批、预检依据和任务记录。"
         self.decision["receipts"].append(entry)
         if self.pending:
             # A raised handler may already have submitted a physical operation.
-            if result.startswith("工具执行异常") or (name in DEVICE_ACTIONS and not submitted
-                                                   and status == "unverified"):
+            if (result.startswith("工具执行异常")
+                    or (name in DEVICE_ACTIONS and not submitted and status == "unverified")
+                    or (self.handoff and not submitted and status in ("success", "unverified"))):
+                self.handoff = None
                 self.uncertain = True
                 self.data["state"] = "paused"
                 entry["uncertain"] = True

@@ -1,5 +1,7 @@
 """A bounded search over diagnostic patches. No changes to the live solution."""
 
+from functools import partial
+
 from .decision import PATIENCE
 from .diagnosis import diagnose
 from .strategy_plugins import DEFAULT
@@ -7,7 +9,9 @@ from .vision.runner import normalize_params
 
 
 class AdaptiveSearch:
-    def __init__(self, budget, review, base, framework, scope, *, strategy=DEFAULT):
+    def __init__(self, budget, review, base, framework, scope, *, strategy=DEFAULT, goal=None):
+        self.goal = goal
+        self.progress = None
         self.strategy = strategy
         self.scope = scope
         self.budget = budget
@@ -53,14 +57,27 @@ class AdaptiveSearch:
         if improved:
             self.best, self.errors = index, errors
             self.queue.clear()
-        if not self.errors:
+        if self.goal:
+            self.progress = self.goal.evaluate(labels, self.errors)
+            self.trace[-1]["retained"] = self.progress
+        if self.progress and self.progress["met"]:
+            self.stop = "当前回归集已达到目标，请用独立样本复核"
+        elif not self.errors:
             self.stop = "当前回归集误判已清零，请用独立样本验证"
         elif self.stale >= PATIENCE:
             self.stop = f"连续 {PATIENCE} 组候选未改善，保留最佳结果，请复核困难样本"
         elif index >= self.budget:
             self.stop = "候选预算已用完，仍有误判，请复核困难样本"
         elif improved:
-            patches = self.strategy.diagnose(diagnose, run, labels, self.framework, read)["patches"]
+            diagnostic = diagnose
+            if self.goal:
+                focus = set()
+                if self.progress["fn"] > self.goal.max_fn:
+                    focus.add("NG")
+                if self.progress["fp"] > self.goal.max_fp:
+                    focus.add("OK")
+                diagnostic = partial(diagnose, focus=focus)
+            patches = self.strategy.diagnose(diagnostic, run, labels, self.framework, read)["patches"]
             for patch in patches:
                 self._offer(run.params, patch, "根据剩余误判调整 " + next(iter(patch)))
         elif errors - self.errors:
@@ -84,6 +101,7 @@ class AdaptiveSearch:
         return candidate
 
     def summary(self):
-        return dict(plugins=self.strategy.identity, budget=self.budget, used=len(self.trace) - 1, stop=self.stop,
+        return dict(**({"goal": self.progress} if self.goal else {}),
+                    plugins=self.strategy.identity, budget=self.budget, used=len(self.trace) - 1, stop=self.stop,
                     evidence_id=self.evidence_id, scope=self.scope, rounds=self.trace)
 

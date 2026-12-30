@@ -988,3 +988,111 @@ def test_trusted_strategy_catalog_and_worker(monkeypatch):
         plugins._permutation([["threshold"]], "print('[1]')")
     with pytest.raises(ValueError, match="失败"):
         plugins._permutation([], "raise SystemExit(2)")
+
+
+@pytest.mark.parametrize("limit,budget,used,met", [(2, 4, 0, True), (1, 4, 1, True),
+                                                    (0, 1, 1, False), (0, 4, 2, True)])
+def test_regression_goal_stops_and_gates_adoption(setup, limit, budget, used, met):
+    ag, client, sol, ws = setup
+    Image.new("L", (48, 48), 60).save(ws / "second.png")
+    ag.feedback.add_regression(sol.project_id, sample="second.png", expected_verdict="NG")
+    service, body = _adaptive_request(ag, sol, ["ok.png", "ng.png", "second.png"], budget)
+    goal = {"max_fn": limit, "max_fp": 0}
+    url = f"/api/solutions/{sol.id}/experiments"
+    response = client.post(url, json={**body, "goal": goal})
+    assert response.status_code == 200, response.text
+    job = ag.jobs.wait(response.json()["job"]["id"], timeout=15)
+    assert job.status == "succeeded", job.error
+    report = service.get(sol.id, job.result["experiment_id"])
+    search = report["adaptive"]
+    assert search["used"] == used
+    assert job.result["goal"] == search["goal"] == {**goal, "met": met, "fn": 2 - used, "fp": 0}
+    assert search["rounds"][-1]["retained"] == search["goal"]
+    assert ag.solutions.get(sol.id).version == 1
+    if met and used:
+        assert service.adopt(sol.id, report["id"]).version == 2
+    else:
+        assert report["recommended"] is None
+        with pytest.raises(ValueError):
+            service.adopt(sol.id, report["id"])
+
+
+def test_goal_requires_explicit_bounds_and_budget(setup):
+    ag, client, sol, _ = setup
+    _, body = _adaptive_request(ag, sol, ["ok.png", "ng.png"])
+    url = f"/api/solutions/{sol.id}/experiments"
+    for goal in ([], {}, {"max_fp": 1}, {"max_fn": False, "max_fp": 0}, {"max_fn": 2, "max_fp": 0},
+                 {"max_fn": 0, "max_fp": -1}, {"max_fn": 0, "max_fp": 0, "other": 1}):
+        assert client.post(url, json={**body, "goal": goal}).status_code == 400
+    assert client.post(url, json={"confirm": True, "goal": {"max_fn": 0, "max_fp": 0}}).status_code == 400
+    assert ag.jobs.list(kind="experiment") == []
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_task_goal_handoff_verifies_result_without_new_model_call(setup, monkeypatch, corrupt):
+    ag, _, sol, _ = setup
+    ag.set_current_project(sol.project_id)
+    service, body = _adaptive_request(ag, sol, ["ok.png", "ng.png"])
+    args = {**body, "solution_id": sol.id, "goal": {"max_fn": 0, "max_fp": 0}}
+    del args["confirm"]
+    approvals = []
+    monkeypatch.setattr(ag, "_confirm_callback", lambda name, request: approvals.append(name) or True)
+    ag.discovery = None
+    ag.llm = FakeLLM([{"tool_calls": [{"name": "experiment_start", "args": args},
+                                      {"name": "experiment_start", "args": args}]}, "never"])
+    answer = ag.chat("/task 4 多轮调参，漏检和误检均为零")
+    assert "目标实验已提交" in answer
+    jobs = ag.jobs.list(kind="experiment")
+    assert len(jobs) == 1 and approvals == ["experiment_start"]
+    job = ag.jobs.wait(jobs[0].id, timeout=15)
+    assert job.status == "succeeded", job.error
+    assert "回归目标达成" in ag.chat("/task-status")
+    if corrupt:
+        (service._root(sol.id) / (job.result["experiment_id"] + ".json")).write_text("{}")
+        assert "无法核实" in ag.chat("/task-status")
+        assert "无法验证" in ag.chat("/resume")
+        assert len(ag.llm.calls) == 1
+        return
+    assert job.result["experiment_id"] in ag.chat("/resume")
+    assert "没有可恢复" in ag.chat("/resume")
+    assert len(ag.llm.calls) == 1 and ag.solutions.get(sol.id).version == 1
+
+
+def test_goal_revalidates_evidence_when_dequeued(setup, monkeypatch):
+    from luna_industrial.engine.jobs import JobManager
+
+    ag, _, sol, _ = setup
+    service, body = _adaptive_request(ag, sol, ["ok.png", "ng.png"])
+    jobs = JobManager(max_workers=1)
+    release = threading.Event()
+    jobs.submit(lambda ctx: release.wait(10))
+    try:
+        queued = service.submit(jobs, sol.id, adaptive_budget=2, expected_context=body["context_id"],
+                                evidence_id=body["evidence_id"], goal={"max_fn": 0, "max_fp": 0})
+        ag.projects.update_spec(sol.project_id, {"workpiece": "new"})
+        calls = []
+        monkeypatch.setattr(ag.vision, "run", lambda **kwargs: calls.append(kwargs))
+        release.set()
+        job = jobs.wait(queued.id, timeout=10)
+        assert job.status == "failed" and "重新确认" in job.error
+        assert not calls and not service.history(sol.id)
+    finally:
+        release.set()
+        jobs.shutdown(wait=True)
+
+
+def test_goal_refusal_pauses_before_another_approval(setup, monkeypatch):
+    ag, _, sol, _ = setup
+    ag.set_current_project(sol.project_id)
+    _, body = _adaptive_request(ag, sol, ["ok.png", "ng.png"])
+    args = {**body, "solution_id": sol.id, "goal": {"max_fn": 0, "max_fp": 0}}
+    del args["confirm"]
+    approvals = []
+    monkeypatch.setattr(ag, "_confirm_callback", lambda name, request: approvals.append(request) or False)
+    ag.discovery = None
+    attempt = {"name": "experiment_start", "args": args}
+    ag.llm = FakeLLM([{"tool_calls": [attempt, attempt]}, "never"])
+    assert "已暂停" in ag.chat("/task 4 多轮调参")
+    assert len(ag.llm.calls) == len(approvals) == 1
+    assert approvals[0]["完整检测次数上限（含基线）"] == body["adaptive_budget"] + 1
+    assert not ag.jobs.list(kind="experiment")
