@@ -6,6 +6,7 @@ import type { EvaluationRecord, Job, JobEvidence, RunRecord, TaskSnapshot } from
 
 interface Props {
   projectId: string | null
+  active: boolean
   refreshTick: number
   onUnauthorized: () => void
 }
@@ -71,7 +72,7 @@ function Evaluations({ id, onError }: { id: string; onError: (e: unknown) => voi
   )
 }
 
-export function RunsTab({ projectId, refreshTick, onUnauthorized }: Props) {
+export function RunsTab({ projectId, active, refreshTick, onUnauthorized }: Props) {
   const [runs, setRuns] = useState<RunRecord[]>([])
   const [jobs, setJobs] = useState<Job[]>([])
   const [task, setTask] = useState<TaskSnapshot | null>(null)
@@ -83,62 +84,74 @@ export function RunsTab({ projectId, refreshTick, onUnauthorized }: Props) {
     else message.error(err.message || '操作失败')
   }, [onUnauthorized])
 
-  const loadRuns = useCallback(async () => {
-    if (!projectId) {
-      setRuns([])
-      return
-    }
-    try {
-      const data = await endpoints.runs(projectId, 30)
-      setRuns(data.runs)
-    } catch (e) {
-      handleErr(e)
-    }
-  }, [projectId, handleErr])
-
-  const loadJobs = useCallback(async () => {
-    try {
-      const data = await endpoints.jobs(30)
-      setJobs(data.jobs)
-    } catch (e) {
-      handleErr(e)
-    }
-  }, [handleErr])
-
-  const loadTask = useCallback(async () => {
-    if (!projectId) {
-      setTask(null)
-      return
-    }
-    try {
-      const data = await endpoints.projectTask(projectId)
-      setTask(data.task)
-    } catch (e) {
-      handleErr(e)
-    }
-  }, [projectId, handleErr])
+  const [taskError, setTaskError] = useState('')
+  const [jobsError, setJobsError] = useState('')
+  const [retry, setRetry] = useState(0)
 
   useEffect(() => {
-    void loadRuns()
-    void loadJobs()
-    void loadTask()
-  }, [loadRuns, loadJobs, loadTask, refreshTick])
+    if (!active || !projectId) return
+    let disposed = false
+    endpoints.runs(projectId, 30).then(data => {
+      if (!disposed) setRuns(data.runs)
+    }).catch(e => { if (!disposed) handleErr(e) })
+    return () => { disposed = true }
+  }, [active, projectId, handleErr, refreshTick])
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      void loadJobs()
-      void loadTask()
-    }, 4000)
-    return () => clearInterval(timer)
-  }, [loadJobs, loadTask])
+    if (!active) return
+    let disposed = false
 
-  const evidenceOf = (job: Job): JobEvidence | undefined => task?.job_evidence?.[job.id]
+    function poll<T>(fetchData: () => Promise<T>, update: (data: T) => void,
+                     showError: (text: string) => void, label: string) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      async function tick() {
+        try {
+          const data = await fetchData()
+          if (disposed) return
+          update(data)
+          showError('')
+        } catch (e) {
+          if (disposed) return
+          const err = e as Error & { status?: number }
+          if (err.status === 401) return onUnauthorized()
+          if (err.status === 404) {
+            showError(err.message === 'Not Found'
+              ? label + '接口不可用，请检查后端是否已更新并重启。'
+              : err.message || label + '不存在。')
+            return
+          }
+          showError(label + '加载失败，正在重试。')
+        }
+        timer = setTimeout(tick, 4000)
+      }
+      void tick()
+      return () => clearTimeout(timer)
+    }
+
+    const stopJobs = poll(() => endpoints.jobs(30), data => setJobs(data.jobs), setJobsError, '后台任务')
+    const stopTask = projectId
+      ? poll(() => endpoints.projectTask(projectId), data => setTask(data.task), setTaskError, '工程任务')
+      : null
+    return () => {
+      disposed = true
+      stopJobs()
+      stopTask?.()
+    }
+  }, [active, projectId, onUnauthorized, refreshTick, retry])
+
+  const warning = (text: string) => (
+    <div role="status" className="muted">
+      {text}<Button size="small" type="link" onClick={() => setRetry(n => n + 1)}>重试</Button>
+    </div>
+  )
+
+  const evidenceOf = (job: Job): JobEvidence | undefined => taskError ? undefined : task?.job_evidence?.[job.id]
 
   const cancelJob = async (job: Job) => {
     try {
       const result = await endpoints.cancelJob(job.id)
       message.info(result.cancelled ? '已请求取消任务' : '任务已结束、已请求取消或正在保存结果')
-      await loadJobs()
+      setRetry(n => n + 1)
     } catch (e) {
       handleErr(e)
     }
@@ -151,7 +164,7 @@ export function RunsTab({ projectId, refreshTick, onUnauthorized }: Props) {
       </div>
 
       <h3>当前工程任务</h3>
-      {task ? (
+      {taskError ? warning(taskError) : task ? (
         <div className="card" style={{ marginBottom: 10, fontSize: 12 }}>
           <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
             <Tag color={taskColor[task.state] || 'default'}>{task.state}</Tag>
@@ -201,7 +214,8 @@ export function RunsTab({ projectId, refreshTick, onUnauthorized }: Props) {
 
       <h3>后台任务（{jobs.length}）</h3>
       <div className="sol-list">
-        {jobs.length === 0 && <div className="muted">暂无后台任务</div>}
+        {jobsError && warning(jobsError)}
+        {!jobsError && jobs.length === 0 && <div className="muted">暂无后台任务</div>}
         {jobs.slice(0, 10).map((j) => {
           const evidence = evidenceOf(j)
           return (

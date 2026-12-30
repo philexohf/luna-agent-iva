@@ -49,6 +49,8 @@ export function WorkbenchPage() {
   const projectLoadSeq = useRef(0)
   const loadedPidRef = useRef<string | null>(null)
 
+  const requireLogin = useCallback(() => setNeedsLogin(true), [])
+
   const handleErr = useCallback((e: unknown) => {
     if (e instanceof ApiError && e.status === 401) {
       setNeedsLogin(true)
@@ -200,7 +202,7 @@ export function WorkbenchPage() {
           files={files}
           onRefresh={onProjectRefresh}
           onGoCapture={goCapture}
-          onUnauthorized={() => setNeedsLogin(true)}
+          onUnauthorized={requireLogin}
         />
         <div className="sidebar-footer">
           {info && (
@@ -258,7 +260,7 @@ export function WorkbenchPage() {
             onOpenSessions={currentProjectId ? () => setSessionsOpen(true) : undefined}
             onClearHistory={() => void clearHistory()}
             onRefresh={onProjectRefresh}
-            onUnauthorized={() => setNeedsLogin(true)}
+            onUnauthorized={requireLogin}
           />
         </div>
       </section>
@@ -284,7 +286,7 @@ export function WorkbenchPage() {
                         models={info.models || []}
                         refreshTick={refreshTick}
                         onRefresh={onProjectRefresh}
-                        onUnauthorized={() => setNeedsLogin(true)}
+                        onUnauthorized={requireLogin}
                       />
                     </ReviewContext.Provider>
                   ),
@@ -297,7 +299,7 @@ export function WorkbenchPage() {
                       projectId={currentProjectId}
                       refreshTick={refreshTick}
                       onRefresh={onProjectRefresh}
-                      onUnauthorized={() => setNeedsLogin(true)}
+                      onUnauthorized={requireLogin}
                       onReference={(att) => chatDraftRef.current?.addAttachment(att) ?? false}
                     />
                   ),
@@ -312,7 +314,7 @@ export function WorkbenchPage() {
                       solutions={solutions}
                       refreshTick={refreshTick}
                       onRefresh={onProjectRefresh}
-                      onUnauthorized={() => setNeedsLogin(true)}
+                      onUnauthorized={requireLogin}
                     />
                   ),
                 },
@@ -321,9 +323,11 @@ export function WorkbenchPage() {
                   label: '运行任务',
                   children: (
                     <RunsTab
+                      key={currentProjectId}
+                      active={panelTab === 'runs'}
                       projectId={currentProjectId}
                       refreshTick={refreshTick}
-                      onUnauthorized={() => setNeedsLogin(true)}
+                      onUnauthorized={requireLogin}
                     />
                   ),
                 },
@@ -335,7 +339,7 @@ export function WorkbenchPage() {
                       projectId={currentProjectId}
                       refreshTick={refreshTick}
                       onRefresh={onProjectRefresh}
-                      onUnauthorized={() => setNeedsLogin(true)}
+                      onUnauthorized={requireLogin}
                     />
                   ),
                 },
@@ -347,7 +351,7 @@ export function WorkbenchPage() {
                       projectId={currentProjectId}
                       refreshTick={refreshTick}
                       onRefresh={onProjectRefresh}
-                      onUnauthorized={() => setNeedsLogin(true)}
+                      onUnauthorized={requireLogin}
                     />
                   ),
                 },
@@ -358,7 +362,7 @@ export function WorkbenchPage() {
                     <ModelsTab
                       refreshTick={refreshTick}
                       onRefresh={onProjectRefresh}
-                      onUnauthorized={() => setNeedsLogin(true)}
+                      onUnauthorized={requireLogin}
                     />
                   ),
                 },
@@ -370,14 +374,14 @@ export function WorkbenchPage() {
                       projectId={currentProjectId}
                       refreshTick={refreshTick}
                       onRefresh={onProjectRefresh}
-                      onUnauthorized={() => setNeedsLogin(true)}
+                      onUnauthorized={requireLogin}
                     />
                   ),
                 },
                 {
                   key: 'audit',
                   label: '审计',
-                  children: <AuditTab onUnauthorized={() => setNeedsLogin(true)} />,
+                  children: <AuditTab onUnauthorized={requireLogin} />,
                 },
               ]}
             />
@@ -399,7 +403,7 @@ export function WorkbenchPage() {
             projectId={currentProjectId}
             refreshTick={refreshTick}
             onRefresh={onProjectRefresh}
-            onUnauthorized={() => setNeedsLogin(true)}
+            onUnauthorized={requireLogin}
           />
         </div>
       </Modal>
@@ -416,7 +420,7 @@ export function WorkbenchPage() {
             projectId={currentProjectId}
             refreshTick={refreshTick}
             onRefresh={onProjectRefresh}
-            onUnauthorized={() => setNeedsLogin(true)}
+            onUnauthorized={requireLogin}
           />
         </div>
       </Modal>
@@ -429,7 +433,7 @@ export function WorkbenchPage() {
         width={820}
       >
         <div style={{ maxHeight: '70vh', overflowY: 'auto' }}>
-          <McpTab onUnauthorized={() => setNeedsLogin(true)} />
+          <McpTab onUnauthorized={requireLogin} />
         </div>
       </Modal>
 
@@ -437,14 +441,14 @@ export function WorkbenchPage() {
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         onSaved={() => void refreshAll()}
-        onUnauthorized={() => setNeedsLogin(true)}
+        onUnauthorized={requireLogin}
       />
 
       <SessionsModal
         open={sessionsOpen}
         projectId={currentProjectId}
         onClose={() => setSessionsOpen(false)}
-        onUnauthorized={() => setNeedsLogin(true)}
+        onUnauthorized={requireLogin}
       />
 
       <Modal
