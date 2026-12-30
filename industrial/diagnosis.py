@@ -61,11 +61,12 @@ def diagnose(run, labels, framework, read):
             advice.append(f"缺少判对的 {expected} 对照图，请补充同工况样本并复核标注")
 
         miss = expected == "NG"
-        if framework in ULTRALYTICS_FRAMEWORKS:
-            conf = params["conf"]
+        if framework in ULTRALYTICS_FRAMEWORKS or framework == "mobile_binary":
+            key = "threshold" if framework == "mobile_binary" else "conf"
+            conf = params[key]
             value = round(max(0.01, conf - 0.1) if miss else min(1.0, conf + 0.1), 6)
             if (miss and value < conf) or (not miss and value > conf):
-                patches.append({"conf": value})
+                patches.append({key: value})
                 advice.append("降低置信度阈值，检验是否能找回漏检，同时检查新增误检" if miss else
                               "提高置信度阈值，检验误检能否减少，同时检查新增漏检")
             else:

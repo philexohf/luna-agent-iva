@@ -111,8 +111,16 @@ def fit(samples, read, progress):
 def load_classifier(path, device):
     import torch
     saved = torch.load(path, map_location="cpu", weights_only=True)
-    model, weights = backbone()
-    model.classifier = torch.nn.Linear(960, 1)
+    name = saved.get("backbone", "mobilenet_v3_large")
+    if name == "resnet18":
+        from torchvision.models import resnet18, ResNet18_Weights
+        model, weights = resnet18(weights=None), ResNet18_Weights.IMAGENET1K_V1
+        model.fc = torch.nn.Linear(model.fc.in_features, 1)
+    elif name == "mobilenet_v3_large":
+        model, weights = backbone()
+        model.classifier = torch.nn.Linear(960, 1)
+    else:
+        raise ValueError("不支持的二分类骨干网络")
     model.load_state_dict(saved["state_dict"])
     model.to(device).eval()
     transform = weights.transforms()

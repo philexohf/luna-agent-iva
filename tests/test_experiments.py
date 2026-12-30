@@ -876,3 +876,54 @@ def test_experience_rechecked_after_queue(setup, monkeypatch):
     assert ag.jobs.wait(job.id, timeout=10).status == "failed"
     assert not ag.runs.by_solution(sol.project_id, target.id)
     assert service.review(target.id)["experience_policy"] == "off"
+
+
+def test_project_classifier_experiment_and_replay(setup, monkeypatch):
+    from luna_industrial.industrial.vision import mobile
+    from luna_industrial.industrial.vision.models import VisionModelRegistry, VisionModel
+    from luna_industrial.industrial.util import file_sha256
+
+    ag, _, sol, ws = setup
+    pid = sol.project_id
+    ag.projects.update_spec(pid, {"workpiece": "sample", "defect_types": ["spot"]})
+    weights = ws.parent / "training" / "probe.pt"
+    weights.parent.mkdir(exist_ok=True)
+    weights.write_bytes(b"mock probe")
+    mid = "trained_" + "a" * 64
+    VisionModelRegistry(weights.parent).upsert_model(
+        VisionModel(mid, "probe", "mobile_binary", path=str(weights), sha256=file_sha256(weights)))
+
+    def load(path, device):
+        def classify(image, params):
+            with Image.open(image) as im:
+                score = .45 if im.getpixel((0, 0))[0] < 100 else .2
+            return dict(score=score, verdict="NG" if score >= params["threshold"] else "OK", defects=[])
+        return classify
+
+    monkeypatch.setattr(mobile, "load_classifier", load)
+    service = Experiments(ag.solutions, ag.vision, "default")
+    spec = {"model": {"id": mid}, "params": {"threshold": .5}}
+    sid = ag.solutions.create(pid, "classifier", spec).id
+    missing = ag.solutions.create(pid, "ambiguous", {"model": {"id": mid}})
+    assert "threshold" in service.review(missing.id)["steps"][0]
+    assert mid not in ag.vision.registry.ids()
+
+    def run():
+        ag.vision.run(project_id=pid, solution_id=sid, model_id=mid, images=["ng.png", "ok.png"])
+        return service.review(sid)
+
+    before = run()
+    assert before["diagnosis"]["patches"] == [{"threshold": .4}]
+    job = service.submit(ag.jobs, sid, expected_context=before["context_id"])
+    eid = ag.jobs.wait(job.id, timeout=15).result["experiment_id"]
+    assert service.adopt(sid, eid).spec["params"] == {"threshold": .4}
+    after = run()
+    assert after["gate"]["status"] == "pass"
+    note = service.save_experience(sid, after["experience_preview"]["id"])
+    ag.solutions.rollback(sid, 1)
+    restored = run()
+    replay = service.submit(ag.jobs, sid, expected_context=restored["context_id"], experience_id=note["id"])
+    assert ag.jobs.wait(replay.id, timeout=15).result["recommended"] == 1
+    assert service.review(sid)["experiences"][0]["replays"]["current"] == "improved"
+    weights.write_bytes(b"changed")
+    assert not service.review(sid)["ready"]

@@ -253,6 +253,14 @@ def matches_evidence(run: RunRecord, project_id: str, version: SolutionVersion, 
     )
 
 
+def project_model(registry, projects, project_id, user_id, model_id):
+    """Resolve project training artifacts in the same registry for inference and verification."""
+    if re.fullmatch(r"trained_[0-9a-f]{64}", model_id):
+        root = projects.workspace(project_id, owner=user_id).parent / "training"
+        return VisionModelRegistry(root).get(model_id)
+    return registry.get(model_id)
+
+
 def verified_run(runs: RunStore, registry: VisionModelRegistry, project_id: str, version: SolutionVersion,
                  user_id: str, default_model: str = "builtin-anomaly-v1",
                  images: list[str] | None = None, *, run_id: str | None = None,
@@ -260,7 +268,7 @@ def verified_run(runs: RunStore, registry: VisionModelRegistry, project_id: str,
     spec = version.spec
     cfg = spec.get("model") if isinstance(spec.get("model"), dict) else {}
     try:
-        model = registry.get(str(cfg.get("id") or default_model))
+        model = project_model(registry, runs.projects, project_id, user_id, str(cfg.get("id") or default_model))
         if not model.available():
             return None
         params = normalize_params(spec.get("params"), model.framework)
@@ -445,11 +453,7 @@ class VisionRunner:
     ) -> str:
         self.projects.get(project_id, owner=user_id)
         try:
-            if re.fullmatch(r"trained_[0-9a-f]{64}", model_id):
-                root = self.projects.workspace(project_id, owner=user_id).parent / "training"
-                model = VisionModelRegistry(root).get(model_id)
-            else:
-                model = self.registry.get(model_id)
+            model = project_model(self.registry, self.projects, project_id, user_id, model_id)
         except KeyError as exc:
             raise VisionError(f"参数错误: 视觉模型不存在: {model_id}") from exc
         if not model.available():

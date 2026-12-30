@@ -13,12 +13,15 @@ from .strategy import review_steps
 from .runs import inspection_scope
 from .samples import publish_once
 from .util import canonical_json, file_sha256, read_json, safe_segment, stable_hash
-from .vision.runner import MAX_IMAGES_PER_RUN, ULTRALYTICS_FRAMEWORKS, normalize_params, verified_run
+from .vision.runner import MAX_IMAGES_PER_RUN, ULTRALYTICS_FRAMEWORKS, normalize_params, project_model, verified_run
 
 
 def candidates(base, framework, patches=None):
     if patches is None:
-        if framework in ULTRALYTICS_FRAMEWORKS:
+        if framework == "mobile_binary":
+            patches = [{"threshold": round(min(1, max(.01, base["threshold"] + delta)), 6)}
+                       for delta in (-.1, .1)]
+        elif framework in ULTRALYTICS_FRAMEWORKS:
             patches = [{k: round(min(1, max(0.01, base[k] + delta)), 6)}
                        for k in ("conf", "iou") for delta in (-0.1, 0.1)]
         else:
@@ -61,9 +64,9 @@ class Experiments:
         model_id = config.get("id") if isinstance(config, dict) else None
         if not isinstance(model_id, str) or not model_id:
             raise ValueError("请先配置方案模型")
-        model = self.vision.registry.get(model_id)
-        if not model.available() or model.framework not in ULTRALYTICS_FRAMEWORKS | {"builtin"}:
-            raise ValueError("实验需要可用的内置或 YOLO 模型")
+        model = project_model(self.registry, self.projects, sol.project_id, self.uid, model_id)
+        if not model.available() or model.framework not in ULTRALYTICS_FRAMEWORKS | {"builtin", "mobile_binary"}:
+            raise ValueError("实验需要可用的内置、二分类或 YOLO 模型")
         entries = self.feedback.list_regression(sol.project_id, user_id=self.uid)
         if not 1 <= len(entries) <= MAX_IMAGES_PER_RUN:
             raise ValueError(f"回归集需要 1 至 {MAX_IMAGES_PER_RUN} 个样本")
@@ -83,6 +86,8 @@ class Experiments:
                        spec_hash=ver.spec_hash, model_id=model_id, model_hash=model.model_hash(),
                        truth_hash=stable_hash([labels, bindings]), size=len(labels))
         base = normalize_params(ver.spec.get("params"), model.framework)
+        if model.framework == "mobile_binary" and "threshold" not in base:
+            raise ValueError("分类参数实验需要在方案中明确 threshold，不能假设权重内置阈值")
         return context, labels, bindings, base, model.framework
 
     def review(self, sid, jobs=None):
