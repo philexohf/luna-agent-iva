@@ -341,7 +341,7 @@ class ProjectTask:
         job_ids = self.data.get("jobs") or []
         if not job_ids:
             return None
-        from .vision.runner import VisionError
+        from .job_evidence import verify_job_evidence
 
         evidence = self.data.setdefault("job_evidence", {})
         failures = self.data.setdefault("failures", {})
@@ -362,57 +362,26 @@ class ProjectTask:
                 continue
             if job.status != "succeeded":
                 continue
-            if job.kind == "vision_run":
-                result = job.result if isinstance(job.result, dict) else {}
-                run_id = str(result.get("run_id") or "")
-                metadata = job.metadata if isinstance(job.metadata, dict) else {}
-                binding = metadata.get("binding") if isinstance(metadata.get("binding"), dict) else None
-                if binding is None and not run_id:
-                    # Legacy/hand-written job without run payload: keep status-only semantics.
-                    summary = {"verified": True, "kind": "vision_run", "legacy": True}
-                    if evidence.get(jid) != summary:
-                        evidence[jid] = summary
-                        changed = True
-                    if failures.pop(f"job/{jid}", None) is not None:
-                        changed = True
-                    continue
-                expected = binding if binding is not None else metadata
-                try:
-                    if not run_id:
-                        raise VisionError("缺少 run_id")
-                    record = self.agent.vision.verify_background_run(
-                        run_id, project_id=self.pid, user_id=self.uid, expected=expected,
-                    )
-                except (VisionError, KeyError, ValueError, OSError, TypeError):
-                    key = f"job/{jid}"
-                    if failures.get(key) != "evidence":
-                        failures[key] = "evidence"
-                        changed = True
-                    summary = {"verified": False, "error": "evidence"}
-                    if evidence.get(jid) != summary:
-                        evidence[jid] = summary
-                        changed = True
-                    error = error or f"后台任务 {jid} 证据核验失败"
-                    continue
-                summary = {
-                    "verified": True,
-                    "run_id": record.id,
-                    "input_hash": record.input_hash,
-                    "model_hash": record.model_hash,
-                    "spec_hash": record.spec_hash,
-                }
+            try:
+                summary = verify_job_evidence(
+                    self.agent, job, project_id=self.pid, user_id=self.uid,
+                )
+            except Exception:  # noqa: BLE001 - any invalid evidence fails closed
+                key = f"job/{jid}"
+                if failures.get(key) != "evidence":
+                    failures[key] = "evidence"
+                    changed = True
+                summary = {"verified": False, "error": "evidence"}
                 if evidence.get(jid) != summary:
                     evidence[jid] = summary
                     changed = True
-                if failures.pop(f"job/{jid}", None) is not None:
-                    changed = True
-            else:
-                summary = {"verified": True, "kind": job.kind}
-                if evidence.get(jid) != summary:
-                    evidence[jid] = summary
-                    changed = True
-                if failures.pop(f"job/{jid}", None) is not None:
-                    changed = True
+                error = error or f"后台任务 {jid} 证据核验失败，无法验证"
+                continue
+            if evidence.get(jid) != summary:
+                evidence[jid] = summary
+                changed = True
+            if failures.pop(f"job/{jid}", None) is not None:
+                changed = True
         if changed:
             self._save()
         return error
