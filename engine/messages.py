@@ -24,6 +24,12 @@ def is_image_part(part: Any) -> bool:
     return isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES
 
 
+def image_url(part: dict[str, Any]) -> str | None:
+    image = part.get("image_url")
+    url = image.get("url") if isinstance(image, dict) else image
+    return url if isinstance(url, str) else None
+
+
 def is_valid_image_url(url: Any) -> bool:
     """校验 image_url part 的 data URL 是否真实有效（base64 解码 + 魔数）。
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
+from ..engine.messages import content_text
+
 _PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "compressor.md"
 
 _FALLBACK_TEMPLATE = """### 项目目标
@@ -54,7 +56,21 @@ class IndustrialCompressor:
         return ""
 
     def summarize(self, to_summarize: Any, prior_summary: str = "") -> str:
-        text = str(to_summarize or "")
+        if isinstance(to_summarize, list):
+            # Never send image bytes, private reasoning or full tool arguments to the summarizer.
+            lines = []
+            for msg in to_summarize:
+                if not isinstance(msg, dict):
+                    continue
+                body = content_text(msg.get("content"))
+                if len(body) > 3000:
+                    body = body[:2200] + "…[已截断]…" + body[-700:]
+                lines.append(f"{msg.get('role', '')}: {body}")
+            text = "\n".join(lines)
+            if len(text) > 24000:
+                text = text[:6000] + "\n[中段省略]\n" + text[-17500:]
+        else:
+            text = str(to_summarize or "")
         if not text.strip():
             return prior_summary or ""
         try:

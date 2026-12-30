@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -17,6 +16,7 @@ from ..engine.state import AgentState, TaskStateMachine
 from ..engine.uploads import image_data_url
 from .acquisition import AcquisitionService
 from .compressor import IndustrialCompressor
+from .context_memory import IMAGE_REF, ProjectContext, compact
 from .deployment import DeploymentService
 from .decision import ThresholdSession
 from .diagnostics import DiagnosticsService
@@ -40,7 +40,6 @@ from .vision.models import VisionModelRegistry
 from .vision.runner import VisionRunner
 
 _PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
-_UPLOAD_IMAGE_REF_RE = re.compile(r"^/api/projects/([^/]+)/uploads/([0-9a-f]{12})/raw$")
 
 
 def _prompt_section(filename: str, fallback: str = "") -> str:
@@ -205,6 +204,7 @@ class IndustrialAgent(AgentCore):
         self.approval_callback = self._confirm_with_risk
         self._ask_callback = ask_callback
         self.state_machine = TaskStateMachine(self._phase_to_state())
+        self.context_memory = ProjectContext(self)
         self._session_approvals: set[str] = set()
         if compression_enabled:
             self._compressor = IndustrialCompressor(self.llm)
@@ -253,6 +253,8 @@ class IndustrialAgent(AgentCore):
             # IVA uses project memory. The optional generic memory store is not mounted.
             tools = [t for t in tools if t.name not in {"memory_search", "memory_save"}]
             tools.append(self.discovery.tool())
+        if self.current_project_id:
+            tools.extend(self.context_memory.tools())
         return tools + industrial_system_tools(self, lambda: _prompt_section("system_overview.md"))
 
     def _approval_scope_key(self, name: str, args: dict[str, Any]) -> str | None:
@@ -451,19 +453,42 @@ class IndustrialAgent(AgentCore):
 
     # ---------- AgentCore 接缝 ----------
 
+    def _history_result(self, name, arguments, status, result):
+        try:
+            return self.context_memory.store(name, arguments, status, result)
+        except (OSError, ValueError, KeyError, RecursionError):
+            self.logger.warning("工具结果外存失败，保留原文")
+            return result
+
+    def _pruned_content(self, content):
+        return compact(content)
+
+    def _context_index(self, messages, boundary):
+        return self.context_memory.index(messages, boundary) if boundary else ""
+
+    def _strip_old_images(self, tail):
+        latest = self._last_user(tail)
+        if latest < 0:
+            return super()._strip_old_images(tail)
+        vision = self._model_supports_images(self._current_model_name())
+        current = super()._strip_old_images(tail[latest:])
+        return self.context_memory.project_images(tail[:latest] + current, latest, vision, self._omit_history_images)
+
     def _resolve_image_url(self, url: str) -> str | None:
         """图片附件历史引用（/api/projects/<pid>/uploads/<fid>/raw）→ base64 data URL。"""
         if url.startswith("data:"):
             return url
-        m = _UPLOAD_IMAGE_REF_RE.match(url)
+        m = IMAGE_REF.fullmatch(url)
         if not m:
             return url
         pid, fid = m.group(1), m.group(2)
+        if pid != self.current_project_id:
+            return None
         try:
             uploads_dir = self.projects.workspace(pid, owner=self.user_id).parent / "uploads"
+            return image_data_url(str(uploads_dir), fid)
         except (KeyError, OSError):
             return None
-        return image_data_url(str(uploads_dir), fid)
 
     def _chat_locked(self, user_message: str, **options) -> str:
         # AgentCore.chat already holds the per-user lock and has checked project affinity.
@@ -534,11 +559,13 @@ class IndustrialAgent(AgentCore):
         self._safe_transit(self._phase_to_state(), "turn_start")
 
     def _on_turn_end(self) -> None:
+        self.context_memory.recalled.clear()
         self._decision_id = None
         self.thresholds.entries.clear()
         self._safe_transit(AgentState.IDLE, "turn_end")
 
     def _on_context_reset(self) -> None:
+        self.context_memory.recalled.clear()
         self.state_machine = TaskStateMachine(self._phase_to_state())
         self._session_approvals.clear()
 

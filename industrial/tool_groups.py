@@ -3,7 +3,7 @@
 from ..engine.discovery import ToolGroup
 
 GROUPS = {
-    "common": ToolGroup("discover_tools ask_user step_confirm todo_write system_ project_list job_status", ""),
+    "common": ToolGroup("discover_tools ask_user step_confirm todo_write system_ project_list job_status result_read image_recall", ""),
     "project": ToolGroup("project_ requirements_assess", "项目 需求 工件 规格 节拍 project requirements"),
     "solution": ToolGroup("solution_ requirements_assess vision_models", "方案 版本 回滚 对比 定稿 solution rollback"),
     "vision": ToolGroup("vision_ run_list run_get solution_list solution_get",

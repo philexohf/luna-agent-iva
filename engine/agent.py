@@ -46,7 +46,7 @@ from .jobs import job_preflight
 from .events import Event, EventBus, EventType
 from .logging_setup import setup_logger
 from .messages import (
-    content_text, has_image, is_image_part, is_valid_image_url, strip_legacy_images,
+    content_text, has_image, image_url, is_image_part, is_valid_image_url, strip_legacy_images,
 )
 from .meter import Meter
 from .orchestration import Chain, ChainRuntime, parse_outcome
@@ -281,6 +281,7 @@ class AgentCore:
         self.turn_trace_id: str = ""
         self.task_window: TaskWindow | None = None
         self._decision_id = None
+        self._omit_history_images = False
 
     def refresh_tools(self) -> None:
         """刷新 tools 与 tool_map 的一致性（应用层工具集变化后调用）。"""
@@ -344,6 +345,7 @@ class AgentCore:
         self._compaction_summary = ""
         self._compaction_boundary = 0
         self._pruned_tools.clear()
+        self._omit_history_images = False
         self._chain_text_parts = []
         with self._inputs_lock:
             self._pending_inputs.clear()
@@ -801,14 +803,26 @@ class AgentCore:
         try:
             return self._stream_turn(on_text, allow_tools=allow_tools, on_reason=on_reason, cancel_event=cancel_event)
         except Exception as exc:  # noqa: BLE001 - 恢复闭环：超限类重试，其余上抛
+            if cancel_event is not None and cancel_event.is_set():
+                raise
+            # Retry once only when an older image is actually removed.
+            image_error = any(tag in str(exc).lower() for tag in
+                              ("too many images", "image limit exceeded", "maximum number of images"))
+            if image_error or self._is_context_overflow_error(exc):
+                view = self._outbound_messages(resolve_images=False)
+                if not self._omit_history_images and any(
+                    m.get("role") == "user" and has_image(m.get("content"))
+                    for m in view[:self._last_user(view)]
+                ):
+                    self._omit_history_images = True
+                    return self._stream_turn(on_text, allow_tools=allow_tools, on_reason=on_reason,
+                                             cancel_event=cancel_event)
             if not self._is_context_overflow_error(exc):
                 raise
-            if cancel_event is not None and cancel_event.is_set():
-                raise  # 已取消：不再为恢复消耗请求
             self.logger.warning("上下文超限错误（%s），尝试 prune+压缩后重试一次", type(exc).__name__)
             before_boundary = self._compaction_boundary
             summary_before = self._compaction_summary
-            freed = self._prune_tool_outputs()
+            freed = self._prune_tool_outputs() + self._prune_intermediate_outputs()
             self._trim_history(on_text, allow_llm=True, force=True)
             advanced = (
                 freed > 0
@@ -856,7 +870,7 @@ class AgentCore:
     ) -> tuple[list[tuple[str, str]], str | None, list[tuple[str, str, str]]]:
         """执行工具并把结果追加进消息历史。
 
-        返回 (结果摘要列表, run_失败错误信息, 工具终态三元组列表 (name, status, 结果概要))。
+        返回 (完整结果列表, run_失败错误信息, 工具终态三元组列表 (name, status, 结果概要))。
         statuses 与 tool_calls 顺序一一对应（interrupted 也占位）——anomaly 反思与摘要对齐用。
         """
         results: list[tuple[str, str]] = []
@@ -932,8 +946,9 @@ class AgentCore:
                 "id": tcid, "name": name, "args": args_str, "result": result[:300], "status": status,
             }))
 
-            self.messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
-            results.append((name, result[:300]))
+            stored = self._history_result(name, arguments, status, result)
+            self.messages.append({"role": "tool", "tool_call_id": tcid, "content": stored})
+            results.append((name, result))
             if tc["name"] == "todo_write" and on_todo:
                 on_todo(self.todo_list.items)
                 self.events.emit(Event(EventType.TODO_CHANGE, {"items": self.todo_list.items}))
@@ -1166,15 +1181,28 @@ class AgentCore:
 
     # ---------- 主循环 ----------
 
+    def _history_result(self, name, arguments, status, result):
+        return result
+
+    def _pruned_content(self, content):
+        return "[旧工具结果已清理]"
+
+    def _context_index(self, messages, boundary):
+        return ""
+
     def _build_outbound_view(
         self,
         messages: list[dict[str, Any]],
         boundary: int,
         summary: str,
         pruned: set[int],
+        *, resolve_images: bool = True,
     ) -> list[dict[str, Any]]:
         """发送视图的纯实现：head = 压缩摘要块；tail = 边界后原文（prune 过的工具结果替换占位）。"""
         head: list[dict[str, Any]] = []
+        index = self._context_index(messages, boundary)
+        if index:
+            summary = (summary + "\n" + index).strip()
         if summary:
             head.append({
                 "role": "system",
@@ -1191,7 +1219,7 @@ class AgentCore:
         if pruned:
             tail = [
                 m if m.get("role") != "tool" or id(m) not in pruned
-                else {**m, "content": "[旧工具结果已清理]"}
+                else {**m, "content": self._pruned_content(m["content"])}
                 for m in tail
             ]
         # 历史图片膨胀防护：每轮重发全部 base64 图会撑爆请求体且重复计费——
@@ -1199,11 +1227,17 @@ class AgentCore:
         # 当前模型无视觉能力时全部图片降级（防止切回文本模型后历史图令请求 400）。
         tail = self._strip_old_images(tail)
         # canonical 历史只存本地图片引用（如 /api/.../raw），发送前才解析成模型可用 URL。
-        tail = self._resolve_outbound_images(tail)
+        if resolve_images:
+            tail = self._resolve_outbound_images(tail)
         return head + tail
 
     # 仅保留最近 N 条含图 user 消息的图片 part（其余图片降级为 [图片] 文本占位）
     _KEEP_RECENT_IMAGE_MSGS = 4
+
+    @staticmethod
+    def _last_user(messages):
+        return next((i for i in range(len(messages) - 1, -1, -1)
+                     if messages[i].get("role") == "user"), -1)
 
     def _strip_old_images(self, tail: list[dict[str, Any]]) -> list[dict[str, Any]]:
         can_see_images = self._model_supports_images(self._current_model_name())
@@ -1212,6 +1246,8 @@ class AgentCore:
             if m.get("role") == "user" and has_image(m.get("content"))
         ]
         keep = set(indices[-self._KEEP_RECENT_IMAGE_MSGS:]) if can_see_images else set()
+        if self._omit_history_images:
+            keep.intersection_update([self._last_user(tail)])
         out: list[dict[str, Any]] = []
         for i, m in enumerate(tail):
             content = m.get("content")
@@ -1219,7 +1255,7 @@ class AgentCore:
                 # 修复：无效图（历史遗留坏图，魔数校验前入库）即使最近也降级——
                 # 否则视觉模型每轮重发坏图 → DeepSeek 400（"vision 用不了"现象根因）
                 if not all(
-                    not is_image_part(p) or is_valid_image_url(p.get("image_url", {}).get("url"))
+                    not is_image_part(p) or is_valid_image_url(image_url(p))
                     for p in content
                 ):
                     out.append({**m, "content": strip_legacy_images(content, keep_image=False)})
@@ -1252,13 +1288,8 @@ class AgentCore:
                     parts.append(p)
                     continue
                 image = p.get("image_url")
-                if isinstance(image, dict):
-                    url = image.get("url")
-                elif isinstance(image, str):
-                    url = image
-                else:
-                    url = None
-                resolved = self._resolve_image_url(url) if isinstance(url, str) else None
+                url = image_url(p)
+                resolved = self._resolve_image_url(url) if url else None
                 if resolved is None:
                     parts.append({"type": "text", "text": "[图片]"})
                     changed = True
@@ -1276,10 +1307,11 @@ class AgentCore:
             out.append({**m, "content": parts} if changed else m)
         return out
 
-    def _outbound_messages(self) -> list[dict[str, Any]]:
+    def _outbound_messages(self, *, resolve_images=True) -> list[dict[str, Any]]:
         """发送视图：canonical 历史永不被裁剪，裁剪只影响发给模型的部分。"""
         return self._build_outbound_view(
             self.messages, self._compaction_boundary, self._compaction_summary, self._pruned_tools,
+            resolve_images=resolve_images,
         )
 
     def _prune_tool_outputs(self, protect_turns: int = 2) -> int:
@@ -1302,6 +1334,23 @@ class AgentCore:
                 self._pruned_tools.add(id(m))
         if freed:
             self.logger.info("prune：清空 %d 字符旧工具输出（canonical 不动）", freed)
+        return freed
+
+    def _prune_intermediate_outputs(self) -> int:
+        """Reduce long single-turn loops without dropping the question or latest tool batch."""
+        last_user = self._last_user(self.messages)
+        latest = next((i for i in range(len(self.messages) - 1, last_user, -1)
+                       if self.messages[i].get("role") == "assistant" and self.messages[i].get("tool_calls")), None)
+        if latest is None:
+            return 0
+        freed = 0
+        for m in self.messages[last_user + 1:latest]:
+            if m.get("role") != "tool" or id(m) in self._pruned_tools:
+                continue
+            content = m.get("content")
+            if isinstance(content, str) and len(content) > 1024:
+                self._pruned_tools.add(id(m))
+                freed += len(content) - len(self._pruned_content(content))
         return freed
 
     def _token_budget_exceeded(self) -> bool:
@@ -1339,13 +1388,15 @@ class AgentCore:
             return
         self._repair_messages()
 
-        over_chars = self._chars(self._outbound_messages()) > self.max_history_chars
+        over_chars = self._chars(self._outbound_messages(resolve_images=False)) > self.max_history_chars
         over_tokens = self._token_budget_exceeded()
         if not force and not over_chars and not over_tokens:
             return
 
         self._prune_tool_outputs()
-        over_chars = self._chars(self._outbound_messages()) > self.max_history_chars
+        over_chars = self._chars(self._outbound_messages(resolve_images=False)) > self.max_history_chars
+        if (force or over_tokens or over_chars) and self._prune_intermediate_outputs():
+            over_chars = self._chars(self._outbound_messages(resolve_images=False)) > self.max_history_chars
         over_tokens = self._token_budget_exceeded()
         if not force and not over_chars and not over_tokens:
             return
@@ -1357,16 +1408,19 @@ class AgentCore:
                 span = self.messages[self._compaction_boundary:]
                 keep = max(1, self._compression_keep_recent)
                 if len(span) > keep:
-                    to_summarize = span[: len(span) - keep]
+                    cut = min(len(span) - keep, max(0, self._last_user(span)))
+                    while cut > 0 and span[cut].get("role") == "tool":
+                        cut -= 1
+                    to_summarize = span[:cut]
                     summary = self._compressor.summarize(
                         to_summarize, prior_summary=self._compaction_summary
-                    )
+                    ) if to_summarize else ""
                     if summary:
                         self._compaction_summary = summary
                         self._compaction_boundary += len(to_summarize)
-                        if self._chars(self._outbound_messages()) <= self.max_history_chars:
+                        if self._chars(self._outbound_messages(resolve_images=False)) <= self.max_history_chars:
                             self.logger.info("对话历史已压缩（%d 字符 → %d 字符）",
-                                             self.max_history_chars, self._chars(self._outbound_messages()))
+                                             self.max_history_chars, self._chars(self._outbound_messages(resolve_images=False)))
                             return
             except Exception as e:  # noqa: BLE001
                 self.logger.warning("上下文压缩失败，回退到边界推进: %s", e)
@@ -1374,13 +1428,14 @@ class AgentCore:
 
         msgs = self.messages
         boundary = self._compaction_boundary
-        while boundary < len(msgs) - 1:
+        last_user = self._last_user(msgs)
+        while boundary < last_user:
             if len(self._compaction_summary) + self._chars(msgs[boundary:]) <= self.max_history_chars:
                 break
             i = boundary
             while i < len(msgs) and msgs[i].get("role") == "system":
                 i += 1
-            if i >= len(msgs) - 1:
+            if i >= last_user:
                 break
             n = 1
             while i + n < len(msgs) and msgs[i + n].get("role") == "tool":
@@ -1562,6 +1617,7 @@ class AgentCore:
             content_text(content)[:200],
             {"length": len(content_text(content)), "images": len(images or [])},
         )
+        self._omit_history_images = False
         self._trim_history(on_text)
         self._on_turn_start()
         debug_rounds = 0
@@ -1648,14 +1704,12 @@ class AgentCore:
         tool_results: list[str] = []
         tool_statuses: list[tuple[str, str, str]] = []
         if tool_calls:
-            before = len(self.messages)
-            _, run_failure, tool_statuses = self._append_tool_results(
+            raw_results, run_failure, tool_statuses = self._append_tool_results(
                 tool_calls, on_tool=on_tool, on_todo=on_todo, on_tool_start=on_tool_start,
                 cancel_event=cancel_event, on_image=on_image,
             )
-            # 取本 step 落历史的 tool 消息全文（摘要会被截断，outcome 标记在尾部不能被切掉）
-            tool_results = [m["content"] for m in self.messages[before:]
-                            if m.get("role") == "tool" and isinstance(m.get("content"), str)]
+            # Chain outcomes and verifiers must see full results even when history is paged.
+            tool_results = [result for _, result in raw_results]
         return StepResult(text=text, tool_calls=tool_calls, run_failure=run_failure,
                            finish_reason=finish_reason, tool_results=tool_results,
                            tool_statuses=tool_statuses)
