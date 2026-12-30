@@ -946,3 +946,45 @@ def test_project_classifier_experiment_and_replay(setup, monkeypatch):
     assert service.review(sid)["experiences"][0]["replays"]["current"] == "improved"
     weights.write_bytes(b"changed")
     assert not service.review(sid)["ready"]
+
+
+def test_strategy_switch_invalidates_review_and_pins_queued_job(setup):
+    ag, _, sol, _ = setup
+    service, body = _adaptive_request(ag, sol, ["ok.png", "ng.png"])
+    plugins = ag.vision.strategies
+    plugins.activate("area-first@1", expected="diagnosis@1")
+    with pytest.raises(ValueError, match="复测证据"):
+        service.submit(ag.jobs, sol.id, adaptive_budget=2, expected_context=body["context_id"],
+                       evidence_id=body["evidence_id"])
+    review = service.review(sol.id)
+    job = service.submit(ag.jobs, sol.id, adaptive_budget=2, expected_context=body["context_id"],
+                         evidence_id=review["evidence_id"])
+    plugins.rollback(expected="area-first@1")
+    assert ag.jobs.wait(job.id, timeout=15).status == "succeeded"
+    assert service.history(sol.id)[0]["adaptive"]["plugins"] == review["plugins"]
+    assert service.review(sol.id)["plugins"]["version"] == "diagnosis@1"
+
+
+def test_trusted_strategy_catalog_and_worker(monkeypatch):
+    from luna_industrial.industrial import strategy_plugins as plugins
+
+    monkeypatch.setenv("LUNA_EXPERIMENT_STRATEGY", "unregistered@latest")
+    with pytest.raises(ValueError):
+        plugins.StrategyPlugins()
+    monkeypatch.delenv("LUNA_EXPERIMENT_STRATEGY")
+    manager = plugins.StrategyPlugins()
+    with pytest.raises(ValueError):
+        manager.activate("unregistered@latest", expected="diagnosis@1")
+    manager.activate("area-first@1", expected="diagnosis@1")
+    with pytest.raises(ValueError):
+        manager.unload(expected="diagnosis@1")
+    pinned = manager.snapshot()
+    manager.unload(expected="area-first@1")
+    assert manager.snapshot() is plugins.DEFAULT
+    patches = [{"threshold": .2}, {"min_area": 4}]
+    assert pinned.diagnose(lambda: {"patches": patches})["patches"] == patches[::-1]
+    assert patches[0] == {"threshold": .2}
+    with pytest.raises(ValueError, match="无效"):
+        plugins._permutation([["threshold"]], "print('[1]')")
+    with pytest.raises(ValueError, match="失败"):
+        plugins._permutation([], "raise SystemExit(2)")

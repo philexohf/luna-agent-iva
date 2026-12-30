@@ -25,13 +25,14 @@ from .knowledge import KnowledgeService
 from .trigger import TriggerService
 from .mcp.client import MCPManager
 from .project import ProjectStore
+from .policy import MANDATORY_APPROVALS, risk_for
 from .runs import RunStore
 from .session import SessionStore
 from .skills import SkillStore
 from .solution import SolutionStore
 from .tools import make_tools
 from .tool_groups import GROUPS
-from .task_runtime import COMMANDS, ProjectTask
+from .task_runtime import COMMANDS, DEVICE_ACTIONS, ProjectTask
 from .system_info import industrial_system_tools
 from .util import stable_hash
 from .vision.models import VisionModelRegistry
@@ -268,8 +269,6 @@ class IndustrialAgent(AgentCore):
         self._session_approvals.clear()
 
     def _confirm_with_risk(self, name: str, args: dict[str, Any]) -> bool:
-        from .policy import risk_for
-
         scope = self._approval_scope_key(name, args)
         if scope and scope in self._session_approvals:
             self._trace_event("approval.reuse", name, {"scope": scope, "session": True})
@@ -294,12 +293,12 @@ class IndustrialAgent(AgentCore):
                                "本地请求上限": route["local_calls"], "方案": payload["solution_id"]}
             except (ValueError, KeyError, TypeError, OSError):
                 return False
-        if "_risk" not in payload:
-            payload["_risk"] = risk_for(name, args if isinstance(args, dict) else {})
+        payload["_risk"] = risk_for(name, args if isinstance(args, dict) else {})
         if scope:
             payload["_session_approval"] = True
         try:
-            approved = bool(self._confirm_callback(name, payload))
+            original = stable_hash(payload)
+            approved = self._confirm_callback(name, payload) is True and stable_hash(payload) == original
         except Exception:  # noqa: BLE001 - 回调异常一律拒绝
             approved = False
         if approved and scope:
@@ -489,14 +488,28 @@ class IndustrialAgent(AgentCore):
     def _phase_to_state(self) -> AgentState:
         return AgentState.PLANNING if self.phase == "plan" else AgentState.EXECUTING
 
-    def _execute_tool(self, name, arguments, cancel_event=None):
+    def _needs_confirmation(self, name, tool):
+        return (name in MANDATORY_APPROVALS or name in DEVICE_ACTIONS or name.startswith("mcp__")
+                or super()._needs_confirmation(name, tool))
+
+    def _execution_scope(self, name, tool, arguments):
+        camera = plc = None
+        if name in {"camera_capture", "signal_write", "plc_cycle_run", "device_restore"}:
+            camera = self.acquisition.approval_state(
+                str(arguments.get("camera_id") or "").strip(), arguments.get("snapshot_id"))
+        if name in {"plc_cycle_run", "plc_signal_write", "device_restore"}:
+            plc = self.trigger.approval_state(str(arguments.get("plc_id") or "").strip())
+        return (super()._execution_scope(name, tool, arguments), self._tool_signature(),
+                self.mcp.config_revision, self._confirm_callback, camera, plc)
+
+    def _domain_denial(self, name, arguments):
         sid = str(arguments.get("solution_id") or "").strip() if isinstance(arguments, dict) else ""
         if sid in self.thresholds.entries:
             if name in {"solution_apply", "experiment_adopt"}:
-                return "安全拒绝: 本轮仅试算阈值。请先确认正式复测，采用参数需另行确认。"
+                return "本轮仅试算阈值。请先确认正式复测，采用参数需另行确认。"
             if name == "experiment_start" and not arguments.get("baseline_only"):
-                return "安全拒绝: 请先汇报试算结果，用户确认后在下一轮开始正式实验。"
-        return super()._execute_tool(name, arguments, cancel_event=cancel_event)
+                return "请先汇报试算结果，用户确认后在下一轮开始正式实验。"
+        return None
 
     def _turn_verdict(self):
         return self.thresholds.verdict(self.current_project_id)

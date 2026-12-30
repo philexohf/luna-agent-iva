@@ -10,6 +10,7 @@ from typing import Any
 
 from ..evaluation import evaluate, norm_verdict, sample_path
 from ..samples import SampleStore
+from ..strategy_plugins import StrategyPlugins
 from ..project import ProjectStore
 from ..solution import SolutionVersion
 from ..runs import RunRecord, RunStore
@@ -300,6 +301,7 @@ class VisionRunner:
         self.projects = projects
         self.runs = runs
         self.registry = registry
+        self.strategies = StrategyPlugins()
         self._yolo_cache: dict[str, Any] = {}
         self._yolo_lock = threading.Lock()
         self._classifier = None

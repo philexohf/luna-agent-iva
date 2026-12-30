@@ -93,11 +93,14 @@ class Experiments:
 
     def review(self, sid, jobs=None):
         """Read-only experiment readiness and evidence for the current version."""
+        return self._review(sid, jobs, self.vision.strategies.snapshot())
+
+    def _review(self, sid, jobs, strategy):
         sol = self.solutions.get(sid, user_id=self.uid)
         project = self.projects.get(sol.project_id, owner=self.uid)
         missing = assess_requirements(project.spec)["missing_required"]
         steps, warnings = [], []
-        report = dict(version=sol.version, ready=False, missing=missing, warnings=warnings,
+        report = dict(plugins=strategy.identity, version=sol.version, ready=False, missing=missing, warnings=warnings,
                       experience_policy=experience.policy(project.spec),
                       steps=steps, errors=[], gate=None, context_id=None)
         if missing:
@@ -162,7 +165,8 @@ class Experiments:
             report["experience_preview"] = None
             warnings.append("无法核验历史运行记录，已跳过经验预览。请检查记录后重试。")
         if report["errors"]:
-            report["diagnosis"] = diagnose(
+            report["diagnosis"] = strategy.diagnose(
+                diagnose,
                 run, labels, framework, lambda index: self.vision.sample_bytes(run, index, self.uid)
             )
             # Do not independently suggest the same patch as a recalled failure.
@@ -178,7 +182,7 @@ class Experiments:
         report["allow_primary"] = project.spec.get("review_allow_primary") is True
         report["evidence_id"] = stable_hash([
             report["context_id"], project.spec, run.id, gate, snapshot["id"],
-            report.get("diagnosis"), report["experiences"], report["strategy"],
+            report.get("diagnosis"), report["experiences"], report["strategy"], report["plugins"],
         ])
         if not report["errors"] and gate["status"] == "pass":
             steps.append("回归集未发现误判，保留当前参数并用独立样本复核")
@@ -207,7 +211,8 @@ class Experiments:
                 raise ValueError("多轮实验需要预检标识和复测证据")
             if len(set(labels.values())) < 2 or len(set(bindings.values())) != len(labels):
                 raise ValueError("多轮实验需要去重且同时包含 OK 和 NG 的回归集")
-            review = self.review(sid)
+            strategy = self.vision.strategies.snapshot()
+            review = self._review(sid, None, strategy)
             if review.get("context_id") != expected_context or review.get("evidence_id") != evidence_id:
                 raise ValueError("复测证据已变化，请刷新后重新确认")
             if not review.get("diagnosis", {}).get("patches"):
@@ -215,7 +220,7 @@ class Experiments:
             scope = inspection_scope(self.projects.get(context["project_id"], owner=self.uid).spec)
             if self.vision.get_run(review["run_id"], user_id=self.uid).scope_hash != scope:
                 raise ValueError("工况已变化，请重新复测当前版本")
-            search = AdaptiveSearch(adaptive_budget, review, base, framework, scope)
+            search = AdaptiveSearch(adaptive_budget, review, base, framework, scope, strategy=strategy)
             return jobs.submit(lambda job: self._execute(job, context, labels, bindings, [base], search=search),
                                owner=self.uid, kind="experiment", reuse_active=True,
                                metadata={**context, "adaptive_budget": adaptive_budget,

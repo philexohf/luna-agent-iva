@@ -13,7 +13,7 @@ from .acquisition import AcquisitionService, exclusive_device_operation
 from .adapters.plc import PLCAdapter, PLCAdapterRegistry, default_plc_registry
 from .adapters.plc.base import PLCError
 from .project import ProjectStore
-from .util import atomic_write_json, now_iso, read_json, safe_segment
+from .util import atomic_write_json, now_iso, read_json, safe_segment, stable_hash
 from .vision.runner import VisionRunner
 
 DEFAULT_PLCS = [
@@ -110,6 +110,12 @@ class TriggerService:
     def _ensure_connected(self, adapter: PLCAdapter) -> None:
         if not adapter.connected:
             adapter.connect()
+
+    def approval_state(self, plc_id=None):
+        with self._lock:
+            configs = [c for c in self._configs if not plc_id or c.get("id") == plc_id]
+            states = [c for c in self.list_plcs(passive=True) if not plc_id or c["id"] == plc_id]
+            return stable_hash([configs, states])
 
     def list_plcs(self, *, passive: bool = False) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []

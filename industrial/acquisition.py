@@ -23,6 +23,7 @@ from .util import (
     read_json,
     resolve_within,
     safe_segment,
+    stable_hash,
 )
 
 DEFAULT_CAMERAS = [
@@ -164,6 +165,16 @@ class AcquisitionService:
             if cfg.get("id") == camera_id:
                 return cfg
         raise ValueError(f"参数错误: 相机不存在: {camera_id}")
+
+    def approval_state(self, camera_id=None, snapshot_id=None):
+        """Passive fingerprint only. Never open devices to ask for approval."""
+        with self._lock:
+            configs = [c for c in self._configs if not camera_id or c.get("id") == camera_id]
+            states = [c for c in self.list_cameras(passive=True) if not camera_id or c["id"] == camera_id]
+            snapshot = None
+            if snapshot_id:
+                snapshot = read_json(self.snapshots_dir / f"{safe_segment(snapshot_id, 'snapshot_id')}.json")
+            return stable_hash([configs, states, snapshot])
 
     def list_cameras(self, *, passive: bool = False) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []

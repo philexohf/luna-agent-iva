@@ -210,3 +210,16 @@ def test_camera_policy_and_server_routes(tmp_path):
     assert client.get("/api/devices/snapshots").json()["snapshots"]
     assert client.post("/api/devices/restore", json={"snapshot_id": snap["snapshot_id"]}).status_code == 400
     assert client.post("/api/devices/restore", json={"snapshot_id": snap["snapshot_id"], "confirm": True}).status_code == 200
+
+
+def test_capture_rejects_device_change_during_approval(tmp_path):
+    def approve(name, args):
+        agent.acquisition._configs[0]["enabled"] = False
+        return True
+
+    agent = IndustrialAgent(llm=FakeLLM([]), data_dir=tmp_path, confirm=approve)
+    agent.set_current_project(agent.projects.create("demo").id)
+    calls = []
+    agent.tool_map["camera_capture"].handler = calls.append
+    result = agent._execute_tool("camera_capture", {"camera_id": "sim-camera-01", "count": 1})
+    assert "执行环境或权限已变化" in result and not calls

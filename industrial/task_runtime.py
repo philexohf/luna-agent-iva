@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 COMMANDS = {"/task", "/resume", "/task-status", "/cancel-task"}
 _TERMINAL = {"cancelled", "finished"}
-_DEVICE_ACTIONS = {"camera_capture", "plc_cycle_run", "signal_write", "plc_signal_write", "device_restore"}
+DEVICE_ACTIONS = frozenset({"camera_capture", "plc_cycle_run", "signal_write", "plc_signal_write", "device_restore"})
 _STATES = {"running": "上次执行中断", "paused": "已暂停", "cancelled": "已取消", "finished": "本轮已结束"}
 
 
@@ -183,7 +183,11 @@ class ProjectTask:
             self.checkpoint()
             self.segment_started = True
 
-    def before_tool(self, name, arguments):
+    def _needs_receipt(self, name):
+        return (not self.agent.tool_map[name].readonly or name in DEVICE_ACTIONS
+                or name.startswith("mcp__"))
+
+    def check_tool(self, name, arguments):
         if name == "project_open" or arguments.get("project_id") not in (None, "", self.pid):
             return "工程任务只能操作启动时的项目。"
         sid = arguments.get("solution_id")
@@ -193,15 +197,22 @@ class ProjectTask:
                     return "工程任务不能操作其他项目的方案。"
             except (ValueError, KeyError):
                 return "无法验证方案归属。"
-        if self.resuming and name in _DEVICE_ACTIONS:
+        if self.resuming and name in DEVICE_ACTIONS:
             return "恢复时禁止下发设备动作。请核实现场后单独发起新操作。"
-        tool = self.agent.tool_map[name]
-        if tool.readonly and name not in _DEVICE_ACTIONS and not name.startswith("mcp__"):
+        if not self._needs_receipt(name):
             return None
         signature = stable_hash([name, arguments])
         if signature in self.data["effects"]:
             return "该操作已有成功回执，不允许重复执行。"
-        self.pending = signature
+        return None
+
+    def before_tool(self, name, arguments):
+        veto = self.check_tool(name, arguments)
+        if veto:
+            return veto
+        if not self._needs_receipt(name):
+            return None
+        self.pending = stable_hash([name, arguments])
         # Write ahead. A crash before the next complete batch must block replay.
         self.data["pending"] = name
         self._save()

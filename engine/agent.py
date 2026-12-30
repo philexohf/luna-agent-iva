@@ -160,6 +160,7 @@ class AgentCore:
         compression_enabled: bool = True,
         compression_keep_recent: int = 6,
         tools_enabled: bool = True,
+        denied_tools: frozenset[str] = frozenset(),
         meter_db: str = "meter.db",
         meter_enabled: bool = True,
         audit_db: str = "meter.db",
@@ -192,6 +193,11 @@ class AgentCore:
 
         # 工具级 hook（热插拔）：pre 返回非空文本 = veto（工具不执行）；post 观察/记录。
         # 安全关键机制（doom-loop / 路径拦截）内联不可拔；策略机制走 hooks。
+        if isinstance(denied_tools, str):
+            raise TypeError("denied_tools requires a collection of tool names")
+        self._denied_tools = frozenset(denied_tools)
+        self._guard_revision = 0
+        self._tool_advisories = {}
         self._tool_hooks_pre: dict[str, Callable[[str, dict[str, Any]], str | None]] = {}
         self._tool_hooks_post: dict[str, Callable[[str, dict[str, Any], str], None]] = {}
 
@@ -310,7 +316,8 @@ class AgentCore:
         if not self._tools_enabled:
             return []
         scope = self._chain.current_tools() if self._chain is not None else None
-        return registered if scope is None else [t for t in registered if t.name in scope]
+        return [t for t in registered if t.name not in self._denied_tools
+                and (scope is None or t.name in scope)]
 
     def _include_user_tools(self, text: str) -> None:
         if self.discovery and self._tools_enabled and not (self._chain and self._chain.active):
@@ -593,7 +600,10 @@ class AgentCore:
         fn_name = getattr(fn, "__name__", "")
         if fn_name and fn_name != "<lambda>":
             return fn_name
-        return f"hook-{len(target)}"
+        index = len(target)
+        while f"hook-{index}" in target:
+            index += 1
+        return f"hook-{index}"
 
     # ---------- 循环信号（领域无关） ----------
 
@@ -631,8 +641,6 @@ class AgentCore:
 
     def add_step_hook(self, when: str, fn: Callable[..., Any], name: str | None = None) -> Callable[[], bool]:
         """注册主循环 hook。返回 disposer（调用即卸载，幂等）。内置名受保护。"""
-        if name in _PROTECTED_HOOK_NAMES:
-            raise ValueError(f"内置 hook 名称受保护（{name}）——框架拥有，不可热插拔覆盖")
         if when == "pre":
             target = self._step_hooks_pre
         elif when == "post":
@@ -640,6 +648,8 @@ class AgentCore:
         else:
             raise ValueError(f"未知 hook 阶段: {when}（可选 pre / post）")
         key = self._hook_key(fn, name, target)
+        if key in _PROTECTED_HOOK_NAMES:
+            raise ValueError(f"内置 hook 名称受保护（{key}）——框架拥有，不可热插拔覆盖")
         target[key] = fn
         return lambda: (target.pop(key, None) is not None) if target.get(key) is fn else False
 
@@ -668,28 +678,34 @@ class AgentCore:
         raise ValueError(f"未知 hook 阶段: {when}（可选 pre / post）")
 
     def add_tool_hook(self, when: str, fn: Callable[..., Any], name: str | None = None) -> Callable[[], bool]:
-        """注册工具级 hook：pre 返回非空文本 = veto；post 观察/记录。内置名受保护。"""
-        if name in _PROTECTED_HOOK_NAMES:
-            raise ValueError(f"内置 hook 名称受保护（{name}）——框架拥有，不可热插拔覆盖")
-        if when == "pre":
-            target = self._tool_hooks_pre
-        elif when == "post":
-            target = self._tool_hooks_post
-        else:
-            raise ValueError(f"未知 hook 阶段: {when}（可选 pre / post）")
+        """pre/guard 可否决，异常拒绝。advisory 和 post 仅观察，异常不影响执行。"""
+        target = self._tool_hook_group(when)
         key = self._hook_key(fn, name, target)
+        if key in _PROTECTED_HOOK_NAMES:
+            raise ValueError(f"内置 hook 名称受保护（{key}）")
         target[key] = fn
-        return lambda: (target.pop(key, None) is not None) if target.get(key) is fn else False
+        if target is self._tool_hooks_pre:
+            self._guard_revision += 1
+        return lambda: target.get(key) is fn and self.remove_tool_hook(when, key)
+
+    def _tool_hook_group(self, when):
+        if when in ("pre", "guard"):
+            return self._tool_hooks_pre
+        if when == "advisory":
+            return self._tool_advisories
+        if when in ("post", "observer"):
+            return self._tool_hooks_post
+        raise ValueError(f"未知 hook 阶段: {when}")
 
     def remove_tool_hook(self, when: str, name: str) -> bool:
-        """运行时卸载工具级 hook。内置名受保护。"""
         if name in _PROTECTED_HOOK_NAMES:
-            raise ValueError(f"内置 hook 名称受保护（{name}）——框架拥有，不可热插拔移除")
-        if when == "pre":
-            return self._tool_hooks_pre.pop(name, None) is not None
-        if when == "post":
-            return self._tool_hooks_post.pop(name, None) is not None
-        raise ValueError(f"未知 hook 阶段: {when}（可选 pre / post）")
+            raise ValueError(f"内置 hook 名称受保护（{name}）")
+        target = self._tool_hook_group(when)
+        if target.pop(name, None) is None:
+            return False
+        if target is self._tool_hooks_pre:
+            self._guard_revision += 1
+        return True
 
     # ---------- 流式生成 ----------
 
@@ -859,6 +875,8 @@ class AgentCore:
                 args_error = "参数必须是 JSON 对象"
                 arguments = {}
             args_str = json.dumps(arguments, ensure_ascii=False) if arguments else "{}"
+            # Detach from mutable tool-call data before publishing any callbacks.
+            arguments = json.loads(args_str)
 
             if cancel_event is not None and cancel_event.is_set():
                 # 停止路径：不执行，补中断结果保持历史结构完整
@@ -949,7 +967,18 @@ class AgentCore:
     # ---------- 工具执行 ----------
 
     def _execute_tool(self, name: str, arguments: dict[str, Any], cancel_event: threading.Event | None = None) -> str:
-        ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+        if not isinstance(arguments, dict):
+            return f"参数校验失败: 参数应为 object，收到 {type(arguments).__name__}"
+        try:
+            args_json = json.dumps(arguments, sort_keys=True, ensure_ascii=False, allow_nan=False)
+            arguments = json.loads(args_json)
+        except (TypeError, ValueError, RecursionError):
+            return "参数校验失败: 工具参数必须为有效 JSON"
+        denial = self._domain_denial(name, arguments)
+        if denial:
+            return self._deny_tool(name, arguments, denial)
+        if name in self._denied_tools:
+            return self._deny_tool(name, arguments, "系统策略禁止此工具")
         if name == "rag_search" and not getattr(self, "_rag_enabled", True):
             return "安全拒绝: RAG 知识库已关闭，无法检索。"
         # 执行层白名单校验：暴露层过滤之外的最后防线
@@ -982,8 +1011,6 @@ class AgentCore:
         tool = self.tool_map.get(name)
         if not tool:
             return f"未知工具: {name}"
-        if not isinstance(arguments, dict):
-            return f"参数应为 object，收到 {type(arguments).__name__}"
         err = tool.validate(arguments)
         if err:
             self.logger.warning("工具 %s 参数校验失败: %s", name, err)
@@ -991,7 +1018,6 @@ class AgentCore:
             return f"参数校验失败: {err}"
         # doom-loop 检测：连续 threshold 次同工具同参数 → veto
         # 轮询类工具（如任务状态查询）结果会随后台任务推进变化，不做拦截
-        args_json = json.dumps(arguments, sort_keys=True, ensure_ascii=False)
         if self.doom_loop_threshold > 0 and not tool.polling:
             recent = list(self._tool_call_history)[-(self.doom_loop_threshold - 1):]
             if len(recent) == self.doom_loop_threshold - 1 and all(call == (name, args_json) for call in recent):
@@ -1008,45 +1034,98 @@ class AgentCore:
                 )
                 return veto
         if self.task_window:
-            veto = self.task_window.before_tool(name, arguments)
+            veto = self.task_window.check_tool(name, json.loads(args_json))
             if veto:
-                return f"安全拒绝: {veto}"
-        self._tool_call_history.append((name, args_json))
+                return self._deny_tool(name, arguments, veto)
         needs_confirm = self._needs_confirmation(name, tool)
+        try:
+            scope = self._execution_scope(name, tool, arguments)
+        except Exception:
+            return self._deny_tool(name, arguments, "无法核验执行环境")
+        for key, advisory in list(self._tool_advisories.items()):
+            try:
+                advisory(name, json.loads(args_json))
+            except Exception:
+                self.logger.warning("工具建议异常（%s）", key)
+        for key, guard in list(self._tool_hooks_pre.items()):
+            try:
+                proposal = json.loads(args_json)
+                veto = guard(name, proposal)
+                if json.dumps(proposal, sort_keys=True, ensure_ascii=False, allow_nan=False) != args_json:
+                    veto = "检查期间工具参数发生变化"
+                if veto is not None:
+                    return self._deny_tool(name, arguments, str(veto))
+            except Exception:
+                self.logger.warning("工具检查异常（%s）", key)
+                return self._deny_tool(name, arguments, "工具检查失败")
         if needs_confirm:
             self._on_confirm_enter(name)
-            self.events.emit(Event(EventType.CONFIRM_REQUIRED, {"tool": name, "arguments": arguments}))
-        for hook_name, hook in list(self._tool_hooks_pre.items()):
-            try:
-                veto = hook(name, arguments)
-                if veto is not None:
-                    self.events.emit(Event(EventType.TOOL_VETO, {"name": name, "arguments": arguments, "reason": veto}))
-                    if needs_confirm:
-                        self._on_confirm_exit(name)
-                    return veto if is_failed_result(veto) else f"安全拒绝: {veto}"
-            except Exception:  # noqa: BLE001 — hook 异常不阻断执行
-                self.logger.warning("PreToolUse hook 异常（%s）: %s", hook_name, hook)
-        if needs_confirm and tool.requires_confirmation():
-            gate = getattr(self, "approval_callback", None)
-            approved = False
-            if gate is not None:
+        try:
+            if needs_confirm:
+                self.events.emit(Event(EventType.CONFIRM_REQUIRED, {"tool": name, "arguments": json.loads(args_json)}))
+                gate = getattr(self, "approval_callback", None)
                 try:
-                    approved = bool(gate(name, arguments))
-                except Exception:  # noqa: BLE001 — 审批异常一律拒绝
+                    request = json.loads(args_json)
+                    approved = gate is not None and gate(name, request) is True
+                    approved = approved and json.dumps(request, sort_keys=True, ensure_ascii=False, allow_nan=False) == args_json
+                except Exception:
                     approved = False
-            if not approved:
-                veto = f"安全拒绝: 工具 {name} 需要审批但未通过或未配置审批回调，已拒绝执行。"
-                self.logger.warning("统一审批闸门拦截 %s", name)
-                self.events.emit(Event(EventType.TOOL_VETO, {"name": name, "arguments": arguments, "reason": veto}))
-                self._on_confirm_exit(name)
-                return veto
-            mark_tool_approved(name, arguments)
-        set_tool_cancel(cancel_event)
-        if cancel_event is not None and cancel_event.is_set():
+                if not approved:
+                    return self._deny_tool(name, arguments, f"工具 {name} 需要审批但未通过或参数已变更，已拒绝执行。")
+            if cancel_event is not None and cancel_event.is_set():
+                return "已中断：用户停止。"
+            denial = self._domain_denial(name, arguments)
+            if denial:
+                return self._deny_tool(name, arguments, denial)
+            try:
+                valid = (any(t is tool for t in self.tools) and self.tool_map.get(name) is tool
+                         and self._execution_scope(name, tool, arguments) == scope)
+            except Exception:
+                valid = False
+            if not valid:
+                return self._deny_tool(name, arguments, "执行环境或权限已变化，请重新发起")
+            if self.task_window:
+                veto = self.task_window.before_tool(name, json.loads(args_json))
+                if veto:
+                    return self._deny_tool(name, arguments, veto)
+            self._tool_call_history.append((name, args_json))
+            if needs_confirm:
+                mark_tool_approved(name, arguments)
+            set_tool_cancel(cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                return "已中断：用户停止。"
+            result = self._dispatch_tool(name, tool, args_json)
+        finally:
+            set_tool_cancel(None)
             clear_tool_approval()
             if needs_confirm:
                 self._on_confirm_exit(name)
-            return "已中断：用户停止。"
+
+        if name in {"edit", "run", "memory_save"}:
+            self.logger.info("工具 %s args=%s", name, args_json[:500])
+        for hook_name, hook in list(self._tool_hooks_post.items()):
+            try:
+                hook(name, json.loads(args_json), result)
+            except Exception:  # noqa: BLE001
+                self.logger.warning("PostToolUse hook 异常（%s）: %s", hook_name, hook)
+        return result
+
+    def _domain_denial(self, name, arguments):
+        """Trusted application policy may only narrow the kernel's permissions."""
+        return None
+
+    def _execution_scope(self, name, tool, arguments):
+        return (self.user_id, self._guard_revision, self._tools_enabled, self._advertised,
+                self._chain, self._chain.current() if self._chain else None, self.task_window,
+                self._denied_tools, tool.readonly, tool.handler, self._needs_confirmation(name, tool),
+                getattr(self, "approval_callback", None))
+
+    def _deny_tool(self, name, arguments, reason):
+        self.events.emit(Event(EventType.TOOL_VETO, {"name": name, "arguments": arguments, "reason": reason}))
+        return f"安全拒绝: {reason}"
+
+    def _dispatch_tool(self, name, tool, args_json):
+        arguments = json.loads(args_json)
         try:
             result = tool.handler(arguments)
         except ValueError as e:
@@ -1057,18 +1136,6 @@ class AgentCore:
             self.logger.error("工具 %s 执行异常: %s", name, e)
             self.events.emit(Event(EventType.ERROR, {"source": name, "message": f"工具执行异常: {e}"}))
             return f"工具执行异常: {e}"
-        finally:
-            set_tool_cancel(None)
-            clear_tool_approval()
-            if needs_confirm:
-                self._on_confirm_exit(name)
-        if name in {"edit", "run", "memory_save"}:
-            self.logger.info("工具 %s args=%s", name, json.dumps(arguments, ensure_ascii=False)[:500])
-        for hook_name, hook in list(self._tool_hooks_post.items()):
-            try:
-                hook(name, arguments, result)
-            except Exception:  # noqa: BLE001
-                self.logger.warning("PostToolUse hook 异常（%s）: %s", hook_name, hook)
         return result
 
     # ---------- 主循环 ----------

@@ -2,11 +2,13 @@
 
 from .decision import PATIENCE
 from .diagnosis import diagnose
+from .strategy_plugins import DEFAULT
 from .vision.runner import normalize_params
 
 
 class AdaptiveSearch:
-    def __init__(self, budget, review, base, framework, scope):
+    def __init__(self, budget, review, base, framework, scope, *, strategy=DEFAULT):
+        self.strategy = strategy
         self.scope = scope
         self.budget = budget
         self.evidence_id = review["evidence_id"]
@@ -58,7 +60,7 @@ class AdaptiveSearch:
         elif index >= self.budget:
             self.stop = "候选预算已用完，仍有误判，请复核困难样本"
         elif improved:
-            patches = diagnose(run, labels, self.framework, read)["patches"]
+            patches = self.strategy.diagnose(diagnose, run, labels, self.framework, read)["patches"]
             for patch in patches:
                 self._offer(run.params, patch, "根据剩余误判调整 " + next(iter(patch)))
         elif errors - self.errors:
@@ -82,6 +84,6 @@ class AdaptiveSearch:
         return candidate
 
     def summary(self):
-        return dict(budget=self.budget, used=len(self.trace) - 1, stop=self.stop,
+        return dict(plugins=self.strategy.identity, budget=self.budget, used=len(self.trace) - 1, stop=self.stop,
                     evidence_id=self.evidence_id, scope=self.scope, rounds=self.trace)
 

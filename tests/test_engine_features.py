@@ -7,6 +7,7 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
 from PIL import Image, ImageDraw
 
 from luna_industrial.engine.agent import AgentCore
@@ -18,11 +19,12 @@ from _fakes import FakeLLM
 
 
 class _MiniAgent(AgentCore):
-    def __init__(self, tmp_path, handler, confirm=None):
+    def __init__(self, tmp_path, handler, confirm=None, **kwargs):
         super().__init__(
             llm=FakeLLM([]),
             agent_root=str(tmp_path / "agent"),
             log_enabled=False,
+            **kwargs,
         )
         self.system_prompt = ""
         self._custom = Tool(
@@ -221,3 +223,82 @@ def test_queued_cancellation_emits_once_and_survives_restart(tmp_path):
             restored.cancel(queued.id, owner="another")
     finally:
         restored.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("where", ["guard", "approval", "exception", "unload", "identity", "replacement"])
+def test_dispatch_declines_changed_request(tmp_path, where):
+    calls = []
+    args = {"payload": {"nested": [1]}}
+
+    def guard(name, request):
+        if where == "guard":
+            request["payload"]["nested"].append(2)
+        if where == "exception":
+            raise RuntimeError()
+
+    def approve(name, request):
+        if where == "approval":
+            request["payload"]["nested"].append(2)
+        if where == "unload":
+            assert remove()
+        if where == "identity":
+            agent.user_id = "other"
+        if where == "replacement":
+            agent._custom.handler = lambda _: calls.append("replacement")
+        return True
+
+    agent = _MiniAgent(tmp_path, calls.append, approve)
+    agent._custom.parameters["payload"] = {"type": "object"}
+    remove = agent.add_tool_hook("guard", guard)
+    assert agent._execute_tool("risky", args).startswith("安全拒绝")
+    assert args == {"payload": {"nested": [1]}} and not calls
+
+
+def test_advisories_observers_and_handler_get_private_arguments(tmp_path):
+    from luna_industrial.engine.tools import is_tool_approved
+
+    seen = []
+    def observe(name, args, *result):
+        seen.append((args["item"].pop(), is_tool_approved(name, {"item": [1]})))
+        raise RuntimeError()
+
+    def handle(args):
+        assert is_tool_approved("risky", args)
+        args["item"].clear()
+        return "ok"
+
+    agent = _MiniAgent(tmp_path, handle, lambda *_: True)
+    agent._custom.parameters["item"] = {"type": "array"}
+    agent.add_tool_hook("advisory", observe)
+    agent.add_tool_hook("observer", observe)
+    args = {"item": [1]}
+    assert agent._execute_tool("risky", args) == "ok"
+    assert seen == [(1, False), (1, False)] and args == {"item": [1]}
+
+
+def test_kernel_deny_precedes_approval_and_hook(tmp_path):
+    calls = []
+    agent = _MiniAgent(tmp_path, calls.append, lambda *_: calls.append("approval"),
+                       denied_tools={"risky"})
+    agent.add_tool_hook("pre", lambda *_: calls.append("hook"))
+    assert agent._execute_tool("risky", {}).startswith("安全拒绝")
+    assert calls == []
+    with pytest.raises(ValueError):
+        agent.add_tool_hook("guard", lambda *_: None, "audit")
+
+
+def test_hook_identity_protects_builtin_and_surviving_anonymous_guard(tmp_path):
+    agent = _MiniAgent(tmp_path, lambda _: "ok", lambda *_: True)
+
+    def audit(*args):
+        pass
+
+    with pytest.raises(ValueError):
+        agent.add_step_hook("pre", audit)
+    with pytest.raises(ValueError):
+        agent.add_tool_hook("guard", audit)
+    drop = agent.add_tool_hook("guard", lambda *_: None)
+    agent.add_tool_hook("guard", lambda *_: "stop")
+    assert drop()
+    agent.add_tool_hook("guard", lambda *_: None)
+    assert "stop" in agent._execute_tool("risky", {})

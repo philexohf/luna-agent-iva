@@ -111,6 +111,10 @@ SENSITIVE_SPEC_FIELDS = frozenset({
 })
 
 
+# Mandatory even when a tool advertises a weaker approval tier.
+MANDATORY_APPROVALS = frozenset(name for name, rule in _RISK_MATRIX.items() if rule["confirm"])
+
+
 def risk_for(name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
     tool_name = str(name or "")
     if tool_name.startswith("mcp__"):
