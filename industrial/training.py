@@ -122,7 +122,10 @@ class TrainingService:
             group = stable_hash([self.pid, group.strip()])
             if groups.setdefault(group, split) != split:
                 raise ValueError("同一分组不能跨集合")
-            label = norm_verdict(item.get("label"))
+            try:
+                label = norm_verdict(item.get("label"))
+            except ValueError as exc:
+                raise ValueError(f"第 {len(rows) + 1} 条样本 label 无效: {item.get('label')!r}（应为 ok/ng）") from exc
             shapes = validate_polygons(item.get("polygons", []))
             if shapes and label != "NG":
                 raise ValueError("OK 图片不能含目标多边形")

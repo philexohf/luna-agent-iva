@@ -18,7 +18,7 @@ def norm_verdict(value: Any) -> str:
         return "NG"
     if text in ("OK", "GOOD", "PASS", "\u826f\u54c1", "\u5408\u683c"):
         return "OK"
-    raise ValueError(f"Invalid verdict: {value!r}")
+    raise ValueError(f"判定取值无效: {value!r}（应为 OK/NG）")
 
 
 def sample_path(value: str) -> str:

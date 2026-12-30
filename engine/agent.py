@@ -990,8 +990,9 @@ class AgentCore:
             self.events.emit(Event(EventType.ERROR, {"source": name, "message": f"参数校验失败: {err}"}))
             return f"参数校验失败: {err}"
         # doom-loop 检测：连续 threshold 次同工具同参数 → veto
+        # 轮询类工具（如任务状态查询）结果会随后台任务推进变化，不做拦截
         args_json = json.dumps(arguments, sort_keys=True, ensure_ascii=False)
-        if self.doom_loop_threshold > 0:
+        if self.doom_loop_threshold > 0 and not tool.polling:
             recent = list(self._tool_call_history)[-(self.doom_loop_threshold - 1):]
             if len(recent) == self.doom_loop_threshold - 1 and all(call == (name, args_json) for call in recent):
                 veto = (

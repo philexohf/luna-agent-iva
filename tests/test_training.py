@@ -37,6 +37,8 @@ def test_snapshot_split_guards(fixture):
         service.create("bad", [*rows[:-1], dict(rows[-1], roi=[0, 0, 1, 1])])
     with pytest.raises(ValueError, match="均需"):
         service.create("bad", rows[:-1])
+    with pytest.raises(ValueError, match="label"):
+        service.create("bad", [dict(rows[0], label=0), *rows[1:]])
     with pytest.raises(KeyError):
         TrainingService(ag.projects, pid, "other")
     assert service.create("trial", rows) == service.create("trial", rows[::-1])

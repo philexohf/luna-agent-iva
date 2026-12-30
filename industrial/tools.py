@@ -1727,6 +1727,7 @@ def make_tools(
             parameters={"job_id": {"type": "string", "description": "任务 ID"}},
             handler=_safe(job_status),
             readonly=True,
+            polling=True,
             cost_hint=_FREE,
             approval_tier=ApprovalTier.ALLOW,
             check_fn=lambda: job_manager is not None,
@@ -1739,6 +1740,7 @@ def make_tools(
             },
             handler=_safe(job_list),
             readonly=True,
+            polling=True,
             cost_hint=_FREE,
             approval_tier=ApprovalTier.ALLOW,
             check_fn=lambda: job_manager is not None,
@@ -2200,7 +2202,7 @@ def make_tools(
         ),
         Tool(
             name="dataset_import", description="从项目工作区 JSON 创建分组隔离的二分类训练数据集快照。",
-            parameters={"manifest": {"type": "string", "description": "工作区相对路径，含 name 和 samples，每行含 file、label、split、group，可选训练正例 roi"}},
+            parameters={"manifest": {"type": "string", "description": "工作区相对路径，含 name 和 samples，每行含 file、label（ok/ng）、split（train/val/test）、group；三个集合均需含 OK 与 NG 样本，可选训练正例 roi"}},
             handler=training_handler("dataset_import"), cost_hint=_CHEAP, approval_tier=ApprovalTier.ASK,
         ),
         Tool(

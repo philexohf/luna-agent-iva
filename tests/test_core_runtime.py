@@ -115,3 +115,15 @@ def test_history_boundary_clears_runtime(tmp_path, action):
     assert json.loads(result)["model"]["model"] == "fake-model"
     a._execute_tool("system_status", {"section": "model"})
     assert a._execute_tool("system_status", {"section": "model"}).startswith("[doom-loop]")
+
+
+def test_polling_tools_bypass_doom_loop(tmp_path):
+    a = agent_for(tmp_path)
+    assert a.tool_map["job_status"].polling and a.tool_map["job_list"].polling
+    result = ""
+    for _ in range(4):
+        result = a._execute_tool("job_status", {"job_id": "missing"})
+    assert not result.startswith("[doom-loop]")
+    for _ in range(2):
+        a._execute_tool("system_status", {"section": "model"})
+    assert a._execute_tool("system_status", {"section": "model"}).startswith("[doom-loop]")

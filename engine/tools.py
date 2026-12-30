@@ -192,6 +192,8 @@ class Tool:
     # 声明式审批档位：ASK 时引擎在执行前走确认接缝。
     # None = 不由工具自身声明，交给引擎的可配置触发集合（AgentCore.approval_tools）判断。
     approval_tier: ApprovalTier | None = None
+    # 轮询类只读工具：结果随后台任务推进而变化，引擎豁免其 doom-loop 拦截。
+    polling: bool = False
 
     def effective_approval_tier(self) -> ApprovalTier:
         """实际生效的审批档位。
