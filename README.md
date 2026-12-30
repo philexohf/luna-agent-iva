@@ -88,6 +88,8 @@ python industrial_server.py --host 127.0.0.1 --port 8000 --data-dir data
 
 先激活装有项目依赖的 Python 环境。旧环境请重新执行 `python -m pip install -r requirements.txt`，启停脚本使用 `psutil` 核验进程身份。脚本按仓库位置解析相对路径。
 
+如果双击脚本时选错 Python，可在 `scripts/service.local.json` 中填写 `{"python": ".venv/Scripts/python.exe"}`。也可指定本机解释器的绝对路径，Windows 路径建议用正斜杠。此文件由 Git 忽略。启动、停止和状态查询依次使用 `LUNA_SERVICE_PYTHON`、该配置文件、调用脚本的 Python。换机器后若路径失效，请更新或删除本地配置。
+
 | 操作 | Windows | Linux / macOS |
 | --- | --- | --- |
 | 启动 | `.\start.bat` | `sh start.sh` |

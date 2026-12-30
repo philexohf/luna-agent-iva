@@ -223,3 +223,43 @@ def test_service_busy_covers_other_users_jobs(isolated):
     finally:
         release.set()
         jobs.shutdown(wait=True)
+
+
+def test_python_selection_priority(isolated, monkeypatch):
+    monkeypatch.setattr(service, "ROOT", isolated)
+    monkeypatch.delenv("LUNA_SERVICE_PYTHON", raising=False)
+    assert service._configured_python() == Path(sys.executable)
+    config = isolated / "scripts" / "service.local.json"
+    config.parent.mkdir()
+    target = isolated / "local env" / "python"
+    target.parent.mkdir()
+    target.touch()
+    config.write_text(json.dumps({"python": "local env/python"}), encoding="utf-8-sig")
+    assert service._configured_python() == target
+    target.unlink()
+    with pytest.raises(ValueError, match="找不到 Python"):
+        service._configured_python()
+    monkeypatch.setenv("LUNA_SERVICE_PYTHON", sys.executable)
+    assert service._configured_python() == Path(sys.executable)
+
+
+def test_service_reexec_preserves_arguments_and_failure_code(isolated, monkeypatch):
+    target = isolated / "python"
+    target.touch()
+    monkeypatch.setenv("LUNA_SERVICE_PYTHON", str(target))
+    monkeypatch.setattr(sys, "argv", ["service.py", "start", "--data-dir", "test data"])
+    launch = Mock(return_value=7)
+    monkeypatch.setattr(service.subprocess, "call", launch)
+    with pytest.raises(SystemExit) as exc:
+        service._select_environment()
+    assert exc.value.code == 7
+    assert launch.call_args.args[0] == [str(target), str(ROOT / "scripts" / "service.py"), *sys.argv[1:]]
+    assert launch.call_args.kwargs["env"]["_LUNA_SERVICE_REEXEC"] == "1"
+
+
+def test_missing_backend_dependency_prevents_spawn(isolated, monkeypatch, capsys):
+    monkeypatch.setattr(service.importlib.util, "find_spec", lambda name: None if name == "httpx" else True)
+    monkeypatch.setattr(service, "_spawn", lambda *args, **kwargs: pytest.fail("unexpected spawn"))
+    assert service.main(["start", "--backend-only"]) == 1
+    error = capsys.readouterr().err
+    assert sys.executable in error and "httpx" in error and "requirements.txt" in error

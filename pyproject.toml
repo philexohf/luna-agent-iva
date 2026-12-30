@@ -22,6 +22,8 @@ luna-industrial = "luna_industrial.industrial.cli:main"
 [project.optional-dependencies]
 engine = [
     "psutil>=5.9",
+    "httpx>=0.24",
+    "python-multipart>=0.0.9",
     "openai>=1.0",
     "fastapi>=0.100",
     "uvicorn>=0.22",
@@ -60,7 +62,6 @@ mcp = [
 ]
 dev = [
     "pytest>=8.0",
-    "httpx>=0.24",
 ]
 
 [tool.setuptools]

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import http.client
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -21,10 +22,54 @@ import uuid
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _configured_python() -> Path:
+    value = os.environ.get("LUNA_SERVICE_PYTHON")
+    config = ROOT / "scripts" / "service.local.json"
+    if not value and config.is_file():
+        data = json.loads(config.read_text(encoding="utf-8-sig"))
+        value = data.get("python") if isinstance(data, dict) else None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("scripts/service.local.json 的 python 字段应为解释器路径")
+    if not value:
+        return Path(sys.executable)
+    # Keep the venv executable path even when it is a symlink.
+    path = ROOT / Path(value).expanduser()
+    if not path.is_file():
+        raise ValueError(f"找不到 Python：{path}，请检查 LUNA_SERVICE_PYTHON 或 scripts/service.local.json")
+    return path
+
+
+def _select_environment() -> None:
+    try:
+        python = _configured_python()
+    except (ValueError, OSError) as exc:
+        sys.exit(f"启停脚本配置错误：{exc}")
+    if python == Path(sys.executable):
+        return
+    env = dict(os.environ, _LUNA_SERVICE_REEXEC="1")
+    # Use the selected environment for child tools and Windows Conda DLLs too.
+    dirs = [python.parent]
+    if os.name == "nt":
+        dirs.extend([python.parent / "Library" / "bin", python.parent / "Scripts"])
+    env["PATH"] = os.pathsep.join([*map(str, dirs), env.get("PATH", "")])
+    env.pop("PYTHONHOME", None)
+    command = [str(python), str(Path(__file__).resolve()), *sys.argv[1:]]
+    try:
+        sys.exit(subprocess.call(command, env=env, cwd=ROOT))
+    except OSError as exc:
+        sys.exit(f"无法启动 {python}：{exc}")
+
+
+if __name__ == "__main__" and not os.environ.pop("_LUNA_SERVICE_REEXEC", None):
+    _select_environment()
+
+
 try:
     import psutil
 except ImportError:
-    sys.exit("缺少 psutil，请在项目环境运行 python -m pip install -r requirements.txt")
+    sys.exit(f'当前解释器缺少 psutil，请运行 "{sys.executable}" -m pip install -r requirements.txt')
 
 sys.path.insert(0, str(ROOT))
 from engine.workflow import exclusive_run
@@ -262,6 +307,13 @@ def _start(name: str, args: argparse.Namespace) -> bool | None:
     instance = uuid.uuid4().hex
     env = dict(os.environ, LUNA_SERVICE_INSTANCE=instance, LUNA_SERVICE_DIR=str(STATE_DIR))
     if name == "backend":
+        required = ("httpx", "openai", "fastapi", "uvicorn", "pydantic", "multipart", "yaml")
+        missing = [module for module in required if importlib.util.find_spec(module) is None]
+        if missing:
+            raise ServiceError(
+                f"Python {sys.executable} 缺少后端依赖：{', '.join(missing)}。"
+                f'请指定已安装依赖的解释器，或运行 "{sys.executable}" -m pip install -r requirements.txt'
+            )
         cwd = ROOT
         command = [sys.executable, "-u", str(_entry(name)), "--host", host,
                    "--port", str(port), "--data-dir", config["data_dir"]]
