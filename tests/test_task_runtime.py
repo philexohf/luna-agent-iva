@@ -41,16 +41,21 @@ def test_budget_restart_and_terminal_state(tmp_path):
 
 
 @pytest.mark.parametrize("change,expected", [
-    ("phase", "阶段"), ("solution", "版本"), ("project", "需求"),
+    ("tools", "工具不可用"), ("solution", "版本"), ("project", "需求"),
     ("history", "会话"), ("pending", "禁止重放"), ("owner", "无法验证"),
 ])
 def test_resume_checks_before_model_call(tmp_path, change, expected):
     a = agent_for(tmp_path, call("vision_models"))
     pid = a.current_project_id
     a.chat("/task 1 查看模型")
-    if change == "phase":
-        a.set_phase("plan")
-    elif change == "solution":
+    if change == "tools":
+        a._tools_enabled = False
+        task = ProjectTask(a)
+        task._load()
+        assert expected in task._resume_error()
+        assert len(a.llm.calls) == 1
+        return
+    if change == "solution":
         a.solutions.create(pid, "new", {})
     elif change == "project":
         a.projects.update_spec(pid, {"workpiece": "new"})
@@ -97,6 +102,16 @@ def test_device_commands_never_replayed(tmp_path):
     a.chat("/resume")
     assert len(calls) == 1
     assert any("禁止下发设备" in m["content"] for m in a.messages if m["role"] == "tool")
+
+
+def test_legacy_phase_checkpoint_still_loads(tmp_path):
+    a = agent_for(tmp_path, call("vision_models"), "done")
+    a.chat("/task 1 查看模型")
+    path = ProjectTask(a).path
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["phase"] = "plan"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert a.chat("/resume") == "done"
 
 
 def test_resume_requires_job_receipt_and_new_approval(tmp_path):

@@ -244,7 +244,6 @@ def build_app(
     provider: str = "deepseek",
     model: str | None = None,
     base_url: str | None = None,
-    phase: str = "execute",
     llm: Any = None,
     llm_factory: Callable[[str], Any] | None = None,
     agent_factory: Callable[[], Any] | None = None,
@@ -308,7 +307,6 @@ def build_app(
             base_url=llm_state["base_url"] or None,
             api_key=initial_key,
             llm=llm,
-            phase=phase,
         )
         agent = session.agent
 
@@ -400,7 +398,6 @@ def build_app(
             model=llm_state["model"] or None,
             base_url=llm_state["base_url"] or None,
             api_key=user_key,
-            phase=getattr(agent, "phase", phase),
             llm=user_llm,
             mcp_manager=agent.mcp,
             vision_runner=agent.vision,
@@ -527,24 +524,7 @@ def build_app(
             "current_project_id": getattr(ag, "current_project_id", None),
             "model": llm_model,
             "multimodal": bool(getattr(ag, "_model_supports_images", lambda _m: False)(llm_model)),
-            "phase": getattr(ag, "phase", "execute"),
             "models": ag.vision.models(),
-            "state": getattr(getattr(ag, "state_machine", None), "value", "idle"),
-        }
-
-    @app.get("/api/state")
-    def state_history(request: Request) -> dict[str, Any]:
-        uid = _uid(request)
-        ag = _agent_for(uid)
-        machine = getattr(ag, "state_machine", None)
-        current = getattr(machine, "value", "idle")
-        history = getattr(machine, "history", []) or []
-        return {
-            "current": current,
-            "history": [
-                {"from": f.value if hasattr(f, "value") else str(f), "to": t.value if hasattr(t, "value") else str(t), "reason": r}
-                for f, t, r in history
-            ],
         }
 
     # ---------- 项目 ----------
@@ -2167,23 +2147,6 @@ def build_app(
         payload = _settings_payload(ag)
         return {"ok": True, **payload}
 
-    @app.get("/api/phase")
-    def get_phase(request: Request) -> dict[str, Any]:
-        uid = _uid(request)
-        ag = _agent_for(uid)
-        return {"phase": getattr(ag, "phase", "execute")}
-
-    @app.post("/api/phase")
-    def set_phase(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        uid = _uid(request)
-        ag = _agent_for(uid)
-        phase = str(body.get("phase") or "").strip()
-        try:
-            value = ag.set_phase(phase)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"ok": True, "phase": value}
-
     @app.post("/api/history/clear")
     def clear_history(request: Request) -> dict[str, Any]:
         uid = _uid(request)
@@ -2349,7 +2312,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--provider", default="deepseek")
     parser.add_argument("--model", default=None)
     parser.add_argument("--base-url", default=None)
-    parser.add_argument("--phase", choices=["plan", "execute"], default="execute")
     parser.add_argument("--api-key-file", default="")
     args = parser.parse_args(argv)
     app = build_app(
@@ -2359,7 +2321,6 @@ def main(argv: list[str] | None = None) -> int:
         provider=args.provider,
         model=args.model,
         base_url=args.base_url,
-        phase=args.phase,
         auto_start_search=True,
     )
     uvicorn.run(app, host=args.host, port=args.port)

@@ -76,14 +76,14 @@ class ToolDiscovery:
             found = self._match(query, names, groups)
         if not found:
             return json.dumps({"matched": [], "groups": list(groups),
-                               "hint": "请省略 query 查看当前阶段目录，再按工具名或组名加载。"}, ensure_ascii=False)
+                               "hint": "请省略 query 查看当前工具目录，再按工具名或组名加载。"}, ensure_ascii=False)
         self.selected.update(found)
         return json.dumps({"next_request": sorted(found)}, ensure_ascii=False)
 
     def tool(self) -> Tool:
         return Tool(
             name="discover_tools",
-            description="按需加载当前阶段的工具。留空列目录，传工具名、组名或关键词加载，下一次模型请求生效。不会执行目标工具。",
+            description="按需加载当前可用工具。留空列目录，传工具名、组名或关键词加载，下一次模型请求生效。不会执行目标工具。",
             parameters={"query": {"type": "string", "optional": True,
                                   "description": "工具名、关键词或组名：" + ", ".join(self.groups)}},
             handler=self.discover, readonly=True, cost_hint=CostHint(CostTier.FREE),

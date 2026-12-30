@@ -1,7 +1,7 @@
 """声明式流程编排 — 主循环热插拔的「加载/卸载调度表」（信号驱动修订）。
 
 编排表 = step 序列；每个 step 声明激活期间要加载/卸载的组件：
-  - tools:       本 step 允许暴露的【已有】工具名白名单（None = 继承默认阶段暴露）
+  - tools:       本 step 允许暴露的【已有】工具名白名单（None = 继承默认注册工具集）
   - prompt:      本 step 激活期间注入 system 的指令段（经 pre-step hook）
   - complete_on: 完成信号——"text"(默认，模型纯文本即完成) | "tool"(任意工具返回)
                  | "tool:{name}"(指定工具返回即完成)。引擎只监听声明的信号，
@@ -24,7 +24,7 @@
 与动态工具注册方案（裁定不做全量系统）的本质区别：
   动态注册 = 模型运行时【动态生成/注册新工具】+ 风险槽位 + 任务生命周期清零；
   编排表 = 数据驱动的【已有工具】可见性白名单 + 信号驱动迁移，不涉及动态建工具，
-           风险面小得多，是 plan/execute 阶段白名单的"更细粒度 + 数据驱动"版本。
+           风险面小得多，是工具白名单的"更细粒度 + 数据驱动"版本。
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ class ChainError(ValueError):
 class ChainStep:
     id: str
     step: str  # 环节类型标签（自由字符串——引擎零领域语义，词汇表归应用层校验）
-    tools: list[str] | None = None  # 工具白名单；None = 继承默认阶段暴露
+    tools: list[str] | None = None  # 工具白名单；None = 继承默认注册工具集
     prompt: str | None = None
     next: str | None = None
     on_fail: str | None = None

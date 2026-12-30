@@ -95,7 +95,7 @@ class ProjectTask:
         if (not isinstance(data.get("rounds"), int) or data["rounds"] < 1
                 or not isinstance(data.get("history_size"), int) or not isinstance(data.get("start"), int)
                 or not 0 <= data["start"] < data["history_size"]
-                or not all(isinstance(data.get(key), str) for key in ("id", "phase", "revision", "history_hash"))
+                or not all(isinstance(data.get(key), str) for key in ("id", "revision", "history_hash"))
                 or not all(isinstance(data.get(key), list) and all(isinstance(v, str) for v in data[key])
                            for key in ("jobs", "effects"))):
             raise ValueError("Invalid task checkpoint")
@@ -189,8 +189,8 @@ class ProjectTask:
             return "当前项目没有可恢复的任务。"
         if d.get("pending") or d.get("intent"):
             return "上次动作没有完整回执，禁止重放。请先核实现场和执行记录，再取消旧任务并重新规划。"
-        if d["phase"] != self.agent.phase or not self.agent._tools_enabled:
-            return "当前阶段或工具权限与检查点不一致，未恢复。"
+        if not self.agent._tools_enabled:
+            return "当前工具不可用，未恢复。"
         if self._revision() != d["revision"]:
             return "项目需求或方案版本已变化，未恢复。请核对后重新规划。"
         size = d["history_size"]
@@ -229,7 +229,7 @@ class ProjectTask:
             return "当前项目有未完成的任务，请先 /resume 或 /cancel-task。"
         if not self.resuming:
             self.data = {"schema": 1, "id": "task_" + uuid.uuid4().hex[:12], "owner": self.uid,
-                         "project_id": self.pid, "phase": self.agent.phase, "rounds": 0,
+                         "project_id": self.pid, "rounds": 0,
                          "effects": [], "jobs": [], "start": len(self.agent.messages)}
         self.data.update(state="running", limit=self.limit)
         return None

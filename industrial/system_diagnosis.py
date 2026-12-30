@@ -34,7 +34,7 @@ def _search(agent) -> dict:
     return {
         "configured": True, "enabled": server.enabled, "local": local,
         "allowed": server.allow is None or "web_search" in server.allow,
-        "registered": name in agent.tool_map, "tool": name, "phase": agent.phase,
+        "registered": name in agent.tool_map, "tool": name,
         "cached_health": agent.mcp.cached_health(server.id) if server.enabled else "disabled",
     }
 
@@ -71,7 +71,7 @@ def _search_findings(route, service, add):
     if not route["allowed"]:
         add("restricted", "web_search", "配置未允许 web_search", "请管理员核对工具白名单")
     elif not route["registered"]:
-        add("unregistered", "web_search", "当前阶段未注册搜索工具", "检查当前阶段、MCP 工具发现和注册刷新情况")
+        add("unregistered", "web_search", "当前未注册搜索工具", "检查工具权限、MCP 工具发现和注册刷新情况")
     if not route["local"] or not service:
         return
     state = service.get("supervisor_state")

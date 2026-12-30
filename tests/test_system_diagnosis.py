@@ -16,9 +16,9 @@ def diagnose(agent, target="all", **kwargs):
     return json.loads(agent.tool_map["system_diagnose"].handler({"target": target, **kwargs}))
 
 
-def test_plan_chat_missing_route(tmp_path):
+def test_chat_missing_route(tmp_path):
     llm = FakeLLM([{"tool_calls": [{"name": "system_diagnose", "args": {"target": "search"}}]}, "done"])
-    agent = IndustrialAgent(llm=llm, data_dir=tmp_path, phase="plan")
+    agent = IndustrialAgent(llm=llm, data_dir=tmp_path)
     tool = agent.tool_map["system_diagnose"]
     assert tool.readonly and not tool.requires_confirmation()
     agent.chat("为什么不能搜索？")

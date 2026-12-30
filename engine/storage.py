@@ -51,7 +51,7 @@ class SessionBackend(ABC):
     """
 
     @abstractmethod
-    def save(self, messages: list[dict[str, Any]], profile: str, phase: str, title: str,
+    def save(self, messages: list[dict[str, Any]], profile: str, title: str,
              compaction: dict[str, Any] | None = None) -> str: ...
 
     @abstractmethod
@@ -67,7 +67,7 @@ class SessionBackend(ABC):
     def load_autosave(self, profile: str) -> dict[str, Any] | None: ...
 
     @abstractmethod
-    def save_autosave(self, messages: list[dict[str, Any]], profile: str, phase: str, title: str,
+    def save_autosave(self, messages: list[dict[str, Any]], profile: str, title: str,
                       compaction: dict[str, Any] | None = None,
                       mode: str = "default") -> str: ...
 

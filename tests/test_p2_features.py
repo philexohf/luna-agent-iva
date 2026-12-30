@@ -1,4 +1,4 @@
-"""P2：plan 只读阶段、候选方案对比、效果反馈/基线对比/回归集、诊断证据包。"""
+"""P2：候选方案对比、效果反馈/基线对比/回归集、诊断证据包。"""
 
 from __future__ import annotations
 
@@ -29,25 +29,24 @@ def _make_agent(tmp_path, script=None, **kwargs):
     return agent, p
 
 
-def test_plan_phase_readonly_blocks_writes_and_allows_proposals(tmp_path):
-    agent, p = _make_agent(tmp_path)
-    assert "vision_run" in {t.name for t in agent.tools}
-    agent.set_phase("plan")
+def test_writes_require_approval_and_readonly_tools_available(tmp_path):
+    agent, _ = _make_agent(tmp_path)
     names = {t.name for t in agent.tools}
-    assert "vision_run" not in names and "solution_apply" not in names and "solution_export" not in names
+    assert "vision_run" in names and "solution_apply" in names and "solution_export" in names
     assert {"read", "solution_create", "solution_compare", "ask_user", "requirements_assess", "feedback_list"} <= names
-    out = agent._execute_tool("vision_run", {"model_id": "builtin-anomaly-v1", "images": ["x.png"]})
-    assert out.startswith("安全拒绝") and "plan" in out
-    agent.set_phase("execute")
-    assert "vision_run" in {t.name for t in agent.tools}
-    assert agent.phase == "execute"
+
+    denied = IndustrialAgent(llm=FakeLLM([]), data_dir=tmp_path / "denied", confirm=lambda *_: False)
+    project = denied.projects.create("P")
+    denied.set_current_project(project.id)
+    out = denied._execute_tool("project_update", {"patch": {"workpiece": "x"}})
+    assert out.startswith("安全拒绝")
+    assert not denied.projects.get(project.id).spec.get("workpiece")
 
     app = build_app(data_dir=tmp_path / "srv", llm=FakeLLM([]))
     client = TestClient(app)
-    assert client.get("/api/phase").json()["phase"] == "execute"
-    assert client.post("/api/phase", json={"phase": "plan"}).json()["phase"] == "plan"
-    assert client.get("/api/info").json()["phase"] == "plan"
-    assert client.post("/api/phase", json={"phase": "bad"}).status_code == 400
+    assert client.get("/api/phase").status_code == 404
+    assert client.post("/api/phase", json={"phase": "plan"}).status_code in (404, 405)
+    assert "phase" not in client.get("/api/info").json()
 
 
 def test_solution_compare_tool_and_api(tmp_path):

@@ -68,18 +68,12 @@ def test_prompt_fallback_keeps_safety_and_evidence(tmp_path, monkeypatch):
     agent, _ = _make_agent(tmp_path, [])
     assert "RunRecord" in agent.system_prompt
     assert "不得绕过拒绝" in agent.system_prompt
-    assert "当前阶段：execute" in agent.system_prompt
+    assert "当前阶段" not in agent.system_prompt
 
 
-def test_prompt_tracks_phase_and_registered_tools(tmp_path):
+def test_prompt_has_no_mode_switch_and_lists_registered_tools(tmp_path):
     agent, _ = _make_agent(tmp_path, [])
-    agent.set_phase("plan")
-    assert "当前阶段：plan" in agent.system_prompt
-    assert "当前阶段：execute" not in agent.system_prompt
-    assert "vision_run" not in {tool.name for tool in agent.tools}
-    agent.set_phase("execute")
-    assert "当前阶段：execute" in agent.system_prompt
-    assert "当前阶段：plan" not in agent.system_prompt
+    assert "当前阶段" not in agent.system_prompt
     assert "vision_run" in {tool.name for tool in agent.tools}
 
 

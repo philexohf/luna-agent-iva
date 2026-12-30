@@ -37,8 +37,6 @@ interface ChatPanelProps {
   projectId?: string | null
   model?: string
   multimodal?: boolean
-  phase?: string
-  onPhaseChange?: (phase: 'plan' | 'execute') => void
   onModelChanged?: () => void
   onOpenSettings?: () => void
   onOpenSessions?: () => void
@@ -55,8 +53,6 @@ export function ChatPanel({
   projectId,
   model,
   multimodal,
-  phase,
-  onPhaseChange,
   onModelChanged,
   onOpenSettings,
   onOpenSessions,
@@ -546,15 +542,6 @@ export function ChatPanel({
                 onText={(t) => setText((v) => (v ? v + t : t))}
                 disabled={busy}
               />
-              <select
-                className="composer-select phase-select"
-                value={phase === 'plan' ? 'plan' : 'execute'}
-                onChange={(e) => onPhaseChange?.(e.target.value as 'plan' | 'execute')}
-                title="规划 / 执行模式"
-              >
-                <option value="execute">执行</option>
-                <option value="plan">规划</option>
-              </select>
               <div className="model-picker">
                 <button
                   type="button"

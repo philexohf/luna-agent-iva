@@ -182,7 +182,7 @@ class Tool:
     description: str
     parameters: dict[str, Any]
     handler: Callable[[dict[str, Any]], str]
-    # 只读工具：不修改磁盘/系统状态。规划阶段只暴露只读工具。
+    # 只读工具：不修改磁盘/系统状态。
     readonly: bool = False
     # 可用性门控：返回 False 时工具从 LLM schema 隐藏
     # （零 schema 占用）；None = 恒可用。判定结果经 AvailabilityCache TTL 缓存 + last-good 宽限。
@@ -787,7 +787,7 @@ def make_engine_tools(
         Tool(
             name="run",
             description="执行命令。只读白名单命令（git log/status/diff、findstr 等）直接执行；"
-            "其余命令（如 python -c、del、move 等）在执行阶段会弹出审批窗口，用户批准后才真正执行，"
+            "其余命令（如 python -c、del、move 等）会弹出审批窗口，用户批准后才真正执行，"
             "危险片段（rm -rf、管道、重定向等）会被系统直接拦截。",
             parameters={
                 "command": {"type": "string", "description": "要执行的命令"},
@@ -811,7 +811,7 @@ def make_engine_tools(
         ),
         Tool(
             name="write",
-            description="创建新文件（自动创建父目录）。仅执行阶段可用。文件已存在时拒绝（改用 edit）。"
+            description="创建新文件（自动创建父目录）。文件已存在时拒绝（改用 edit）。"
             "可创建类型: .py/.yaml/.yml/.md/.txt/.json（无扩展名文件禁止创建）。",
             parameters={
                 "path": {"type": "string", "description": "相对于项目根的文件路径"},

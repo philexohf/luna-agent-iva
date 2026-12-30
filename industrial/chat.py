@@ -121,7 +121,6 @@ def build_session(
     diagnostics_service=None,
     deployment_service=None,
     ask_callback=None,
-    phase: str = "execute",
     log_enabled: bool = False,
 ) -> ChatSession:
     llm_client = llm or make_llm(
@@ -147,7 +146,6 @@ def build_session(
         diagnostics_service=diagnostics_service,
         deployment_service=deployment_service,
         ask_callback=ask_callback,
-        phase=phase,
         log_enabled=log_enabled,
         tools_enabled=not getattr(llm_client, "text_only", False),
     )

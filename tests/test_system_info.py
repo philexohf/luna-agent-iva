@@ -13,21 +13,19 @@ def status(agent, **args):
     return json.loads(agent.tool_map["system_status"].handler(args))
 
 
-def test_overview_and_phase_via_tool_loop(tmp_path):
+def test_overview_via_tool_loop(tmp_path):
     llm = FakeLLM([
         {"tool_calls": [{"name": "system_overview", "args": {}}]},
         {"tool_calls": [{"name": "system_status", "args": {"section": "tools"}}]},
         "done",
     ])
-    agent = IndustrialAgent(llm=llm, data_dir=tmp_path, phase="plan")
+    agent = IndustrialAgent(llm=llm, data_dir=tmp_path)
     assert "VisionRunner 使用模型注册表" not in agent.system_prompt
     for name in ("system_overview", "system_status"):
         assert agent.tool_map[name].readonly and not agent.tool_map[name].requires_confirmation()
     agent.chat("画出露娜架构，列出当前工具")
     results = [m["content"] for m in agent.messages if m["role"] == "tool"]
     assert "AgentCore" in results[0] and "VisionRunner" in results[0]
-    assert "vision_run" not in json.loads(results[1])["tools"]["registered"]
-    agent.set_phase("execute")
     assert "vision_run" in status(agent, section="tools")["tools"]["registered"]
 
 

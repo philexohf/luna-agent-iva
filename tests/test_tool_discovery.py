@@ -66,9 +66,9 @@ def test_discovery_is_lazy_and_batch_scope_is_frozen(tmp_path):
     assert "vision_models" not in names(agent.llm.calls[-1])
 
 
-def test_plan_discovery_cannot_expand_permissions(tmp_path):
+def test_discovery_cannot_expand_denied_tools(tmp_path):
     agent = make_agent(tmp_path, {"tool_calls": [call("discover_tools", query="vision_run")]},
-                       {"tool_calls": [call("vision_run")]}, "end", phase="plan")
+                       {"tool_calls": [call("vision_run")]}, "end", denied_tools={"vision_run"})
     agent.chat("需要别的功能")
     assert all("vision_run" not in names(r) for r in agent.llm.calls)
     assert not json.loads(tool_results(agent)[0])["matched"]

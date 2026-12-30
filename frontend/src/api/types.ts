@@ -471,7 +471,5 @@ export interface InfoResponse {
   current_project_id: string | null
   model?: string
   multimodal?: boolean
-  phase?: string
   models: Array<{ id: string; name: string; framework: string; available: boolean; model_hash: string }>
-  state: string
 }

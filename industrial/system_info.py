@@ -37,7 +37,7 @@ def industrial_system_tools(agent: IndustrialAgent, overview: Callable[[], str])
 
     def tools():
         # Use the active dispatch table. Rebuilding tools can initiate MCP discovery.
-        return {"phase": agent.phase, "registered": sorted(agent.tool_map),
+        return {"registered": sorted(agent.tool_map),
                 "advertised": sorted(agent._advertised) if agent._advertised is not None else None,
                 "conditional": sorted(t.name for t in agent.tool_map.values() if t.check_fn)}
 
@@ -58,9 +58,9 @@ def industrial_system_tools(agent: IndustrialAgent, overview: Callable[[], str])
     def project():
         pid = agent.current_project_id
         if not pid:
-            return {"open": False, "phase": agent.phase}
+            return {"open": False}
         current = agent.projects.get(pid, owner=agent.user_id)
-        return {"open": True, "id": current.id, "status": current.status, "phase": agent.phase}
+        return {"open": True, "id": current.id, "status": current.status}
 
     def tasks():
         pid = agent.current_project_id

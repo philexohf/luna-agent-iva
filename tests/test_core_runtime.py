@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from _fakes import FakeLLM
+from luna_industrial.engine.orchestration import parse_chain
 from luna_industrial.engine.tools import is_failed_result
 from luna_industrial.industrial.agent import IndustrialAgent
 
@@ -76,17 +77,14 @@ def test_unverified_trial_goes_to_text_only_handoff(tmp_path, receipt):
     assert a.llm.calls[1]["tools"] is None
 
 
-def test_phase_and_empty_scope_cannot_reenable_tools(tmp_path):
-    a = agent_for(tmp_path, phase="plan")
-    a.set_chain_yaml(CHAIN)
-    for _ in range(2):
-        a._chain.advance()
-    assert "vision_run" not in {t.name for t in a.tools}
-    assert is_failed_result(a._execute_tool("vision_run", {}))
-    a.set_phase("execute")
-    assert "vision_run" in {t.name for t in a.tools}
-    a._chain.failover()
+def test_empty_scope_cannot_reenable_tools(tmp_path):
+    a = agent_for(tmp_path)
+    a.set_chain(parse_chain({
+        "id": "empty", "name": "empty", "entry": "s1",
+        "steps": [{"id": "s1", "step": "empty", "tools": [], "exit": True}],
+    }))
     assert a.tools == []
+    assert is_failed_result(a._execute_tool("vision_run", {}))
     assert is_failed_result(a._execute_tool("project_update", {"patch": {"workpiece": "blocked"}}))
     a.clear_chain()
     a._tools_enabled = False

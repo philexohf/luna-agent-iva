@@ -12,13 +12,13 @@
 领域装配由子类（应用层）完成，经接缝注入：
   - tools 属性（抽象）、system_prompt 属性
   - _persist_turn / _on_turn_start / _on_turn_end / _on_context_reset / _on_chain_end
-  - _on_confirm_enter / _on_confirm_exit / _trace_event / _phase_denied_message
+  - _on_confirm_enter / _on_confirm_exit / _trace_event / _tool_unavailable_message
 
 ── 接缝契约（Assembly Contract）──
 引擎的稳定接口 = 公开方法 + 下列三类接缝，其余均为内部实现。
   1. 模板方法钩子（一级接缝，子类覆写，默认 no-op）：
      _persist_turn / _on_turn_start / _on_turn_end / _on_context_reset / _on_chain_end /
-     _on_confirm_enter / _on_confirm_exit / _trace_event / _phase_denied_message
+     _on_confirm_enter / _on_confirm_exit / _trace_event / _tool_unavailable_message
   2. 装配层特权（二级接缝，by design 只给装配层）：
      - install_builtin_hook(when, name, fn)：注册框架保留 hook
        （reflect/rollback/audit，_PROTECTED_HOOK_NAMES）——add_step_hook 对这些名字拒绝，
@@ -285,7 +285,7 @@ class AgentCore:
 
     def refresh_tools(self) -> None:
         """刷新 tools 与 tool_map 的一致性（应用层工具集变化后调用）。"""
-        tools = list(self._phase_tools())
+        tools = list(self._registered_tools())
         self._all_tools = tools
         self.tool_map = {t.name: t for t in tools}
 
@@ -308,14 +308,14 @@ class AgentCore:
 
     # ---------- 接缝钩子（子类覆写；默认 no-op）----------
 
-    def _phase_tools(self) -> list:
-        """装配层返回当前阶段已注册的工具，不能缓存单个流程步骤的过滤结果。"""
+    def _registered_tools(self) -> list:
+        """装配层返回已注册的工具，不能缓存单个流程步骤的过滤结果。"""
         return self._all_tools
 
     @property
     def tools(self) -> list:
         """模型声明和实际分派共享同一工具视图。空白名单明确禁止全部工具。"""
-        registered = self._phase_tools()
+        registered = self._registered_tools()
         if not self._tools_enabled:
             return []
         scope = self._chain.current_tools() if self._chain is not None else None
@@ -394,8 +394,8 @@ class AgentCore:
     def _record_receipt(self, name, arguments, status, result):
         """Record the business outcome, not just the handler return value."""
 
-    def _phase_denied_message(self, name: str) -> str:
-        """非流程场景下工具被拒的文案（装配层可覆盖为带模式的版本）。"""
+    def _tool_unavailable_message(self, name: str) -> str:
+        """非流程场景下工具被拒的文案（装配层可覆盖为领域化版本）。"""
         return f"工具 {name} 当前不可用。请改用当前可用的工具。"
 
     def _tool_surface(self, name: str) -> str:
@@ -1026,7 +1026,7 @@ class AgentCore:
                     f"或「退出链路」结束链路回到自由模式（对话保留）。"
                 )
             self.logger.warning("工具 %s 不在当前暴露集内，已拒绝", name)
-            return self._phase_denied_message(name)
+            return self._tool_unavailable_message(name)
         self._trace_event(
             "tool_call",
             f"{name} {json.dumps(arguments, ensure_ascii=False)[:120]}",

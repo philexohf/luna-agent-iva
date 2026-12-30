@@ -249,11 +249,8 @@ export const endpoints = {
       has_api_key: boolean
       multimodal: boolean
     }>('/api/settings', payload),
-  state: () =>
-    api<{ current: string; history: Array<{ from: string; to: string; reason: string }> }>('/api/state'),
   history: () => api<{ messages: Array<Record<string, unknown>>; current_project_id: string | null }>('/api/history'),
   clearHistory: () => apiPost<{ ok: boolean }>('/api/history/clear'),
-  setPhase: (phase: 'plan' | 'execute') => apiPost<{ ok: boolean; phase: string }>('/api/phase', { phase }),
 
   feedback: (pid: string, status = '') =>
     api<{ project_id: string; feedback: FeedbackRecord[] }>(

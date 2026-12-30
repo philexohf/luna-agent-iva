@@ -46,7 +46,6 @@ CREATE TABLE IF NOT EXISTS sessions (
     user_id TEXT NOT NULL DEFAULT 'default',
     profile TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '',
-    phase TEXT NOT NULL DEFAULT 'plan',
     messages TEXT NOT NULL DEFAULT '[]',
     compaction TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -58,7 +57,6 @@ CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created_at);
 CREATE TABLE IF NOT EXISTS session_autosave (
     profile TEXT NOT NULL,
     user_id TEXT NOT NULL DEFAULT 'default',
-    phase TEXT NOT NULL DEFAULT 'plan',
     mode TEXT NOT NULL DEFAULT 'default',
     title TEXT NOT NULL DEFAULT '',
     messages TEXT NOT NULL DEFAULT '[]',

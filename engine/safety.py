@@ -6,7 +6,7 @@ run 工具只允许白名单内的只读命令，避免智能体误写项目文�
 命令分类验证：
 - 字符串黑名单 → token 级危险模式（shlex 分词后连续子序列匹配）：
   误伤消除——`format` 不再拦 `git format-patch`；`echo "a>b"` 不再被 `>` 误伤。
-- git 命令族：只读子命令表 allow / 写子命令 ask（execute 阶段可审批）。
+- git 命令族：只读子命令表 allow / 写子命令 ask（可审批后执行）。
 - 写类命令表（del/move/copy/powershell 等）一律 ask。
 """
 
@@ -105,7 +105,7 @@ GIT_READONLY_SUBCOMMANDS = {
 # git 写类子命令（不在只读表内即视为写类 → ask 可审批）。
 # 特判：branch/tag 按后续 flag 区分读写；stash 仅 list/show 只读（裸 stash=push 是写）。
 
-# 写类命令表：判 ask（execute 阶段可审批）。危险命令已被 DENY_FRAGMENTS 拦截。
+# 写类命令表：判 ask（可审批后执行）。危险命令已被 DENY_FRAGMENTS 拦截。
 WRITE_COMMANDS = {
     "del", "erase", "rmdir", "rd", "mkdir", "md", "move", "ren", "rename",
     "copy", "xcopy", "robocopy", "replace", "attrib", "icacls", "takeown",
@@ -313,7 +313,7 @@ class SafetyPolicy:
     def _ask_reason(self, cmd: str) -> str:
         return (
             f"命令不在白名单中（只读前缀: {self.readonly_prefixes[0]}…；"
-            f"精确命令: {' / '.join(sorted(self.allowed_exact)) or '无'}）——可在执行阶段弹窗审批放行"
+            f"精确命令: {' / '.join(sorted(self.allowed_exact)) or '无'}）——可在弹窗审批中放行"
         )
 
 

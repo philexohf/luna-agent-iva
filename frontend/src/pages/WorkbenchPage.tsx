@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button, Input, Modal, Tabs, message } from 'antd'
-import { ApartmentOutlined } from '@ant-design/icons'
 import { endpoints } from '../api/endpoints'
-import { stateColor } from '../lib/agentState'
 import { ApiError, getToken, setToken } from '../api/client'
 import type { InfoResponse, Project, Solution } from '../api/types'
 import { useChatStore, type ChatDraftHandle } from '../store/chat'
@@ -47,7 +45,6 @@ export function WorkbenchPage() {
   const [skillsOpen, setSkillsOpen] = useState(false)
   const [mcpOpen, setMcpOpen] = useState(false)
   const [rightOpen, setRightOpen] = useState(true)
-  const [agentState, setAgentState] = useState('idle')
   const refreshSeq = useRef(0)
   const projectLoadSeq = useRef(0)
   const loadedPidRef = useRef<string | null>(null)
@@ -104,7 +101,6 @@ export function WorkbenchPage() {
         setSessionsOpen(false)
       }
       setInfo(infoData)
-      setAgentState(infoData.state || 'idle')
       setProjects(projData.projects)
       setCurrentProjectId(pid)
       await loadProjectScoped(pid)
@@ -113,30 +109,6 @@ export function WorkbenchPage() {
       if (seq === refreshSeq.current) handleErr(e)
     }
   }, [handleErr, loadProjectScoped])
-
-  useEffect(() => {
-    let active = true
-    const pollState = async () => {
-      if (document.hidden) return
-      try {
-        const data = await endpoints.state()
-        if (active) setAgentState(data.current || 'idle')
-      } catch {
-        /* 状态轮询失败不打断界面 */
-      }
-    }
-    void pollState()
-    const timer = window.setInterval(() => void pollState(), 3000)
-    const onVisibility = () => {
-      if (!document.hidden) void pollState()
-    }
-    document.addEventListener('visibilitychange', onVisibility)
-    return () => {
-      active = false
-      window.clearInterval(timer)
-      document.removeEventListener('visibilitychange', onVisibility)
-    }
-  }, [])
 
   useEffect(() => {
     void refreshAll()
@@ -210,18 +182,6 @@ export function WorkbenchPage() {
     }
   }
 
-  const switchPhase = async (next?: 'plan' | 'execute') => {
-    if (!info) return
-    const target = next || (info.phase === 'plan' ? 'execute' : 'plan')
-    try {
-      await endpoints.setPhase(target)
-      message.success(target === 'plan' ? '已切换到规划阶段' : '已切换到执行阶段')
-      await refreshAll()
-    } catch (e) {
-      message.error((e as Error).message || '切换阶段失败')
-    }
-  }
-
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -266,14 +226,6 @@ export function WorkbenchPage() {
             <button type="button" className="ghost-btn" onClick={() => setKnowledgeOpen(true)}>知识库</button>
             <button type="button" className="ghost-btn" onClick={() => setSkillsOpen(true)}>技能</button>
             <button type="button" className="ghost-btn" onClick={() => setMcpOpen(true)}>MCP</button>
-            <span
-              className="state-symbol"
-              style={{ color: stateColor(agentState) }}
-              title={`任务状态机：${agentState}`}
-              aria-label={`任务状态机：${agentState}`}
-            >
-              <ApartmentOutlined />
-            </span>
             <button
               type="button"
               className="ghost-btn"
@@ -301,8 +253,6 @@ export function WorkbenchPage() {
             projectId={currentProjectId}
             model={info?.model}
             multimodal={info?.multimodal}
-            phase={info?.phase}
-            onPhaseChange={(p) => void switchPhase(p)}
             onModelChanged={() => void refreshAll()}
             onOpenSettings={() => setSettingsOpen(true)}
             onOpenSessions={currentProjectId ? () => setSessionsOpen(true) : undefined}
