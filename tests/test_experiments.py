@@ -829,3 +829,50 @@ def test_controlled_review_partial_failure(setup, monkeypatch, failure):
         assert "补做数据分析" in result["decision"]
     else:
         assert result["roles"][0]["status"] == "oversized"
+
+
+@pytest.mark.parametrize("change", ["lighting", "disabled", "source", "valid"])
+def test_experience_revalidated_at_adoption(setup, change):
+    ag, _, sol, ws = setup
+    service = _compare_versions(ag, sol)
+    note = service.review(sol.id)["experience_preview"]
+    service.save_experience(sol.id, note["id"])
+    target = ag.solutions.create(sol.project_id, "target", {"model": {"id": "builtin-anomaly-v1"}})
+    report = service.review(target.id)
+    job = service.submit(ag.jobs, target.id, experience_id=note["id"], expected_context=report["context_id"])
+    eid = ag.jobs.wait(job.id, timeout=10).result["experiment_id"]
+    assert service.get(target.id, eid)["experience_policy"] == "verified-v1"
+    if change == "valid":
+        assert service.adopt(target.id, eid).version == 2
+        return
+    if change == "source":
+        path = ag.solutions.solution_dir(sol.id) / "versions" / "v1.json"
+        data = json.loads(path.read_text(encoding="utf8"))
+        data["spec"]["params"] = {"dark_threshold": 111}
+        path.write_text(json.dumps(data), encoding="utf8")
+    else:
+        patch = {"experience_policy": "off"} if change == "disabled" else {"lighting": "changed"}
+        ag.projects.update_spec(sol.project_id, patch)
+    with pytest.raises(ValueError, match="经验已失效"):
+        service.adopt(target.id, eid)
+    assert ag.solutions.get(target.id).version == 1
+
+
+def test_experience_rechecked_after_queue(setup, monkeypatch):
+    ag, _, sol, _ = setup
+    service = _compare_versions(ag, sol)
+    note = service.review(sol.id)["experience_preview"]
+    service.save_experience(sol.id, note["id"])
+    target = ag.solutions.create(sol.project_id, "target", {"model": {"id": "builtin-anomaly-v1"}})
+    report = service.review(target.id)
+    submit = ag.jobs.submit
+
+    def delayed(fn, **kwargs):
+        ag.projects.update_spec(sol.project_id, {"experience_policy": "unknown"})
+        return submit(fn, **kwargs)
+
+    monkeypatch.setattr(ag.jobs, "submit", delayed)
+    job = service.submit(ag.jobs, target.id, experience_id=note["id"], expected_context=report["context_id"])
+    assert ag.jobs.wait(job.id, timeout=10).status == "failed"
+    assert not ag.runs.by_solution(sol.project_id, target.id)
+    assert service.review(target.id)["experience_policy"] == "off"

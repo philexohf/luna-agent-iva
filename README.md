@@ -413,6 +413,8 @@ Web 聊天区在代码块闭合后由浏览器本地排版。点击图表可放�
 
 面板显示已分派的本地和主模型请求数，以及本次授权上限。手动单轮最多 4 次本地请求，两轮最多 8 次。分派次数包含超时和失败的请求，不能直接换算为费用。评审角色没有工具调用权限，修改方案、采集和 PLC 操作仍须单独执行和审批。
 
+项目需求中的 `experience_policy` 单独控制历史参数复验。默认 `verified-v1` 允许提出复验建议，`off` 或未知版本仅保留历史复盘和风险提示。复验前后及采用时核对原方案版本、工况、运行与评估快照。需要同时具有 OK 和 NG 的去重回归集。只有减少错误且没有新增误判样本时才推荐采用，写入方案仍需确认。停用复验不会撤销已有版本，需要恢复参数时使用方案回滚并重新验证。
+
 在项目需求 JSON 中可以设置以下两个字段。它们只影响联合评审的自动推荐，普通聊天、手动本地评审、图片上传及搜索仍按各自配置执行。
 
 | 项目字段 | 默认值 | 含义 |
@@ -570,7 +572,11 @@ python cli.py chat --data-dir data --project-id PROJECT_ID --message "评估需�
 ```bash
 python -m benchmarks
 python -m benchmarks --case shift --output outputs/shift.json
+python -m benchmarks --output outputs/fixed.json
+python -m benchmarks --adaptive-budget 4 --compare outputs/fixed.json --output outputs/adaptive.json
 ```
+
+评测报告分别记录独立测试集误检、漏检、流程耗时和图片推理次数。跨策略对比要求场景、数据指纹、模型权重和基线参数一致。任一场景新增误检、漏检或调参门禁从通过变为未通过时，对比命令返回 1。采用过候选的场景还会在临时项目回退到初始参数并复测。
 
 重点看 `shift`。调参后，回归集上的误检降至零，独立测试集却从一次误检变成一次漏检。两版准确率相同，报告仍会标出漏检增加。`gate` 仅表示调参集的门禁结果。详见[场景、指标与外部数据格式](benchmarks/README.md)。
 

@@ -6,6 +6,14 @@ from .samples import publish_once
 from .util import canonical_json, read_json, safe_segment, stable_hash
 
 
+POLICY = "verified-v1"
+
+
+def policy(spec):
+    # Unknown versions can be viewed, never used for a new trial.
+    return POLICY if spec.get("experience_policy", POLICY) == POLICY else "off"
+
+
 def _root(service, pid):
     return service.projects.workspace(pid, owner=service.uid).parent / "experiences"
 
@@ -71,6 +79,11 @@ def _check_evidence(service, record):
     for role in ("before", "after"):
         ref = record[role]
         run = service.vision.get_run(ref["run_id"], user_id=service.uid)
+        version = service.solutions.get_version(record["solution_id"], ref["version"], user_id=service.uid)
+        if (version.solution_id != record["solution_id"] or version.version != ref["version"]
+                or version.spec_hash != stable_hash(version.spec) or run.spec_hash != version.spec_hash
+                or run.status != "succeeded"):
+            raise ValueError("历史方案版本或运行证据已变化")
         expected = dict(record["base_params"])
         if role == "after":
             expected.update(record["changes"])
@@ -88,7 +101,7 @@ def _check_evidence(service, record):
             raise ValueError("历史评估已变化")
 
 
-def _replay_result(service, trial, item):
+def replay_result(service, trial, item):
     """Rebuild both scores from the frozen snapshots before counting a replay."""
     context = trial["context"]
     rows = sorted(trial["rows"], key=lambda row: row["index"])
@@ -102,7 +115,7 @@ def _replay_result(service, trial, item):
             expected.update(item["changes"])
         elif run.solution_id != context["solution_id"] or run.solution_version != context["version"]:
             raise ValueError("复验基线与方案不一致")
-        if (run.scope_hash != item["scope"] or run.params != expected or
+        if (run.status != "succeeded" or run.scope_hash != item["scope"] or run.params != expected or
                 run.project_id != item["project_id"] or run.model_id != item["model_id"] or
                 run.model_hash != item["model_hash"]):
             raise ValueError("复验条件不一致")
@@ -137,10 +150,19 @@ def _replays(service, sid, records):
             truth = trial["context"]["truth_hash"]
             seen = results.setdefault(key, {})
             if truth not in seen:
-                seen[truth] = _replay_result(service, trial, records[key])
+                seen[truth] = replay_result(service, trial, records[key])
         except (KeyError, ValueError, TypeError, OSError, AttributeError):
             skipped += 1
     return results, skipped
+
+
+def require_source(service, context, params, key):
+    project = service.projects.get(context["project_id"], owner=service.uid)
+    history, _ = recall(service, context, project.spec, params, requested=key)
+    match = next((r for r in history if r["id"] == key and not r["reason"]), None)
+    if not match:
+        raise ValueError("经验已失效或条件不匹配，请刷新预检")
+    return match
 
 
 def _errors(metrics):
@@ -194,6 +216,8 @@ def recall(service, context, spec, params, *, current=None, limit=5, requested=N
                 reason = "历史样本类别不全或存在重复"
             elif params != item["base_params"]:
                 reason = "当前参数与历史基线不同"
+            elif policy(spec) == "off":
+                reason = "项目已停用经验复验或策略版本不受支持"
             caution = (item["scope"] == scope and item["model_id"] == context["model_id"]
                        and item["model_hash"] == context["model_hash"] and params == item["base_params"]
                        and (item["outcome"] != "improved" or item["introduced"] > 0))

@@ -13,6 +13,20 @@ python -m benchmarks --manifest datasets/inspection/samples.json --output output
 
 每个场景创建独立临时项目，退出时清理。程序调用内置 `builtin-anomaly-v1`、四角色规则评审和参数实验服务，不启动服务器，不使用大模型。所有方案变更只发生在临时项目中。
 
+## 比较策略与验证回退
+
+```bash
+python -m benchmarks --output outputs/fixed.json
+python -m benchmarks --adaptive-budget 4 --compare outputs/fixed.json --output outputs/adaptive.json
+```
+
+比较使用 schema 7 报告。每个场景匹配数据指纹、模型哈希和初始参数，允许改变搜索策略和预算。任一场景的独立测试集误检或漏检增加、调参门禁由通过变为未通过，进程返回 1。对比不兼容或参数错误返回 2。指定 `--output` 时先保存可比较的结果再返回退化状态。跨策略没有退化也可能存在共同的缺陷，请同时检查每个场景的 `test.regressed`。
+
+- `policy` 记录搜索方式、候选预算与经验策略版本。固定搜索使用 `fixed-v1`，指定候选预算时使用 `adaptive-v1`。删除预算参数即可重新运行固定策略。对比不会切换在线策略。
+- `elapsed_ms` 按场景记录一次完整工作流的墙钟毫秒数，含试跑、规则评审、经验复验、独立测试和批次分析，不含项目初始化、样本准备及回退检查。可加 `--max-slowdown-pct 20` 限制各场景耗时增幅。请在相同环境多次复测后判断性能。
+- `cost.images` 累加每次视觉运行处理的图片数，重复推理重复计数。`cost.runs` 是运行次数，`cost.model_requests` 是语言模型请求数，本基准为零。可加 `--max-extra-images 0` 禁止任何场景增加图片推理次数。两个性能阈值默认只报告，显式设置才影响退出码。这些计数不表示费用。
+- `rollback` 记录临时项目回退检查。已采用候选时，用初始版本创建新版本，在调参集重新运行并核对参数与误检、漏检计数。未更改参数时为 `null`。回退验证不计入耗时和推理工作量。
+
 ## 如何读结果
 
 - **tune FP/FN** 是调参集的误检数和漏检数，箭头左侧为默认参数，右侧为最终参数。诊断模块从调参集生成候选，实验服务选择两类错误均未增加且至少一项减少的候选。没有合适候选时保留默认参数。

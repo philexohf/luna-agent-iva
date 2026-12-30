@@ -92,6 +92,7 @@ class Experiments:
         missing = assess_requirements(project.spec)["missing_required"]
         steps, warnings = [], []
         report = dict(version=sol.version, ready=False, missing=missing, warnings=warnings,
+                      experience_policy=experience.policy(project.spec),
                       steps=steps, errors=[], gate=None, context_id=None)
         if missing:
             warnings.append("需求尚未补齐，实验结果不能作为验收结论")
@@ -116,6 +117,10 @@ class Experiments:
 
         def recall(current=None):
             report["experiences"], skipped = experience.recall(self, context, project.spec, base, current=current)
+            if not report["ok"] or not report["ng"] or report["unique_images"] != len(labels):
+                for item in report["experiences"]:
+                    if not item["reason"]:
+                        item["reason"] = "经验复验需要去重且同时包含 OK 和 NG 的回归集"
             if skipped:
                 warnings.append(f"已跳过 {skipped} 条缺少证据或校验失败的经验或实验记录")
 
@@ -212,11 +217,9 @@ class Experiments:
         if experience_id is not None:
             if not expected_context or patches is not None or baseline_only:
                 raise ValueError("复用经验需要预检标识，不能同时指定其他候选或单独复测")
-            project = self.projects.get(context["project_id"], owner=self.uid)
-            history, _ = experience.recall(self, context, project.spec, base, requested=experience_id)
-            match = next((r for r in history if r["id"] == experience_id and not r["reason"]), None)
-            if not match:
-                raise ValueError("经验已失效或条件不匹配，请刷新预检")
+            match = experience.require_source(self, context, base, experience_id)
+            if len(set(labels.values())) < 2 or len(set(bindings.values())) != len(labels):
+                raise ValueError("经验复验需要去重且同时包含 OK 和 NG 的回归集")
             patches = [match["changes"]]
         params = [base] if baseline_only else candidates(base, framework, patches)
         return jobs.submit(lambda job: self._execute(job, context, labels, bindings, params, experience_id),
@@ -246,6 +249,10 @@ class Experiments:
                 if self._inputs(sid)[0] != context or inspection_scope(
                         self.projects.get(context["project_id"], owner=self.uid).spec) != search.scope:
                     raise ValueError("多轮实验输入已变化，请刷新后重新确认")
+            if experience_id:
+                if self._inputs(sid)[0] != context:
+                    raise ValueError("复验输入已变化，请刷新预检")
+                experience.require_source(self, context, params[0], experience_id)
             trial = params[index]
             job.update(index / maximum, f"参数试跑 {index + 1}/{maximum}")
             rid = self.vision.run(project_id=context["project_id"], user_id=self.uid,
@@ -294,7 +301,11 @@ class Experiments:
                 raise ValueError("工况已变化，请重新实验")
             body["adaptive"] = search.summary()
         if experience_id:
-            body["experience_id"] = experience_id
+            source = experience.require_source(self, context, params[0], experience_id)
+            body.update(experience_id=experience_id, experience_policy=experience.POLICY)
+            outcome = experience.replay_result(self, body, source)
+            if outcome != "improved":
+                body.update(recommended=None, note="复验未改善或新增误判，保留当前版本")
         eid = "exp_" + stable_hash(body)
         job.begin_commit("正在保存实验结果")
         publish_once(self._root(sid) / (eid + ".json"), canonical_json(body).encode())
@@ -334,6 +345,12 @@ class Experiments:
             if snapshot["id"] != row["evaluation_id"]:
                 raise ValueError("实验运行结果已变化")
             verify_snapshot(self.vision.projects, run, self.uid, snapshot)
+        if data.get("experience_id"):
+            if data.get("experience_policy", experience.POLICY) != experience.POLICY:
+                raise ValueError("复验策略版本已变化，请重新实验")
+            source = experience.require_source(self, context, trials[0]["params"], data["experience_id"])
+            if data["recommended"] != 1 or experience.replay_result(self, data, source) != "improved":
+                raise ValueError("经验复验未改善或引入新误判，请重新实验")
         patch = trials[data["recommended"]]["changes"]
         return self.solutions.apply(sid, {"params": patch}, expected_version=context["version"],
                                     user_id=self.uid, reason=f"采用实验 {eid} 候选 {data['recommended']}")

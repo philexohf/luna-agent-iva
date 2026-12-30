@@ -47,6 +47,9 @@ def test_offline_suite(tmp_path, monkeypatch):
     assert shift["test"]["delta_fp"] == -1 and shift["test"]["delta_fn"] == 1
     assert shift["workflow"] == rows["glare"]["workflow"]
     assert shift == run_case("shift")
+    assert shift["rollback"] == {"version": 3, "reproduced": True}
+    assert rows["clean"]["rollback"] is None
+    assert rows["clean"]["cost"] == dict(runs=2, images=8, model_requests=0)
 
 
 def test_adaptive_benchmark_is_reproducible_and_bounded():
@@ -92,3 +95,36 @@ def test_bad_manifest(tmp_path, patch, reason):
     path.write_text(json.dumps({"samples": rows}), encoding="utf8")
     with pytest.raises(ValueError, match=reason):
         run_case("external", path)
+
+
+def test_strategy_report_comparison(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from benchmarks.regression import compare
+
+    baseline = tmp_path / "baseline.json"
+    argv = ["benchmarks", "--case", "clean"]
+    monkeypatch.setattr(sys, "argv", argv + ["--output", str(baseline)])
+    main()
+    old = json.loads(baseline.read_text(encoding="utf8"))
+    assert old["schema"] == 7 and old["elapsed_ms"]["clean"] > 0
+    new = deepcopy(old)
+    old["elapsed_ms"]["clean"] = 100
+    new["elapsed_ms"]["clean"] = 110
+    assert compare(old, new, max_slowdown_pct=10)["passed"]
+    new["cases"][0]["cost"]["images"] += 1
+    new["cases"][0]["test"]["after"]["fn"] += 1
+    new["cases"][0]["tune"]["after"]["gate"] = "fail"
+    check = compare(old, new, max_extra_images=0, max_slowdown_pct=5)
+    assert check["cases"][0]["failures"] == ["fn", "gate", "latency", "cost"]
+    new["cases"][0]["dataset_hash"] = "different"
+    with pytest.raises(ValueError, match="不能比较"):
+        compare(old, new)
+    old["elapsed_ms"]["clean"] = .001
+    baseline.write_text(json.dumps(old), encoding="utf8")
+    output = tmp_path / "checked.json"
+    monkeypatch.setattr(sys, "argv", argv + ["--compare", str(baseline), "--max-slowdown-pct", "0",
+                                            "--output", str(output)])
+    with pytest.raises(SystemExit) as stop:
+        main()
+    assert stop.value.code == 1
+    assert not json.loads(output.read_text(encoding="utf8"))["comparison"]["passed"]

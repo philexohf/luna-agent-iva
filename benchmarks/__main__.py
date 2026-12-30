@@ -4,13 +4,14 @@ import argparse
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import perf_counter
 
 from _bootstrap import ensure_package_importable
 
 ensure_package_importable()
 
 from luna_industrial.engine.jobs import JobManager
-from luna_industrial.industrial import joint_review
+from luna_industrial.industrial import experience, joint_review
 from luna_industrial.industrial.evaluation import build_snapshot
 from luna_industrial.industrial.experiments import Experiments
 from luna_industrial.industrial.project import ProjectStore
@@ -21,6 +22,7 @@ from luna_industrial.industrial.vision.batch import batch_report
 from luna_industrial.industrial.vision.runner import VisionRunner
 
 from .samples import CASES, prepare
+from .regression import compare
 
 MODEL = "builtin-anomaly-v1"
 SPEC = {"model": {"id": MODEL}, "quality_gate": {}}
@@ -122,7 +124,7 @@ def evaluate(service, jobs, pid, sid, splits, adaptive_budget):
     )
 
 
-def run_case(name, manifest=None, *, adaptive_budget=None):
+def run_case(name, manifest=None, *, adaptive_budget=None, timings=None):
     with TemporaryDirectory(prefix="iva-bench-") as temp:
         root = Path(temp)
         projects = ProjectStore(root)
@@ -138,7 +140,27 @@ def run_case(name, manifest=None, *, adaptive_budget=None):
         sid = solutions.create(pid, "benchmark", SPEC).id
         jobs = JobManager(max_workers=2, state_dir=root / "jobs")
         try:
-            return dict(case=name, dataset_hash=digest, **evaluate(service, jobs, pid, sid, splits, adaptive_budget))
+            start = perf_counter()
+            row = dict(case=name, dataset_hash=digest, **evaluate(service, jobs, pid, sid, splits, adaptive_budget))
+            if timings is not None:
+                timings[name] = round((perf_counter() - start) * 1000, 3)
+            runs = list(service.runs.iter_recent(pid))
+            row["cost"] = dict(runs=len(runs), images=sum(len(r.results) for r in runs), model_requests=0)
+            # Verify recovery in the disposable project only, outside measured work.
+            if row["workflow"]["changes"]:
+                restored = solutions.rollback(sid, 1, reason="离线回退验证")
+                if restored.spec != SPEC or restored.version <= 2:
+                    raise RuntimeError("无法回退到初始方案")
+                rid = vision.run(project_id=pid, solution_id=sid, images=sorted(splits["tune"]), model_id=MODEL)
+                run = vision.get_run(rid)
+                metrics = build_snapshot(run, splits["tune"], "benchmark")["metrics"]
+                if (run.params != row["baseline_params"] or metrics["matched"] != len(splits["tune"])
+                        or any(metrics[k] != row["tune"]["before"][k] for k in ("fp", "fn"))):
+                    raise RuntimeError("回退后基线未复现")
+                row["rollback"] = dict(version=restored.version, reproduced=True)
+            else:
+                row["rollback"] = None
+            return row
         finally:
             jobs.shutdown(wait=True)
 
@@ -150,11 +172,25 @@ def main():
     source.add_argument("--case", choices=CASES)
     parser.add_argument("--output", type=Path, help="另存 JSON 报告")
     parser.add_argument("--adaptive-budget", type=int, choices=range(1, 9), help="启用多轮调参，指定每个场景的候选上限")
+    parser.add_argument("--compare", type=Path, help="与同一批输入的 schema 7 基准报告对比")
+    parser.add_argument("--max-slowdown-pct", type=float, help="允许的最大耗时增幅百分比")
+    parser.add_argument("--max-extra-images", type=int, help="允许额外推理的图片次数")
     args = parser.parse_args()
+    if not args.compare and (args.max_slowdown_pct is not None or args.max_extra_images is not None):
+        parser.error("性能阈值需要 --compare")
     try:
         names = ["external"] if args.manifest else ([args.case] if args.case else CASES)
-        cases = [run_case(name, args.manifest, adaptive_budget=args.adaptive_budget) for name in names]
-        report = dict(schema=6, model=MODEL, adaptive_budget=args.adaptive_budget, cases=cases)
+        timings = {}
+        cases = [run_case(name, args.manifest, adaptive_budget=args.adaptive_budget, timings=timings)
+                 for name in names]
+        policy = dict(search="adaptive-v1" if args.adaptive_budget else "fixed-v1",
+                      budget=args.adaptive_budget, experience=experience.POLICY)
+        report = dict(schema=7, model=MODEL, policy=policy, elapsed_ms=timings,
+                      adaptive_budget=args.adaptive_budget, cases=cases)
+        if args.compare:
+            previous = json.loads(args.compare.read_text(encoding="utf-8-sig"))
+            report["comparison"] = compare(previous, report, max_slowdown_pct=args.max_slowdown_pct,
+                                           max_extra_images=args.max_extra_images)
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             with args.output.open("x", encoding="utf-8") as stream:
@@ -168,6 +204,13 @@ def main():
             return " -> ".join(f"{v['fp']}/{v['fn']}" for v in (split["before"], split["after"]))
         print(f"{row['case']:13} {pair(row['tune']):15} {pair(row['test']):15} "
               f"{row['workflow']['candidate_count']:10}  {row['tune']['after']['gate']:4}  {row['test']['regressed']}")
+
+        print(f"  {timings[row['case']]:.1f} ms, {row['cost']['images']} image inferences")
+    if args.compare:
+        for entry in report["comparison"]["cases"]:
+            print(entry["case"], "regressions:", ", ".join(entry["failures"]) or "none")
+        if not report["comparison"]["passed"]:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":
