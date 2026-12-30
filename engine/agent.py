@@ -914,6 +914,9 @@ class AgentCore:
                 run_failure = run_failure or result
         return results, run_failure, statuses
 
+    def _turn_verdict(self) -> str:
+        return ""
+
     def _chain_verdict(self) -> str:
         return ""
 
@@ -1477,6 +1480,12 @@ class AgentCore:
                 on_tool=on_tool_cb, on_todo=on_todo, on_tool_start=on_tool_start, cancel_event=cancel_event,
                 on_reasoning=on_reasoning, on_image=on_image, on_chain=on_chain,
             )
+            if not had_chain and not (cancel_event and cancel_event.is_set()):
+                verdict = self._turn_verdict()
+                if verdict:
+                    self._append_assistant(verdict, {})
+                    on_text("\n\n" + verdict)
+                    result += "\n\n" + verdict
         finally:
             self._advertised = None
             if self.discovery:

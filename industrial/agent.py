@@ -17,6 +17,7 @@ from ..engine.uploads import image_data_url
 from .acquisition import AcquisitionService
 from .compressor import IndustrialCompressor
 from .deployment import DeploymentService
+from .decision import ThresholdSession
 from .diagnostics import DiagnosticsService
 from .feedback import FeedbackStore
 from .inspection_evidence import InspectionEvidence
@@ -177,6 +178,7 @@ class IndustrialAgent(AgentCore):
         self.current_project_id: str | None = None
         self._tools_cache = None
         self._tools_sig: tuple[Any, ...] | None = None
+        self.thresholds = ThresholdSession()
 
         root = Path(agent_root).resolve() if agent_root else self.base_dir / "agent"
         super().__init__(
@@ -243,6 +245,7 @@ class IndustrialAgent(AgentCore):
             delegate=getattr(self.llm, "delegate", None),
             review_llm=self.llm,
             inspection_guard=self._inspection_guard,
+            thresholds=self.thresholds,
         )
         if self.discovery:
             # IVA uses project memory. The optional generic memory store is not mounted.
@@ -486,10 +489,24 @@ class IndustrialAgent(AgentCore):
     def _phase_to_state(self) -> AgentState:
         return AgentState.PLANNING if self.phase == "plan" else AgentState.EXECUTING
 
+    def _execute_tool(self, name, arguments, cancel_event=None):
+        sid = str(arguments.get("solution_id") or "").strip() if isinstance(arguments, dict) else ""
+        if sid in self.thresholds.entries:
+            if name in {"solution_apply", "experiment_adopt"}:
+                return "安全拒绝: 本轮仅试算阈值。请先确认正式复测，采用参数需另行确认。"
+            if name == "experiment_start" and not arguments.get("baseline_only"):
+                return "安全拒绝: 请先汇报试算结果，用户确认后在下一轮开始正式实验。"
+        return super()._execute_tool(name, arguments, cancel_event=cancel_event)
+
+    def _turn_verdict(self):
+        return self.thresholds.verdict(self.current_project_id)
+
     def _on_turn_start(self) -> None:
+        self.thresholds.entries.clear()
         self._safe_transit(self._phase_to_state(), "turn_start")
 
     def _on_turn_end(self) -> None:
+        self.thresholds.entries.clear()
         self._safe_transit(AgentState.IDLE, "turn_end")
 
     def _on_context_reset(self) -> None:

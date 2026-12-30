@@ -64,6 +64,8 @@ def test_experiment_flow(setup):
     report = client.get(url).json()["experiments"][0]
     assert report["id"] == job.result["experiment_id"]
     assert len(report["rows"]) == 7
+    assert report["decision"] == job.result["decision"]
+    assert report["decision"]["index"] == report["recommended"]
     best = report["rows"][0]
     assert best["index"] == report["recommended"] and best["changes"] == {"dark_threshold": 55}
     assert best["fp"] == best["fn"] == 0
@@ -914,6 +916,23 @@ def test_project_classifier_experiment_and_replay(setup, monkeypatch):
 
     before = run()
     assert before["diagnosis"]["patches"] == [{"threshold": .4}]
+    ag.set_current_project(pid)
+    args = dict(solution_id=sid, evidence_id=before["evidence_id"], threshold=.4)
+    tool = ag.tool_map["experiment_threshold"]
+    assert tool.readonly
+    assert "证据已变化" in tool.handler(dict(args, evidence_id="stale"))
+    ag.llm = FakeLLM([{"tool_calls": [{"name": tool.name, "args": args}]},
+                      {"tool_calls": [{"name": tool.name, "args": dict(args, threshold=.1)}]},
+                      {"tool_calls": [{"name": "solution_apply", "args": {
+                          "solution_id": sid, "patch": {"params": {"threshold": .1}}}}]},
+                      "最后一个阈值 0.1 最佳"])
+    answer = ag.chat("方案实验，试算二分类阈值")
+    assert any("本轮仅试算阈值" in m["content"] for m in ag.messages if m["role"] == "tool")
+    assert ag.solutions.get(sid).version == 1
+    assert "建议复测候选 0.4" in answer and "误检 0 张，漏检 0 张" in answer
+    assert len(ag.runs.by_solution(pid, sid)) == 1 and not service.history(sid)
+    ag.llm = FakeLLM(["无关回复"])
+    assert ag.chat("你好") == "无关回复"
     job = service.submit(ag.jobs, sid, expected_context=before["context_id"])
     eid = ag.jobs.wait(job.id, timeout=15).result["experiment_id"]
     assert service.adopt(sid, eid).spec["params"] == {"threshold": .4}

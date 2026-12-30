@@ -315,7 +315,7 @@ export interface Experiment {
     used: number
     stop: string
     evidence_id: string
-    rounds: Array<{ index: number; parent: number; reason: string; decision: string; fixed: number; introduced: number }>
+    rounds: Array<{ index: number; best?: number; stale?: number; parent: number; reason: string; decision: string; fixed: number; introduced: number }>
   }
   experience_id?: string
   context_id: string

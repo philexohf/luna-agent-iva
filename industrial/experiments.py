@@ -4,6 +4,7 @@ from datetime import datetime
 
 from . import experience
 from .adaptive import AdaptiveSearch
+from .decision import best_trial
 from .diagnosis import diagnose
 from .evaluation import build_snapshot, norm_verdict, save_snapshot, verify_snapshot
 from .feedback import FeedbackStore
@@ -285,12 +286,11 @@ class Experiments:
                 params.append(following)
         if self._inputs(sid)[0] != context or job.cancel_event.is_set():
             raise ValueError("实验已取消或输入已变化，请重新实验")
-        baseline = rows[0]
         rows.sort(key=lambda r: (r["fn"], r["fp"], len(r["changes"]), r["index"]))
-        best = next((r for r in rows if r["fn"] <= baseline["fn"] and r["fp"] <= baseline["fp"]
-                     and r["fn"] + r["fp"] < baseline["fn"] + baseline["fp"]), None)
+        best = best_trial(rows, adaptive=search is not None)
         if search:
-            best = next((row for row in rows if row["index"] == search.best), None) if search.best else None
+            if (best["index"] if best else 0) != search.best:
+                raise ValueError("调参轨迹与最优候选不一致，请重新实验")
             note = ("推荐候选未引入新误判。" if best else "无安全改善，保留原方案。") + search.stop
         elif len(rows) == 1:
             note = "仅复测当前版本，请查看回归检查与误判分布"
@@ -298,7 +298,7 @@ class Experiments:
             best = None
             note = "缺少 OK 或 NG 样本，仅展示结果，不推荐采用"
         else:
-            note = "误检与漏检均未增加，至少一项减少" if best else "无明确改善，保留原方案"
+            note = "修复已有误判且无新增误判" if best else "没有符合条件的改善，保留原方案"
         body = dict(context=context, rows=rows, recommended=best["index"] if best else None,
                     note=note, job_id=job.job_id, created_at=datetime.now().astimezone().isoformat())
         if search:
@@ -311,10 +311,13 @@ class Experiments:
             outcome = experience.replay_result(self, body, source)
             if outcome != "improved":
                 body.update(recommended=None, note="复验未改善或新增误判，保留当前版本")
+        selected = next(r for r in rows if r["index"] == (body["recommended"] or 0))
+        body["decision"] = {k: selected[k] for k in ("index", "params", "fp", "fn", "run_id", "evaluation_id")}
         eid = "exp_" + stable_hash(body)
         job.begin_commit("正在保存实验结果")
         publish_once(self._root(sid) / (eid + ".json"), canonical_json(body).encode())
-        return {"experiment_id": eid, "recommended": body["recommended"], "note": note}
+        return {"experiment_id": eid, "recommended": body["recommended"], "note": body["note"],
+                "decision": body["decision"]}
 
     def get(self, sid, eid):
         path = self._root(sid) / (safe_segment(eid, "experiment_id") + ".json")
@@ -338,18 +341,27 @@ class Experiments:
         data = self.get(sid, eid)
         if data["recommended"] is None:
             raise ValueError("本次实验没有推荐候选")
-        context, labels, bindings, _, _ = self._inputs(sid)
+        context, labels, bindings, base, framework = self._inputs(sid)
         if data["context"] != context:
             raise ValueError("方案、模型或回归集已变化，请重新实验")
         if data.get("adaptive") and data["adaptive"]["scope"] != inspection_scope(
                 self.projects.get(context["project_id"], owner=self.uid).spec):
             raise ValueError("工况已变化，请重新实验")
         trials = {r["index"]: r for r in data["rows"]}
-        for row in (trials[0], trials[data["recommended"]]):
+        best = best_trial(data["rows"], adaptive=bool(data.get("adaptive")))
+        if (not best or best["index"] != data["recommended"] or trials[0]["params"] != base
+                or normalize_params({**base, **best["changes"]}, framework) != best["params"]
+                or len(set(labels.values())) < 2):
+            raise ValueError("推荐候选与实验依据不一致，请重新实验")
+        errors = []
+        for row in (trials[0], best):
             run, snapshot = self._score(context, row["run_id"], labels, bindings, row["params"])
             if snapshot["id"] != row["evaluation_id"]:
                 raise ValueError("实验运行结果已变化")
             verify_snapshot(self.vision.projects, run, self.uid, snapshot)
+            errors.append({m["file"] for m in snapshot["metrics"]["mismatches"]})
+        if not errors[1] < errors[0]:
+            raise ValueError("候选未减少误判或引入新误判，拒绝采用")
         if data.get("experience_id"):
             if data.get("experience_policy", experience.POLICY) != experience.POLICY:
                 raise ValueError("复验策略版本已变化，请重新实验")

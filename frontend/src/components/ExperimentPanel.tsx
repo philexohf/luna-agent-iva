@@ -399,6 +399,9 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
                 {step.reason} · 从{step.parent ? '候选 ' + step.parent : '基线'}出发
                 <div>{row && changes(row)} · 本轮修复 {step.fixed}，新增 {step.introduced}</div>
                 <div>{step.decision}</div>
+                {step.best !== undefined && <div className="muted">
+                  当前保留{step.best ? '候选 ' + step.best : '基线'} · 连续未改善 {step.stale ?? 0} 组
+                </div>}
               </li>
             })}
           </ol>

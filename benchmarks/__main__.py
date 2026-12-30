@@ -183,7 +183,7 @@ def main():
         timings = {}
         cases = [run_case(name, args.manifest, adaptive_budget=args.adaptive_budget, timings=timings)
                  for name in names]
-        policy = dict(search="adaptive-v1" if args.adaptive_budget else "fixed-v1",
+        policy = dict(search="adaptive-v2" if args.adaptive_budget else "fixed-v2",
                       budget=args.adaptive_budget, experience=experience.POLICY)
         report = dict(schema=7, model=MODEL, policy=policy, elapsed_ms=timings,
                       adaptive_budget=args.adaptive_budget, cases=cases)

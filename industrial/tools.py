@@ -20,6 +20,7 @@ from .export_scripts import ULTRALYTICS_STANDALONE_SCRIPT
 from .feedback import FeedbackStore
 from . import joint_review, review_routing
 from .experiments import Experiments
+from .decision import ThresholdSession
 from .training import TrainingService
 from .knowledge import KnowledgeService
 from .mcp.client import MCPManager
@@ -176,6 +177,7 @@ def make_tools(
     delegate: Callable | None = None,
     review_llm=None,
     inspection_guard: Callable | None = None,
+    thresholds: ThresholdSession | None = None,
 ) -> list[Tool]:
     ctx = ToolContext(
         projects=projects,
@@ -1269,6 +1271,11 @@ def make_tools(
         return _json({"project_id": pid, "entries": feedback_store.list_regression(pid, user_id=user_id)})
 
     experiments = Experiments(solutions, vision_runner, user_id)
+    thresholds = thresholds or ThresholdSession()
+
+    def experiment_threshold(args):
+        return _json(thresholds.probe(experiments, ctx.get_current_project(), args["solution_id"],
+                                      args["evidence_id"], args["threshold"]))
 
     def training_handler(name):
         def handle(args):
@@ -2227,6 +2234,14 @@ def make_tools(
                         "use_model": {"type": "boolean", "optional": True,
                                       "description": "明确获批且 local_review 可用时才启用本地模型摘要复核"}},
             handler=_safe(inspection_review), cost_hint=_CHEAP, approval_tier=ApprovalTier.ASK,
+        ),
+        Tool(
+            name="experiment_threshold",
+            description="仅用已核验的二分类回归得分试算阈值，不重新推理或写入。以 best 为准，stop 非空即停止。",
+            parameters={"solution_id": {"type": "string", "description": "当前项目方案 ID"},
+                        "evidence_id": {"type": "string", "description": "experiment_list 返回的 review.evidence_id"},
+                        "threshold": {"type": "number", "description": "候选阈值 (0,1]"}},
+            handler=_safe(experiment_threshold), readonly=True, cost_hint=_FREE, approval_tier=ApprovalTier.ALLOW,
         ),
         Tool(
             name="experiment_start",

@@ -9,7 +9,7 @@ GROUPS = {
     "vision": ToolGroup("vision_ run_list run_get solution_list solution_get",
                         "检测 缺陷 推理 试跑 复测 模型 批次 叠加图 指标 复核 inspect inspection vision inference yolo model"),
     "review": ToolGroup("experiment_ experience_ inspection_review parallel_review solution_list solution_get run_get",
-                        "实验 评审 调参 候选 经验 互审 experiment review tuning"),
+                        "实验 评审 调参 候选 经验 互审 阈值 试算 experiment review tuning threshold"),
     "feedback": ToolGroup("feedback_ regression_ run_get vision_inspect_sample vision_batch_quality",
                           "误检 漏检 误判 反馈 回归 工单 feedback regression"),
     "training": ToolGroup("training_ dataset_import vision_models", "训练 数据集 权重 标注 training train dataset"),

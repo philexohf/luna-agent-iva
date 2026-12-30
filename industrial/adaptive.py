@@ -1,5 +1,6 @@
 """A bounded search over diagnostic patches. No changes to the live solution."""
 
+from .decision import PATIENCE
 from .diagnosis import diagnose
 from .vision.runner import normalize_params
 
@@ -19,6 +20,7 @@ class AdaptiveSearch:
         self.seen = [base]
         self.trace = []
         self.stop = None
+        self.stale = 0
 
     def _offer(self, parent, patch, reason, *, refined=False):
         candidate = normalize_params({**parent, **patch}, self.framework)
@@ -41,7 +43,9 @@ class AdaptiveSearch:
         else:
             decision = "没有改善，保留上一个最佳结果"
         improved = index == 0 or errors < self.errors
+        self.stale = 0 if improved else self.stale + 1
         self.trace.append(dict(index=index, parent=self.best, decision=decision,
+                               best=index if improved else self.best, stale=self.stale,
                                reason="确认基线" if not index else self.reason,
                                fixed=len(self.errors - errors), introduced=len(errors - self.errors)))
         if improved:
@@ -49,6 +53,8 @@ class AdaptiveSearch:
             self.queue.clear()
         if not self.errors:
             self.stop = "当前回归集误判已清零，请用独立样本验证"
+        elif self.stale >= PATIENCE:
+            self.stop = f"连续 {PATIENCE} 组候选未改善，保留最佳结果，请复核困难样本"
         elif index >= self.budget:
             self.stop = "候选预算已用完，仍有误判，请复核困难样本"
         elif improved:
@@ -63,6 +69,8 @@ class AdaptiveSearch:
                     if value != parent[key]:
                         mid = (value + parent[key]) / 2
                         mid = int(mid) if key == "min_area" else round(mid, 6)
+                        if not min(value, parent[key]) < mid < max(value, parent[key]):
+                            continue
                         self._offer(parent, {key: mid}, "缩小步长复查 " + key, refined=True)
         if self.stop:
             return None
