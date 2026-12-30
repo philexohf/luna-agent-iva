@@ -164,6 +164,7 @@ class AgentCore:
         tools_enabled: bool = True,
         denied_tools: frozenset[str] = frozenset(),
         budget_limits: BudgetLimits | None = None,
+        task_budget_limits: BudgetLimits | None = None,
         meter_db: str = "meter.db",
         meter_enabled: bool = True,
         audit_db: str = "meter.db",
@@ -189,6 +190,7 @@ class AgentCore:
         # 共享 llm.last_usage 会污染压缩判定——每次主请求流结束单独快照，账本只读它
         self._main_usage = None
         self.budget_limits = budget_limits or BudgetLimits.from_env()
+        self.task_budget_limits = task_budget_limits or BudgetLimits.from_env("LUNA_TASK_BUDGET_")
         self.budget = BudgetTracker(self.budget_limits)
         self.budget_stop_reason: str | None = None
         # Steer 注入：turn 活跃时用户消息入队，

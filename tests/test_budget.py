@@ -130,12 +130,69 @@ def test_task_budget_pauses_and_resume_resets_budget(tmp_path):
     assert not task.data.get("pause_reason")
 
 
+def test_task_budget_accumulates_across_resume(tmp_path):
+    agent, _ = _agent(
+        tmp_path, _tool_call(), "done",
+        budget_limits=BudgetLimits(max_requests=1),
+        task_budget_limits=BudgetLimits(max_requests=2),
+    )
+    answer = agent.chat("/task 2 查看检测模型")
+    assert "预算上限" in answer
+    task = ProjectTask(agent)
+    task._load()
+    assert task.data["task_budget"]["requests"] == 1
+    snapshot = task.snapshot()
+    assert snapshot["task_budget"]["used"]["requests"] == 1
+    assert snapshot["task_budget"]["remaining"]["requests"] == 1
+    assert agent.chat("/resume") == "done"
+    task._load()
+    assert task.data["task_budget"]["requests"] == 2
+    assert task.data["state"] == "finished"
+    assert task.snapshot()["task_budget"]["remaining"]["requests"] == 0
+
+
+def test_exhausted_task_budget_blocks_resume_without_model_call(tmp_path):
+    agent, _ = _agent(
+        tmp_path, _tool_call(), "never", "done",
+        budget_limits=BudgetLimits(),
+        task_budget_limits=BudgetLimits(max_requests=1),
+    )
+    answer = agent.chat("/task 2 查看检测模型")
+    assert "预算上限" in answer
+    task = ProjectTask(agent)
+    task._load()
+    assert task.data["pause_reason"] == "budget"
+    assert task.data["task_budget"]["requests"] == 1
+    calls = len(agent.llm.calls)
+    blocked = agent.chat("/resume")
+    assert "任务预算上限" in blocked and "模型请求次数" in blocked
+    assert len(agent.llm.calls) == calls
+    task._load()
+    assert task.data["state"] == "paused"
+
+
+def test_task_endpoint_returns_budget_snapshot(tmp_path):
+    app = build_app(data_dir=tmp_path / "data", llm=FakeLLM([_tool_call()]))
+    agent = app.state.agent
+    project = agent.projects.create("demo")
+    agent.set_current_project(project.id)
+    agent.chat("/task 1 查看检测模型")
+    client = TestClient(app)
+    task = client.get(f"/api/projects/{project.id}/task").json()["task"]
+    assert task is not None
+    assert task["task_budget"]["used"]["requests"] == 1
+    assert task["task_budget"]["limits"]["max_requests"] == 0
+
+
 def test_usage_and_system_status_expose_budget(tmp_path):
     app = build_app(data_dir=tmp_path / "data", llm=FakeLLM([]))
     client = TestClient(app)
     usage = client.get("/api/usage").json()
     assert "budget" in usage and "limits" in usage["budget"] and "used" in usage["budget"]
+    assert "today" in usage
     agent = app.state.agent
     status = json.loads(agent.tool_map["system_status"].handler({"section": "budget"}))
     assert status["budget"]["used"]["requests"] == 0
     assert "max_requests" in status["budget"]["limits"]
+    pid = agent.projects.create("demo").id
+    assert client.get(f"/api/projects/{pid}/task").json()["task"] is None

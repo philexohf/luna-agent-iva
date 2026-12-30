@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 
 from _fakes import FakeLLM
@@ -170,6 +171,31 @@ def test_workflow_cancel_marks_active_step_and_is_idempotent(tmp_path):
     again = runtime.cancel(run.run_id)
     assert again.status == "cancelled"
     assert [e["type"] for e in store.list_events(run.run_id)].count("run.state_changed") == 1
+
+
+def test_workflow_store_concurrent_event_append_keeps_sequence(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = WorkflowStore(tmp_path / "workflow.db")
+    run = WorkflowRun(
+        run_id="wf_concurrent", owner="alice", scope_id="scope-concurrent",
+        workflow_key="demo", workflow_version="1", definition_hash="h",
+    )
+    store.create_run(run)
+
+    def append(i):
+        client = WorkflowStore(tmp_path / "workflow.db")
+        return client.append_event(
+            "wf_concurrent", "tool.intent", "alice",
+            idempotency_key=f"intent:{i}", payload_ref=json.dumps({"i": i}),
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        ids = list(pool.map(append, range(24)))
+    assert len(set(ids)) == 24
+    events = store.list_events("wf_concurrent")
+    assert [event["seq"] for event in events] == list(range(1, 25))
+    assert len({event["idempotency_key"] for event in events}) == 24
 
 
 def test_workflow_definition_validation_and_missing_handler(tmp_path):

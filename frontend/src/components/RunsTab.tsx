@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Button, Image, Input, Modal, Progress, Table, Tag, message } from 'antd'
 import { endpoints } from '../api/endpoints'
 import { BatchQuality } from './BatchQuality'
-import type { EvaluationRecord, Job, RunRecord } from '../api/types'
+import type { EvaluationRecord, Job, JobEvidence, RunRecord, TaskSnapshot } from '../api/types'
 
 interface Props {
   projectId: string | null
@@ -11,6 +11,9 @@ interface Props {
 }
 
 const jobColor: Record<string, string> = { queued: 'default', running: 'blue', succeeded: 'green', failed: 'red', cancelled: 'orange' }
+const taskColor: Record<string, string> = { running: 'blue', paused: 'orange', cancelled: 'default', finished: 'green' }
+const VERIFIABLE_KINDS = new Set(['vision_run', 'experiment', 'training', 'joint_review'])
+const limitText = (limit?: number, unit = '') => (limit && limit > 0 ? `${limit}${unit}` : '不限制')
 
 const percent = (n: number | null) => n === null ? '—' : (100 * n).toFixed(1) + '%'
 
@@ -71,6 +74,7 @@ function Evaluations({ id, onError }: { id: string; onError: (e: unknown) => voi
 export function RunsTab({ projectId, refreshTick, onUnauthorized }: Props) {
   const [runs, setRuns] = useState<RunRecord[]>([])
   const [jobs, setJobs] = useState<Job[]>([])
+  const [task, setTask] = useState<TaskSnapshot | null>(null)
   const [detail, setDetail] = useState<RunRecord | null>(null)
 
   const handleErr = useCallback((e: unknown) => {
@@ -101,17 +105,34 @@ export function RunsTab({ projectId, refreshTick, onUnauthorized }: Props) {
     }
   }, [handleErr])
 
+  const loadTask = useCallback(async () => {
+    if (!projectId) {
+      setTask(null)
+      return
+    }
+    try {
+      const data = await endpoints.projectTask(projectId)
+      setTask(data.task)
+    } catch (e) {
+      handleErr(e)
+    }
+  }, [projectId, handleErr])
+
   useEffect(() => {
     void loadRuns()
     void loadJobs()
-  }, [loadRuns, loadJobs, refreshTick])
+    void loadTask()
+  }, [loadRuns, loadJobs, loadTask, refreshTick])
 
   useEffect(() => {
     const timer = setInterval(() => {
       void loadJobs()
+      void loadTask()
     }, 4000)
     return () => clearInterval(timer)
-  }, [loadJobs])
+  }, [loadJobs, loadTask])
+
+  const evidenceOf = (job: Job): JobEvidence | undefined => task?.job_evidence?.[job.id]
 
   const cancelJob = async (job: Job) => {
     try {
@@ -129,24 +150,82 @@ export function RunsTab({ projectId, refreshTick, onUnauthorized }: Props) {
         <h2 style={{ margin: 0 }}>运行与任务</h2>
       </div>
 
+      <h3>当前工程任务</h3>
+      {task ? (
+        <div className="card" style={{ marginBottom: 10, fontSize: 12 }}>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+            <Tag color={taskColor[task.state] || 'default'}>{task.state}</Tag>
+            <span className="mono">{task.id}</span>
+            {task.pause_reason && <Tag color="orange">暂停：{task.pause_reason}</Tag>}
+            {task.decision_id && <span className="muted">最近决策 {task.decision_id}</span>}
+          </div>
+          <div className="kv" style={{ marginTop: 6 }}>
+            <span className="k">轮次</span><span>{task.rounds ?? 0} / {task.limit ?? '-'}</span>
+            <span className="k">最近成功</span><span>{task.last_success ? `第 ${task.last_success_round ?? '-'} 轮 ${task.last_success}` : '无'}</span>
+          </div>
+          {task.task_budget && (
+            <div className="kv" style={{ marginTop: 6 }}>
+              <span className="k">任务请求预算</span>
+              <span>{task.task_budget.used.requests} / {limitText(task.task_budget.limits.max_requests, ' 次')}</span>
+              <span className="k">任务 Token 预算</span>
+              <span>{task.task_budget.used.total_tokens} / {limitText(task.task_budget.limits.max_tokens)}</span>
+              <span className="k">任务工具预算</span>
+              <span>{task.task_budget.used.tool_calls} / {limitText(task.task_budget.limits.max_tool_calls, ' 次')}</span>
+              <span className="k">任务时长预算</span>
+              <span>{task.task_budget.used.elapsed_seconds}s / {limitText(task.task_budget.limits.max_seconds, 's')}</span>
+              <span className="k">任务费用预算</span>
+              <span>{task.task_budget.used.estimated_cost} / {limitText(task.task_budget.limits.max_cost)}</span>
+              {task.task_budget.remaining && (
+                <>
+                  <span className="k">剩余请求</span>
+                  <span>{task.task_budget.remaining.requests ?? '不限制'}</span>
+                  <span className="k">剩余 Token</span>
+                  <span>{task.task_budget.remaining.tokens ?? '不限制'}</span>
+                </>
+              )}
+              {task.task_budget.blocked_reason && (
+                <>
+                  <span className="k">预算状态</span>
+                  <span style={{ color: '#f39c12' }}>{task.task_budget.blocked_reason}</span>
+                </>
+              )}
+            </div>
+          )}
+          {task.failures && Object.keys(task.failures).length > 0 && (
+            <div className="muted" style={{ marginTop: 6 }}>
+              待处理：{Object.entries(task.failures).map(([key, value]) => `${key}（${value}）`).join('；')}
+            </div>
+          )}
+        </div>
+      ) : <div className="muted">暂无任务检查点</div>}
+
       <h3>后台任务（{jobs.length}）</h3>
       <div className="sol-list">
         {jobs.length === 0 && <div className="muted">暂无后台任务</div>}
-        {jobs.slice(0, 10).map((j) => (
-          <div key={j.id} className="sol-item" style={{ cursor: 'default', alignItems: 'center' }}>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div className="mono" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis' }}>{j.id} · {j.kind}</div>
-              <div style={{ marginTop: 3 }}>
-                <Tag color={jobColor[j.status] || 'default'}>{j.status}</Tag>
-                {j.status === 'running' && <Progress percent={Math.round((j.progress || 0) * 100)} size="small" style={{ width: 120, display: 'inline-block', marginLeft: 4 }} />}
-                {(j.error || j.finalizing || j.cancel_requested) && <span className="muted">{j.error || j.message}</span>}
+        {jobs.slice(0, 10).map((j) => {
+          const evidence = evidenceOf(j)
+          return (
+            <div key={j.id} className="sol-item" style={{ cursor: 'default', alignItems: 'center' }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div className="mono" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis' }}>{j.id} · {j.kind}</div>
+                <div style={{ marginTop: 3 }}>
+                  <Tag color={jobColor[j.status] || 'default'}>{j.status}</Tag>
+                  {VERIFIABLE_KINDS.has(j.kind) && j.status === 'succeeded' && (
+                    <Tag color={evidence?.verified === true ? 'green' : evidence?.verified === false ? 'red' : 'default'}>
+                      {evidence?.verified === true ? '证据已核验' : evidence?.verified === false ? '证据核验失败' : '待核验'}
+                    </Tag>
+                  )}
+                  {j.status === 'running' && <Progress percent={Math.round((j.progress || 0) * 100)} size="small" style={{ width: 120, display: 'inline-block', marginLeft: 4 }} />}
+                  {(j.error || j.finalizing || j.cancel_requested) && <span className="muted">{j.error || j.message}</span>}
+                  {evidence?.verified === false && <span className="muted">证据核验失败，请核对运行记录与样本</span>}
+                </div>
               </div>
+              {(j.status === 'queued' || j.status === 'running') && (
+                <Button size="small" danger disabled={j.cancel_requested || j.finalizing} onClick={() => void cancelJob(j)}>取消</Button>
+              )}
             </div>
-            {(j.status === 'queued' || j.status === 'running') && (
-              <Button size="small" danger disabled={j.cancel_requested || j.finalizing} onClick={() => void cancelJob(j)}>取消</Button>
-            )}
-          </div>
-        ))}
+          )
+        })}
       </div>
 
       <h3>执行记录（{runs.length}）</h3>

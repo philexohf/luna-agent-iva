@@ -45,8 +45,17 @@ def _recent_jobs(agent) -> dict:
         return {"project_open": False}
     agent.projects.get(pid, owner=agent.user_id)
     jobs = agent.jobs.list(owner=agent.user_id, metadata={"project_id": pid}, limit=10)
+    evidence = {}
+    try:
+        from .task_runtime import ProjectTask
+
+        evidence = (ProjectTask(agent).snapshot() or {}).get("job_evidence") or {}
+    except (KeyError, ValueError, TypeError, OSError):
+        evidence = {}
     return {"project_open": True, "recent": [
-        {"id": j.id, "kind": j.kind, "status": j.status} for j in jobs
+        {"id": j.id, "kind": j.kind, "status": j.status,
+         "evidence_verified": (evidence.get(j.id) or {}).get("verified")
+         if isinstance(evidence, dict) else None} for j in jobs
     ]}
 
 
@@ -140,6 +149,8 @@ def _diagnose(agent, sections, target):
             for job in data.get("recent", []):
                 if job["status"] == "failed":
                     add("failed", job["id"], "项目最近十条任务中有失败记录，不代表当前仍故障", "用 job_status 核对此任务及后续重试结果")
+                elif job.get("evidence_verified") is False:
+                    add("evidence_unverified", job["id"], "后台任务证据核验失败或证据已变化", "核对运行记录、样本和报告后重新核验")
     return {"target": target, "evidence": evidence, "findings": findings,
             "scope": "仅检查本地记录。未实测网络、凭据有效性、设备或推理。无发现不等于运行正常。"}
 

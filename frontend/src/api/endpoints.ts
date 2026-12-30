@@ -2,6 +2,9 @@ import { api, apiDelete, apiPatch, apiPost, getToken } from './client'
 import type {
   Artifact,
   AuditItem,
+  BudgetSnapshot,
+  TaskSnapshot,
+  UsageToday,
   BatchReport,
   CameraInfo,
   CycleRecord,
@@ -204,6 +207,8 @@ export const endpoints = {
   switchProject: (project_id: string) =>
     apiPost<{ ok: boolean; project: Project; memory: string }>('/api/projects/switch', { project_id }),
   project: (pid: string) => api<{ project: Project; memory: string }>(`/api/projects/${pid}`),
+  projectTask: (pid: string) =>
+    api<{ task: TaskSnapshot | null }>(`/api/projects/${encodeURIComponent(pid)}/task`),
   patchProject: (pid: string, patch: Record<string, unknown>) =>
     apiPatch<{ project: Project }>(`/api/projects/${pid}`, { patch }),
   memory: (pid: string) => api<{ project_id: string; memory: string }>(`/api/projects/${pid}/memory`),
@@ -521,5 +526,6 @@ export const endpoints = {
     ),
 
   audit: (days = 7, limit = 100) => api<{ items: AuditItem[] }>(`/api/audit?days=${days}&limit=${limit}`),
-  usage: (days = 7) => api<{ summary: Record<string, unknown> }>(`/api/usage?days=${days}`),
+  usage: (days = 7) =>
+    api<{ summary: Record<string, unknown>; today?: UsageToday; budget?: BudgetSnapshot }>(`/api/usage?days=${days}`),
 }

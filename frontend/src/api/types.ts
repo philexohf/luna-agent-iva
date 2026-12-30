@@ -427,6 +427,81 @@ export interface SessionSummary {
   message_count: number
 }
 
+export interface BudgetLimits {
+  max_requests: number
+  max_tokens: number
+  max_tool_calls: number
+  max_seconds: number
+  max_cost: number
+  input_price_per_million: number
+  output_price_per_million: number
+}
+
+export interface BudgetSnapshot {
+  limits: BudgetLimits
+  used: {
+    requests: number
+    prompt_tokens: number
+    completion_tokens: number
+    total_tokens: number
+    tool_calls: number
+    elapsed_seconds: number
+    estimated_cost: number
+  }
+  remaining?: {
+    requests: number | null
+    tokens: number | null
+    tool_calls: number | null
+    seconds: number | null
+    cost: number | null
+  }
+  stop_reason?: string | null
+  blocked_reason?: string | null
+}
+
+export interface JobEvidence {
+  verified?: boolean
+  run_id?: string
+  error?: string
+  kind?: string
+  legacy?: boolean
+  input_hash?: string
+  model_hash?: string
+  spec_hash?: string
+  training_id?: string
+  dataset_id?: string
+  experiment_id?: string
+  solution_id?: string
+  evidence_id?: string
+  version?: number
+  recommended?: number | null
+  checkpoint_sha256?: string
+}
+
+export interface TaskSnapshot {
+  id: string
+  state: string
+  updated_at?: string
+  rounds?: number
+  limit?: number
+  last_success?: string
+  last_success_round?: number
+  pending?: string
+  failures?: Record<string, string>
+  decision_id?: string
+  pause_reason?: string
+  job_evidence?: Record<string, JobEvidence>
+  task_budget?: BudgetSnapshot
+}
+
+export interface UsageToday {
+  day?: string
+  total_requests?: number
+  prompt_tokens?: number
+  completion_tokens?: number
+  total_tokens?: number
+}
+
 export interface AuditItem {
   ts?: string
   user_id?: string

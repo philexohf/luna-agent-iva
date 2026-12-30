@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..engine.budget import budget_snapshot, effective_segment_limits, empty_usage
 from ..engine.messages import content_text
 from ..engine.workflow import WorkflowRun, WorkflowStore
 from .util import now_iso, safe_segment, stable_hash
@@ -25,7 +26,7 @@ PLC_ACTIONS = frozenset({"plc_cycle_run", "plc_signal_write", "device_restore"})
 DEVICE_ACTIONS = CAMERA_ACTIONS | PLC_ACTIONS
 _STATES = {"running": "上次执行中断", "paused": "已暂停", "cancelled": "已取消", "finished": "本轮已结束"}
 _PROJECTION_KEYS = ("effects", "jobs", "failures", "decisions", "pending", "intent")
-_DOMAIN_KEYS = ("goal_job", "job_evidence")
+_DOMAIN_KEYS = ("goal_job", "job_evidence", "task_budget")
 _WORKFLOW_KEY = "agent_task"
 _WORKFLOW_VERSION = "1"
 _DEFINITION_HASH = stable_hash([_WORKFLOW_KEY, _WORKFLOW_VERSION])
@@ -75,9 +76,9 @@ def _exclusive(path: Path):
 
 
 class ProjectTask:
-    def __init__(self, agent: IndustrialAgent):
+    def __init__(self, agent: IndustrialAgent, project_id: str | None = None):
         self.agent = agent
-        self.pid = agent.current_project_id
+        self.pid = project_id or agent.current_project_id
         self.uid = agent.user_id
         self.path = agent.projects.base_dir / "projects" / safe_segment(self.pid, "project_id") / "task.json"
         self.store = WorkflowStore(agent.projects.base_dir / "workflow.db")
@@ -295,6 +296,23 @@ class ProjectTask:
         self._exists = False
         self._save()
 
+    def _task_budget_usage(self) -> dict:
+        usage = self.data.setdefault("task_budget", empty_usage())
+        if not isinstance(usage, dict):
+            usage = empty_usage()
+            self.data["task_budget"] = usage
+        for key, value in empty_usage().items():
+            usage.setdefault(key, value)
+        return usage
+
+    def task_budget_status(self) -> dict:
+        limits = getattr(self.agent, "task_budget_limits", None)
+        if limits is None:
+            from ..engine.budget import BudgetLimits
+
+            limits = BudgetLimits()
+        return budget_snapshot(limits, self._task_budget_usage())
+
     def snapshot(self):
         """Public fields only. Other agents may have persisted a running checkpoint."""
         self._load()
@@ -305,6 +323,9 @@ class ProjectTask:
         public = {k: self.data[k] for k in keys if k in self.data}
         if self.data.get("decisions"):
             public["decision_id"] = self.data["decisions"][-1]["decision_id"]
+        if self.data.get("job_evidence"):
+            public["job_evidence"] = dict(self.data["job_evidence"])
+        public["task_budget"] = self.task_budget_status()
         return public
 
     def _jobs(self):
@@ -460,7 +481,8 @@ class ProjectTask:
         if not self.resuming:
             self.data = {"schema": 2, "id": "task_" + uuid.uuid4().hex[:12], "owner": self.uid,
                          "project_id": self.pid, "rounds": 0,
-                         "effects": [], "jobs": [], "start": len(self.agent.messages)}
+                         "effects": [], "jobs": [], "start": len(self.agent.messages),
+                         "task_budget": empty_usage()}
             self._exists = False
             self._prev_state = None
         self.data.update(state="running", limit=self.limit)
@@ -659,11 +681,21 @@ class ProjectTask:
                 return reply(notice)
             a = self.agent
             a.clear_session_approvals()
+            effective, budget_error = effective_segment_limits(
+                a.budget_limits, a.task_budget_limits, self._task_budget_usage(),
+            )
+            if budget_error:
+                self.data["state"] = "paused"
+                self.data["pause_reason"] = "budget"
+                self._save()
+                return reply(f"已达到任务预算上限：{budget_error}。任务已暂停，请查看 /task-status。")
             if self.resuming:
                 goal = content_text(a.messages[self.data["start"]]["content"])
                 args = (f"恢复工程任务 {self.data['id']}。原目标：{goal}\n"
                         f"已核对后台任务：{self.last_job_states}。依据已有回执继续，禁止重放已完成动作。")
             a.task_window = self
+            original_limits = a.budget.limits
+            a.budget.limits = effective
             try:
                 answer = invoke(args, **options)
                 cancel = options.get("cancel_event")
@@ -692,6 +724,14 @@ class ProjectTask:
                 self.data["state"] = "paused"
                 raise
             finally:
+                used = a.budget.status()["used"]
+                task_usage = self._task_budget_usage()
+                for key in ("requests", "prompt_tokens", "completion_tokens", "total_tokens", "tool_calls"):
+                    task_usage[key] = int(task_usage.get(key, 0)) + int(used.get(key, 0) or 0)
+                task_usage["elapsed_seconds"] = round(
+                    float(task_usage.get("elapsed_seconds", 0.0)) + float(used.get("elapsed_seconds", 0.0)), 3,
+                )
+                a.budget.limits = original_limits
                 a.task_window = None
                 a.clear_session_approvals()
                 if self.segment_started:

@@ -99,7 +99,9 @@ python industrial_server.py --host 127.0.0.1 --port 8000 --data-dir data
 | `LUNA_BUDGET_INPUT_PRICE` / `LUNA_BUDGET_OUTPUT_PRICE` | 每百万输入/输出 token 的估算单价（可选） |
 | `LUNA_BUDGET_MAX_COST` | 估算费用上限（需同时设置单价） |
 
-`system_status` 提供 `budget` 分区查看当前用量和限制，`GET /api/usage` 同时返回 `budget` 当前状态。
+`system_status` 提供 `budget` 分区查看当前用量和限制，`GET /api/usage` 同时返回 `budget` 当前状态与今日 token 用量。工作台「运行任务」展示当前工程任务预算、暂停原因和后台任务证据核验状态，「审计」面板展示资源预算与今日/周期用量。
+
+另可通过 `LUNA_TASK_BUDGET_*` 配置 `/task` 全生命周期累计预算（同一任务跨 `/task`、`/resume` 累计）：`LUNA_TASK_BUDGET_MAX_REQUESTS`、`LUNA_TASK_BUDGET_MAX_TOKENS`、`LUNA_TASK_BUDGET_MAX_TOOL_CALLS`、`LUNA_TASK_BUDGET_MAX_SECONDS`、`LUNA_TASK_BUDGET_MAX_COST`、`LUNA_TASK_BUDGET_INPUT_PRICE`、`LUNA_TASK_BUDGET_OUTPUT_PRICE`。任务累计预算耗尽时暂停并记录 `pause_reason=budget`，`/task-status` 和任务接口返回累计用量、剩余额度和停止原因。
 
 ### 可选的本地模型与混合推理
 

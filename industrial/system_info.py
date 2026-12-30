@@ -79,6 +79,13 @@ def industrial_system_tools(agent: IndustrialAgent, overview: Callable[[], str])
             jobs = agent.jobs.list(owner=agent.user_id, metadata={"project_id": pid},
                                    active_only=True, limit=None)
             result["active_jobs"] = [{"id": j.id, "kind": j.kind, "status": j.status} for j in jobs]
+            evidence = (result.get("checkpoint") or {}).get("job_evidence", {}) if isinstance(
+                result.get("checkpoint"), dict) else {}
+            recent = agent.jobs.list(owner=agent.user_id, metadata={"project_id": pid}, limit=10)
+            result["recent_jobs"] = [{
+                "id": j.id, "kind": j.kind, "status": j.status,
+                "evidence_verified": (evidence.get(j.id) or {}).get("verified"),
+            } for j in recent]
         return result
 
     sections = {

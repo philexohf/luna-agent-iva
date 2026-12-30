@@ -48,6 +48,7 @@ from .project import ProjectStore
 from .requirements import assess_requirements
 from .runs import RunStore
 from .solution import SolutionStore
+from .task_runtime import ProjectTask
 from .util import file_sha256, now_iso, resolve_within, safe_segment
 from .vision.models import VisionModel
 from .vision.batch import batch_report
@@ -601,6 +602,17 @@ def build_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="项目不存在") from exc
         return {"project": project.to_dict(), "memory": projects.read_memory(pid, owner=uid)}
+
+    @app.get("/api/projects/{pid}/task")
+    def get_project_task(request: Request, pid: str) -> dict[str, Any]:
+        uid = _uid(request)
+        ag = _agent_for(uid)
+        try:
+            projects.get(pid, owner=uid)
+            snapshot = ProjectTask(ag, pid).snapshot()
+        except (KeyError, ValueError, OSError, TypeError) as exc:
+            raise HTTPException(status_code=404, detail="任务检查点不存在或不可用") from exc
+        return {"task": snapshot}
 
     @app.delete("/api/projects/{pid}")
     def delete_project(request: Request, pid: str) -> dict[str, Any]:
@@ -2310,8 +2322,12 @@ def build_app(
         getter = getattr(ag, "budget_status", None)
         budget = getter() if callable(getter) else {}
         if meter is None:
-            return {"summary": {}, "budget": budget}
-        return {"summary": meter.summary(days=days, user_id=uid), "budget": budget}
+            return {"summary": {}, "today": {}, "budget": budget}
+        return {
+            "summary": meter.summary(days=days, user_id=uid),
+            "today": meter.today(user_id=uid),
+            "budget": budget,
+        }
 
     # ---------- 静态工作台 ----------
 

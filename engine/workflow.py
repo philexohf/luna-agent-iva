@@ -13,9 +13,10 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -199,14 +200,29 @@ class WorkflowStore:
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=10)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
         return conn
+
+    @contextmanager
+    def _write(self):
+        """Serialize writes in-process and take an immediate SQLite write lock across processes."""
+        with self._lock:
+            with closing(self._connect()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield conn
+                except BaseException:
+                    conn.rollback()
+                    raise
+                else:
+                    conn.commit()
 
     def _init_schema(self) -> None:
         with closing(self._connect()) as conn, conn:
@@ -216,7 +232,7 @@ class WorkflowStore:
         if run.status not in RUN_STATUSES:
             raise ValueError(f"invalid workflow status: {run.status}")
         record = run.to_record()
-        with closing(self._connect()) as conn, conn:
+        with self._write() as conn:
             old_ids = [row["run_id"] for row in conn.execute(
                 "SELECT run_id FROM workflow_runs WHERE scope_id = ?", (run.scope_id,)
             )]
@@ -237,7 +253,7 @@ class WorkflowStore:
         record = run.to_record()
         update_cols = [key for key in record if key != "run_id"]
         assignments = ", ".join(f"{key} = ?" for key in update_cols)
-        with closing(self._connect()) as conn, conn:
+        with self._write() as conn:
             cur = conn.execute(
                 f"UPDATE workflow_runs SET {assignments} WHERE run_id = ?",
                 tuple(record[key] for key in update_cols) + (run.run_id,),
@@ -262,7 +278,7 @@ class WorkflowStore:
         return WorkflowRun.from_record(row) if row is not None else None
 
     def delete_scope(self, scope_id: str) -> None:
-        with closing(self._connect()) as conn, conn:
+        with self._write() as conn:
             run_ids = [row["run_id"] for row in conn.execute(
                 "SELECT run_id FROM workflow_runs WHERE scope_id = ?", (scope_id,)
             )]
@@ -282,7 +298,7 @@ class WorkflowStore:
         step_run_id: str | None = None,
     ) -> str:
         payload_hash = _sha256(payload_ref or "")
-        with closing(self._connect()) as conn, conn:
+        with self._write() as conn:
             existing = conn.execute(
                 "SELECT event_id FROM workflow_events WHERE run_id = ? AND idempotency_key = ?",
                 (run_id, idempotency_key),
@@ -342,7 +358,7 @@ class WorkflowStore:
         columns = ", ".join(record)
         placeholders = ", ".join("?" for _ in record)
         updates = ", ".join(f"{key} = excluded.{key}" for key in record if key != "step_run_id")
-        with closing(self._connect()) as conn, conn:
+        with self._write() as conn:
             conn.execute(
                 f"INSERT INTO step_runs ({columns}) VALUES ({placeholders}) "
                 f"ON CONFLICT(step_run_id) DO UPDATE SET {updates}",

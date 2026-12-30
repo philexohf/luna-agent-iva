@@ -37,19 +37,124 @@ class BudgetLimits:
     output_price_per_million: float = 0.0
 
     @classmethod
-    def from_env(cls) -> "BudgetLimits":
+    def from_env(cls, prefix: str = "LUNA_BUDGET_") -> "BudgetLimits":
         return cls(
-            max_requests=_env_int("LUNA_BUDGET_MAX_REQUESTS"),
-            max_tokens=_env_int("LUNA_BUDGET_MAX_TOKENS"),
-            max_tool_calls=_env_int("LUNA_BUDGET_MAX_TOOL_CALLS"),
-            max_seconds=_env_float("LUNA_BUDGET_MAX_SECONDS"),
-            max_cost=_env_float("LUNA_BUDGET_MAX_COST"),
-            input_price_per_million=_env_float("LUNA_BUDGET_INPUT_PRICE"),
-            output_price_per_million=_env_float("LUNA_BUDGET_OUTPUT_PRICE"),
+            max_requests=_env_int(prefix + "MAX_REQUESTS"),
+            max_tokens=_env_int(prefix + "MAX_TOKENS"),
+            max_tool_calls=_env_int(prefix + "MAX_TOOL_CALLS"),
+            max_seconds=_env_float(prefix + "MAX_SECONDS"),
+            max_cost=_env_float(prefix + "MAX_COST"),
+            input_price_per_million=_env_float(prefix + "INPUT_PRICE"),
+            output_price_per_million=_env_float(prefix + "OUTPUT_PRICE"),
         )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+_USAGE_FIELDS = ("requests", "prompt_tokens", "completion_tokens", "total_tokens", "tool_calls")
+
+
+def empty_usage() -> dict[str, Any]:
+    return {
+        "requests": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "tool_calls": 0,
+        "elapsed_seconds": 0.0,
+    }
+
+
+def _estimate_cost(limits: BudgetLimits, prompt_tokens: int, completion_tokens: int) -> float:
+    return (
+        prompt_tokens / 1_000_000 * limits.input_price_per_million
+        + completion_tokens / 1_000_000 * limits.output_price_per_million
+    )
+
+
+def budget_snapshot(limits: BudgetLimits, used: dict[str, Any]) -> dict[str, Any]:
+    """Serializable budget status with limits, used, remaining and blocked reason."""
+    usage = empty_usage()
+    usage.update({key: used.get(key, 0) for key in _USAGE_FIELDS})
+    usage["elapsed_seconds"] = round(float(used.get("elapsed_seconds", 0.0) or 0.0), 3)
+    cost = round(_estimate_cost(limits, int(usage["prompt_tokens"]), int(usage["completion_tokens"])), 6)
+    usage["estimated_cost"] = cost
+
+    def remaining(limit, value, cost_mode=False):
+        if not limit:
+            return None
+        return round(max(0.0, limit - value), 6) if cost_mode else max(0, limit - value)
+
+    rem = {
+        "requests": remaining(limits.max_requests, int(usage["requests"])),
+        "tokens": remaining(limits.max_tokens, int(usage["total_tokens"])),
+        "tool_calls": remaining(limits.max_tool_calls, int(usage["tool_calls"])),
+        "seconds": remaining(limits.max_seconds, float(usage["elapsed_seconds"]), True),
+        "cost": remaining(limits.max_cost, cost, True),
+    }
+    reason = None
+    if limits.max_requests and int(usage["requests"]) >= limits.max_requests:
+        reason = f"模型请求次数上限（{usage['requests']}/{limits.max_requests}）"
+    elif limits.max_tokens and int(usage["total_tokens"]) >= limits.max_tokens:
+        reason = f"Token 用量上限（{usage['total_tokens']}/{limits.max_tokens}）"
+    elif limits.max_tool_calls and int(usage["tool_calls"]) >= limits.max_tool_calls:
+        reason = f"工具调用次数上限（{usage['tool_calls']}/{limits.max_tool_calls}）"
+    elif limits.max_seconds and float(usage["elapsed_seconds"]) >= limits.max_seconds:
+        reason = f"任务时长上限（{limits.max_seconds:g} 秒）"
+    elif limits.max_cost and cost >= limits.max_cost:
+        reason = f"估算费用上限（{cost:.6g}/{limits.max_cost:g}）"
+    return {
+        "limits": limits.to_dict(),
+        "used": usage,
+        "remaining": rem,
+        "blocked_reason": reason,
+    }
+
+
+def effective_segment_limits(
+    per_chat: BudgetLimits, task: BudgetLimits, used: dict[str, Any],
+) -> tuple[BudgetLimits, str | None]:
+    """Combine per-chat limits with remaining cumulative task budget for one segment."""
+    fields = (
+        ("max_requests", "requests", "模型请求次数"),
+        ("max_tokens", "total_tokens", "Token 用量"),
+        ("max_tool_calls", "tool_calls", "工具调用次数"),
+        ("max_seconds", "elapsed_seconds", "任务时长"),
+    )
+    effective = asdict(per_chat)
+    usage = {key: used.get(key, 0) for key in (*_USAGE_FIELDS, "elapsed_seconds")}
+    for field, used_key, label in fields:
+        task_limit = getattr(task, field)
+        if not task_limit:
+            continue
+        current = float(usage.get(used_key, 0) or 0)
+        remaining = task_limit - current
+        if remaining <= 0:
+            shown = int(current) if isinstance(task_limit, int) else round(current, 3)
+            return per_chat, f"任务累计{label}上限（{shown}/{task_limit}）"
+        per_limit = getattr(per_chat, field)
+        effective[field] = min(per_limit, remaining) if per_limit else remaining
+    price_in = task.input_price_per_million or per_chat.input_price_per_million
+    price_out = task.output_price_per_million or per_chat.output_price_per_million
+    if task.max_cost:
+        task_cost = (
+            int(usage.get("prompt_tokens", 0) or 0) / 1_000_000 * price_in
+            + int(usage.get("completion_tokens", 0) or 0) / 1_000_000 * price_out
+        )
+        remaining_cost = task.max_cost - task_cost
+        if remaining_cost <= 0:
+            return per_chat, f"任务累计估算费用上限（{task_cost:.6g}/{task.max_cost:g}）"
+        effective["max_cost"] = (
+            min(per_chat.max_cost, remaining_cost) if per_chat.max_cost else remaining_cost
+        )
+        effective["input_price_per_million"] = price_in
+        effective["output_price_per_million"] = price_out
+    elif task.input_price_per_million or task.output_price_per_million:
+        if not per_chat.max_cost:
+            effective["input_price_per_million"] = price_in
+            effective["output_price_per_million"] = price_out
+    return BudgetLimits(**effective), None
 
 
 class BudgetExceeded(RuntimeError):
@@ -87,10 +192,7 @@ class BudgetTracker:
         self.tool_calls += max(0, int(count))
 
     def estimated_cost(self) -> float:
-        return (
-            self.prompt_tokens / 1_000_000 * self.limits.input_price_per_million
-            + self.completion_tokens / 1_000_000 * self.limits.output_price_per_million
-        )
+        return _estimate_cost(self.limits, self.prompt_tokens, self.completion_tokens)
 
     def blocked_reason(self) -> str | None:
         if self.stop_reason:
