@@ -589,6 +589,51 @@ def _review_input(ag, client, sol):
     return url, {"confirm": True, "evidence_id": data["review"]["evidence_id"]}
 
 
+def test_review_forks_only_receive_role_evidence(setup, monkeypatch):
+    from luna_industrial.industrial import joint_review
+
+    ag, client, sol, _ = setup
+    url, body = _review_input(ag, client, sol)
+    seen = {}
+
+    def capture(name, fn):
+        def run(snapshot, stopped):
+            seen[name] = snapshot
+            return fn(snapshot, stopped)
+        return run
+
+    monkeypatch.setattr(joint_review, "_ROLES", [(name, capture(name, fn)) for name, fn in joint_review._ROLES])
+
+    def review():
+        job = client.post(url + "/joint-review", json=body).json()["job"]
+        result = ag.jobs.wait(job["id"], timeout=10).result
+        return {r["name"]: r["fork"]["id"] for r in result["roles"]}
+
+    ids = review()
+    assert len(set(ids.values())) == 4 and review() == ids
+    assert {name: set(data) for name, data in seen.items()} == {
+        "数据分析": {"ok", "ng", "unique_images", "missing"},
+        "视觉诊断": {"errors", "diagnosis"},
+        "实验规划": {"usable", "diagnosis", "strategy"},
+        "质量审查": {"gate"},
+    }
+    assert ".png" not in str(seen) and sol.id not in str(seen) and "sha256" not in str(seen)
+    assert set(seen["质量审查"]["gate"]["candidate"]) == {"fn", "fp"}
+    assert "groups" not in seen["实验规划"]["diagnosis"]
+
+
+def test_review_fork_cannot_spend_another_roles_budget():
+    from luna_industrial.industrial import joint_review
+    from types import SimpleNamespace
+
+    budget = joint_review._Requests(4, 0)
+    role = {"fork": dict(id="data", used=1, limit=1)}
+    job = SimpleNamespace(cancel_event=threading.Event())
+    with pytest.raises(ValueError, match="角色请求"):
+        list(joint_review._request(lambda *_: pytest.fail(), ["task"], job, budget, [role]))
+    assert budget.local == 0
+
+
 def test_joint_review_approval_evidence_and_scope(setup):
     ag, client, sol, ws = setup
     url, body = _review_input(ag, client, sol)
@@ -605,6 +650,7 @@ def test_joint_review_approval_evidence_and_scope(setup):
     assert "漏检 1/1" in done.result["roles"][1]["facts"][0]
     assert "至少还需减少 1" in done.result["roles"][3]["facts"][1]
     assert not any("status" in row for row in done.result["roles"])
+    assert all(r["fork"]["used"] == r["fork"]["limit"] == 0 for r in done.result["roles"])
     assert len(ag.vision.runs.list(sol.project_id)) == 1 and ag.solutions.get(sol.id).version == 1
     assert client.get(url + "/experiments").json()["joint_review"]["id"] == done.id
     with pytest.raises(KeyError):
@@ -665,6 +711,8 @@ def test_rule_plan_keeps_both_sides_of_quality_tradeoff(setup):
     plan = result["plan"]
     assert plan["gate_status"] == "fail"
     assert any("新增误判" in check["evidence"] for check in plan["checks"])
+    ids = {r["name"]: r["fork"]["id"] for r in result["roles"]}
+    assert all(c["source_id"] == ids[c["source"]] for c in plan["checks"])
     assert any("漏检 -1 张，误检 +1 张" in check["evidence"] for check in plan["checks"])
     assert "新增误判" in result["decision"] and "误检 ≤ 0" in plan["steps"][-1]
 
@@ -703,6 +751,12 @@ def test_two_round_review_validates_and_limits_model_advice(setup, monkeypatch, 
     assert [len(tasks) for tasks in calls] == [4, 2 if scenario == "partial" else 4]
     assert all(".png" not in text and sol.id not in text for text in calls[1])
     assert "建议1" in calls[1][-1] and "建议3" in calls[1][-1]
+    assert "建议0" not in calls[1][-1] and "建议2" not in calls[1][-1]
+    assert all("fork" not in task and "analysis_status" not in task for task in calls[1])
+    forks = [r["fork"] for r in done.result["roles"]]
+    assert [f["used"] for f in forks] == ([1, 2, 1, 2] if scenario == "partial" else [2] * 4)
+    assert all(f["limit"] == 2 for f in forks)
+    assert sum(f["used"] for f in forks) == done.result["requests"]["local"]
     peers, plan = done.result["peers"], done.result["plan"]
     assert plan["gate_status"] == "fail" and "直接部署" not in str(plan)
     assert not ag.jobs.list(kind="experiment") and ag.solutions.get(sol.id).version == 1
@@ -797,7 +851,7 @@ def test_controlled_review_partial_failure(setup, monkeypatch, failure):
     sent = []
 
     def broken(snapshot, stopped):
-        snapshot["gate"]["status"] = "pass"
+        snapshot["gate"] = {"status": "pass"}
         if failure == "oversized":
             return ["x" * 5000]
         raise ValueError("private failure details")

@@ -261,7 +261,7 @@ export interface JointResult {
   route?: ReviewRoute
   primary?: { status: string; suggestion?: string }
   plan?: {
-    checks: Array<{ source: string; target: string; evidence: string; action: string }>
+    checks: Array<{ source: string; source_id?: string; target: string; evidence: string; action: string }>
     steps: string[]
     gate_status: string
     objections: number
@@ -282,6 +282,7 @@ export interface JointResult {
   roles: Array<{
     name: string
     facts: string[]
+    fork?: { id: string; focus: string; used: number; limit: number }
     analysis_status?: 'ok' | 'timeout' | 'cancelled' | 'error'
     status?: 'ok' | 'timeout' | 'cancelled' | 'empty' | 'error' | 'oversized'
     suggestion?: string

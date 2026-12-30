@@ -47,7 +47,7 @@ function ReviewPlan({ result }: { result: JointResult }) {
       {plan.gate_status === 'pass' ? '回归门禁通过' : '回归门禁未通过'}
     </Tag></p>
     {plan.checks.map(check => <div key={check.evidence}>
-      <Tag>{check.source} → {check.target}</Tag>{check.evidence}
+      <Tag title={check.source_id}>{check.source} → {check.target}</Tag>{check.evidence}
     </div>)}
     {!!peers?.length && <details open={!!(plan.objections || plan.incomplete)}>
       <summary>互审意见 · 异议或存疑 {plan.objections} 项 · 未完成 {plan.incomplete} 项</summary>
@@ -328,6 +328,11 @@ export function ExperimentPanel({ sid, version, onError, onApplied }: Props) {
               {role.analysis_status && role.analysis_status !== 'ok' && <Tag color="orange">
                 {role.analysis_status === 'timeout' ? '分析超时' : '分析未完成'}，请重新评审
               </Tag>}
+              {role.fork && <div className="muted" title={role.fork.id}>
+                {role.fork.focus}
+                <div>只读上下文 {role.fork.id.slice(0, 8)} · {role.fork.limit
+                  ? '本地请求 ' + role.fork.used + ' / ' + role.fork.limit : '仅规则'}</div>
+              </div>}
               {role.facts.map(fact => <div key={fact}>{fact}</div>)}
               {role.status && <p className="muted">{role.status === 'ok' ? '本地模型建议 · ' + role.suggestion :
                 role.status === 'oversized' ? '摘要过长，未发送本地模型' :

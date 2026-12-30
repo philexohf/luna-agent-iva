@@ -16,6 +16,11 @@ def analyze_snapshot(tasks, snapshot, cancelled, *, timeout=10):
     Each function receives (snapshot_copy, stopped). Running Python code must cooperate
     with stopped(). A late worker has no reference to the job or published results.
     """
+    return analyze_forks([(name, fn, snapshot) for name, fn in tasks], cancelled, timeout=timeout)
+
+
+def analyze_forks(tasks, cancelled, *, timeout=10):
+    """Run trusted (name, function, projected input) triples under one deadline."""
     if not 1 <= len(tasks) <= 8 or not 0 < timeout <= 60:
         raise ValueError("Invalid analysis budget")
     deadline = monotonic() + timeout
@@ -24,7 +29,7 @@ def analyze_snapshot(tasks, snapshot, cancelled, *, timeout=10):
     def stopped():
         return stop.is_set() or cancelled() or monotonic() >= deadline
 
-    def run(fn):
+    def run(fn, snapshot):
         if stopped():
             return ("cancelled" if cancelled() else "timeout", None)
         try:
@@ -38,14 +43,14 @@ def analyze_snapshot(tasks, snapshot, cancelled, *, timeout=10):
             return ("cancelled" if cancelled() else "timeout", None)
         return "ok", value
 
-    futures = [_POOL.submit(run, fn) for _, fn in tasks]
+    futures = [_POOL.submit(run, fn, data) for _, fn, data in tasks]
     pending = set(futures)
     try:
         while pending and not stopped():
             _, pending = wait(pending, timeout=max(0, min(.05, deadline - monotonic())))
         fallback = ("cancelled" if cancelled() else "timeout", None)
         return [(name, *(fallback if f in pending else f.result()))
-                for (name, _), f in zip(tasks, futures)]
+                for (name, _, _), f in zip(tasks, futures)]
     finally:
         stop.set()
         for f in pending:
