@@ -300,7 +300,8 @@ class ProjectTask:
         self._load()
         if not self.data:
             return None
-        keys = ("id", "state", "updated_at", "rounds", "limit", "last_success", "last_success_round", "pending", "failures")
+        keys = ("id", "state", "updated_at", "rounds", "limit", "last_success", "last_success_round",
+                "pending", "failures", "pause_reason")
         public = {k: self.data[k] for k in keys if k in self.data}
         if self.data.get("decisions"):
             public["decision_id"] = self.data["decisions"][-1]["decision_id"]
@@ -463,6 +464,7 @@ class ProjectTask:
             self._exists = False
             self._prev_state = None
         self.data.update(state="running", limit=self.limit)
+        self.data.pop("pause_reason", None)
         return None
 
     def begin_round(self):
@@ -667,6 +669,9 @@ class ProjectTask:
                 cancel = options.get("cancel_event")
                 if cancel is not None and cancel.is_set():
                     self.data["state"] = "paused"
+                elif getattr(a, "budget_stop_reason", None):
+                    self.data["state"] = "paused"
+                    self.data["pause_reason"] = "budget"
                 elif self.data["state"] == "running":
                     if self.data.get("failures"):
                         self.data["state"] = "paused"
@@ -681,6 +686,7 @@ class ProjectTask:
                             answer += reply(f"\n{evidence_error}，任务暂停。请核对运行记录后重试。")
                         else:
                             self.data["state"] = "finished"
+                            self.data.pop("pause_reason", None)
                 return answer
             except Exception:
                 self.data["state"] = "paused"

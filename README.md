@@ -86,6 +86,21 @@ python industrial_server.py --host 127.0.0.1 --port 8000 --data-dir data
 
 打开 [工作台](http://127.0.0.1:8000/) 或检查 [服务状态](http://127.0.0.1:8000/api/health)。服务从 `frontend/dist/` 托管前端；如果未构建前端，访问根路径会提示先在 `frontend` 目录执行 `npm install && npm run build`。
 
+### 单次对话资源预算（可选）
+
+默认不限制。设置以下环境变量并重启服务后，对单次对话（含一段 `/task` / `/resume` 会话）生效；超限后在下一个模型请求或工具步骤前停止，并写入审计 `budget_exceeded` 与项目 trace `budget.exceeded`。`/task` 因预算暂停时保留检查点，`/resume` 开始新的预算段。
+
+| 变量 | 作用 |
+| --- | --- |
+| `LUNA_BUDGET_MAX_REQUESTS` | 单次对话主模型请求次数上限 |
+| `LUNA_BUDGET_MAX_TOKENS` | 主对话累计 token 上限（按模型上报 usage） |
+| `LUNA_BUDGET_MAX_TOOL_CALLS` | 工具调用次数上限 |
+| `LUNA_BUDGET_MAX_SECONDS` | 本次对话时长上限（秒） |
+| `LUNA_BUDGET_INPUT_PRICE` / `LUNA_BUDGET_OUTPUT_PRICE` | 每百万输入/输出 token 的估算单价（可选） |
+| `LUNA_BUDGET_MAX_COST` | 估算费用上限（需同时设置单价） |
+
+`system_status` 提供 `budget` 分区查看当前用量和限制，`GET /api/usage` 同时返回 `budget` 当前状态。
+
 ### 可选的本地模型与混合推理
 
 工作台可以连接实现 OpenAI Chat Completions 流式协议的本地服务。自行选择服务、模型和硬件。默认沿用原主模型，无需安装额外推理引擎。启用前设置以下环境变量，重启工作台服务后生效。

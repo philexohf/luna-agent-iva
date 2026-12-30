@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .audit import AuditLogger
+from .budget import BudgetExceeded, BudgetLimits, BudgetTracker
 from .discovery import ToolDiscovery
 from .jobs import job_preflight
 from .events import Event, EventBus, EventType
@@ -162,6 +163,7 @@ class AgentCore:
         compression_keep_recent: int = 6,
         tools_enabled: bool = True,
         denied_tools: frozenset[str] = frozenset(),
+        budget_limits: BudgetLimits | None = None,
         meter_db: str = "meter.db",
         meter_enabled: bool = True,
         audit_db: str = "meter.db",
@@ -186,6 +188,9 @@ class AgentCore:
         # 主对话 usage 快照：后台 LLM 调用（压缩/画像合成）与主对话
         # 共享 llm.last_usage 会污染压缩判定——每次主请求流结束单独快照，账本只读它
         self._main_usage = None
+        self.budget_limits = budget_limits or BudgetLimits.from_env()
+        self.budget = BudgetTracker(self.budget_limits)
+        self.budget_stop_reason: str | None = None
         # Steer 注入：turn 活跃时用户消息入队，
         # 采样边界 drain 并入历史（顺序保持）——替代"同用户新消息=放弃旧流"
         self._pending_inputs: list[str] = []
@@ -288,6 +293,29 @@ class AgentCore:
         tools = list(self._registered_tools())
         self._all_tools = tools
         self.tool_map = {t.name: t for t in tools}
+
+    def budget_status(self) -> dict[str, Any]:
+        status = self.budget.status()
+        status["stop_reason"] = self.budget_stop_reason or status.get("stop_reason")
+        return status
+
+    def _budget_blocked(self) -> str | None:
+        reason = self.budget.blocked_reason()
+        if reason:
+            self.budget_stop_reason = reason
+        return reason
+
+    def _budget_stop(self, reason: str) -> str:
+        self.budget.stop(reason)
+        self.budget_stop_reason = reason
+        message = f"已达到本次资源预算上限：{reason}。已停止继续执行。"
+        self._append_assistant(message, {})
+        try:
+            self._audit.record("budget_exceeded", reason, outcome="stopped", detail=self.budget.status())
+        except Exception:  # noqa: BLE001 - 审计失败不阻断收尾
+            pass
+        self._trace_event("budget.exceeded", reason, self.budget.status())
+        return message
 
     def _needs_confirmation(self, name: str, tool: Any) -> bool:
         """本工具本次执行是否需要人工确认。
@@ -738,7 +766,11 @@ class AgentCore:
         self._advertised = frozenset(t.name for t in exposed)
         tools = [t.schema() for t in exposed] or None
         options = {"stop": cancel_event} if getattr(self.llm, "mode", None) == "local" else {}
+        blocked = self._budget_blocked()
+        if blocked:
+            raise BudgetExceeded(blocked)
         self._before_request(messages, tools)
+        self.budget.record_request()
         response = self.llm.chat_stream(messages, tools=tools, **options)
         tool_calls: dict[int, dict[str, Any]] = {}
         text_parts: list[str] = []
@@ -780,6 +812,7 @@ class AgentCore:
         # 主对话 usage 快照：流结束（含取消提前 break）即快照——
         # 后台任务随后覆盖 llm.last_usage 不再影响 token 账本
         self._main_usage = getattr(self.llm, "last_usage", None)
+        self.budget.record_usage(self._main_usage)
         return tool_calls, "".join(text_parts), finish_reason, "".join(reasoning_parts)
 
     def _is_context_overflow_error(self, exc: Exception) -> bool:
@@ -877,6 +910,7 @@ class AgentCore:
         statuses: list[tuple[str, str, str]] = []
         run_failure: str | None = None
         blocked = False
+        self.budget.record_tool_calls(len(tool_calls))
         for tc in tool_calls.values():
             if not tc["id"] or not tc["name"]:
                 continue
@@ -1541,8 +1575,10 @@ class AgentCore:
         images 为图片 data URL 列表（视觉模型），与文本一起组装为 user 消息 parts。
         """
         with self._chat_lock:
+            self.budget.reset()
+            self.budget_stop_reason = None
             if cancel_event is not None and cancel_event.is_set():
-                self.logger.info("对话已取消：新消息在开始前被取消，不进入本轮。")
+                self.logger.info("对话已取消，新消息在开始前已被取消，跳过本轮。")
                 return ""
             if before_turn is not None:
                 before_turn()
@@ -1770,10 +1806,20 @@ class AgentCore:
                             f"流程提示：环节「{timed_out_step}」时间到，已按流程表进入下一环节。"
                         )
                         continue
+                reason = self._budget_blocked()
+                if reason:
+                    msg = self._budget_stop(reason)
+                    on_text(msg)
+                    return msg
                 if window:
                     window.begin_round()
-                step = self._step(on_text, on_reasoning, on_tool_cb, on_todo, on_tool_start, turn_idx,
-                                  cancel_event=cancel_event, on_image=on_image)
+                try:
+                    step = self._step(on_text, on_reasoning, on_tool_cb, on_todo, on_tool_start, turn_idx,
+                                      cancel_event=cancel_event, on_image=on_image)
+                except BudgetExceeded as exc:
+                    msg = self._budget_stop(str(exc))
+                    on_text(msg)
+                    return msg
                 if window:
                     if step.tool_calls:
                         window.checkpoint()
@@ -2005,6 +2051,11 @@ class AgentCore:
         cancel_event: threading.Event | None,
     ) -> str:
         """策略：轮次将尽强制收尾（含额外一轮 LLM 流）。"""
+        reason = self._budget_blocked()
+        if reason:
+            msg = self._budget_stop(reason)
+            on_text(msg)
+            return msg
         self._inject_correction(
             f"工具轮次即将耗尽（已用 {turn_idx + 1}/{self.max_turns} 轮）。"
             "这是最后的机会，请基于目前掌握的信息，直接输出完整的最终回答，"
@@ -2012,13 +2063,28 @@ class AgentCore:
             "以及建议的下一步。"
         )
         self.logger.warning("轮次将尽，强制收尾（第 %d/%d 轮）", turn_idx + 1, self.max_turns)
-        final_tool_calls, final_text, _, final_reasoning = self._stream_turn_recover(on_text, on_reason=on_reasoning, cancel_event=cancel_event)
+        try:
+            final_tool_calls, final_text, _, final_reasoning = self._stream_turn_recover(on_text, on_reason=on_reasoning, cancel_event=cancel_event)
+        except BudgetExceeded as exc:
+            msg = self._budget_stop(str(exc))
+            on_text(msg)
+            return msg
         self._append_assistant(final_text, final_tool_calls, reasoning=final_reasoning)
         if final_tool_calls:
             self._append_tool_results(final_tool_calls, on_tool=on_tool_cb, on_todo=on_todo, on_tool_start=on_tool_start, cancel_event=cancel_event)
             if cancel_event is not None and cancel_event.is_set():
                 return final_text or step.text
-            final_tool_calls, final_text, _, final_reasoning = self._stream_turn_recover(on_text, allow_tools=False, on_reason=on_reasoning, cancel_event=cancel_event)
+            reason = self._budget_blocked()
+            if reason:
+                msg = self._budget_stop(reason)
+                on_text(msg)
+                return msg
+            try:
+                final_tool_calls, final_text, _, final_reasoning = self._stream_turn_recover(on_text, allow_tools=False, on_reason=on_reasoning, cancel_event=cancel_event)
+            except BudgetExceeded as exc:
+                msg = self._budget_stop(str(exc))
+                on_text(msg)
+                return msg
             self._append_assistant(final_text, final_tool_calls, reasoning=final_reasoning)
             if not final_tool_calls:
                 return final_text or step.text
@@ -2036,12 +2102,22 @@ class AgentCore:
         cancel_event: threading.Event | None,
     ) -> str:
         """策略：调试重试达上限（含总结轮 LLM 流）。"""
+        reason = self._budget_blocked()
+        if reason:
+            msg = self._budget_stop(reason)
+            on_text(msg)
+            return msg
         self._inject_correction(
             f"调试已重试 {debug_rounds} 次仍失败。"
             "现在必须停止重试。总结：1) 已尝试的方案 2) 失败原因 "
             "3) 建议下一步（可留给使用者手动执行）。"
         )
-        final_tool_calls, final_text, _, final_reasoning = self._stream_turn_recover(on_text, on_reason=on_reasoning, cancel_event=cancel_event)
+        try:
+            final_tool_calls, final_text, _, final_reasoning = self._stream_turn_recover(on_text, on_reason=on_reasoning, cancel_event=cancel_event)
+        except BudgetExceeded as exc:
+            msg = self._budget_stop(str(exc))
+            on_text(msg)
+            return msg
         self._append_assistant(final_text, final_tool_calls, reasoning=final_reasoning)
         if final_tool_calls:
             self._append_tool_results(final_tool_calls, on_tool=on_tool_cb, on_todo=on_todo, on_tool_start=on_tool_start, cancel_event=cancel_event)

@@ -2307,9 +2307,11 @@ def build_app(
         uid = _uid(request)
         ag = _agent_for(uid)
         meter = getattr(ag, "_meter", None)
+        getter = getattr(ag, "budget_status", None)
+        budget = getter() if callable(getter) else {}
         if meter is None:
-            return {"summary": {}}
-        return {"summary": meter.summary(days=days, user_id=uid)}
+            return {"summary": {}, "budget": budget}
+        return {"summary": meter.summary(days=days, user_id=uid), "budget": budget}
 
     # ---------- 静态工作台 ----------
 

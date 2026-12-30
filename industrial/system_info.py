@@ -62,6 +62,10 @@ def industrial_system_tools(agent: IndustrialAgent, overview: Callable[[], str])
         current = agent.projects.get(pid, owner=agent.user_id)
         return {"open": True, "id": current.id, "status": current.status}
 
+    def budget():
+        getter = getattr(agent, "budget_status", None)
+        return getter() if callable(getter) else {"state": "unknown"}
+
     def tasks():
         pid = agent.current_project_id
         result = {"session_todos": dict(Counter(t["status"] for t in agent.todo_list.items)),
@@ -78,7 +82,7 @@ def industrial_system_tools(agent: IndustrialAgent, overview: Callable[[], str])
         return result
 
     sections = {
-        "model": model, "tools": tools, "skills": skills, "mcp": mcp,
+        "model": model, "budget": budget, "tools": tools, "skills": skills, "mcp": mcp,
         "search": lambda: {"supervisor_state": agent.search_state() if agent.search_state else "unknown"},
         "cameras": lambda: _devices(agent.acquisition.list_cameras(passive=True)),
         "plcs": lambda: _devices(agent.trigger.list_plcs(passive=True)),
