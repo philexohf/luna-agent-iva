@@ -321,34 +321,20 @@ class ProjectTask:
                         for name, category in self.data.get("failures", {}).items())
 
     def _goal_report(self):
-        """Resolve a submitted goal against the stored report without another model call."""
-        from .experiments import Experiments
+        """Resolve a submitted goal workflow without another model call."""
+        from .experiment_workflow import attach_goal_job, goal_report
 
         spec = self.data.get("goal_job")
         if not spec:
             return None
-        if not isinstance(spec, dict) or spec["id"] not in self.data["jobs"]:
+        if not isinstance(spec, dict) or spec.get("id") not in self.data["jobs"]:
             raise ValueError("目标任务记录无效")
-        job = self.agent.jobs.get(spec["id"], owner=self.uid)
-        if job.kind != "experiment" or job.metadata.get("project_id") != self.pid:
-            raise ValueError("目标任务归属不匹配")
-        if job.status != "succeeded":
-            return None
-        if not isinstance(job.result, dict):
-            raise ValueError("缺少实验回执")
-        service = Experiments(self.agent.solutions, self.agent.vision, self.uid)
-        report = service.get(spec["solution_id"], job.result["experiment_id"])
-        search = report["adaptive"]
-        goal = search["goal"]
-        if (report["job_id"] != job.id or report["context"]["project_id"] != self.pid
-                or search["evidence_id"] != spec["evidence_id"] or search["budget"] != spec["budget"]
-                or goal != job.result.get("goal")
-                or {k: goal[k] for k in ("max_fn", "max_fp")} != spec["goal"]):
-            raise ValueError("目标与实验记录不匹配")
-        outcome = "达成" if goal["met"] else "未达成"
-        return (f"回归目标{outcome}，保留结果漏检 {goal['fn']} 张（上限 {goal['max_fn']}），"
-                f"误检 {goal['fp']} 张（上限 {goal['max_fp']}）。候选用量 {search['used']}/{search['budget']}。"
-                f"{search['stop']}。未自动采用参数。实验 {report['id']}")
+        if not spec.get("workflow_run_id"):
+            base = {key: spec[key] for key in ("id", "solution_id", "evidence_id", "goal", "budget") if key in spec}
+            spec = attach_goal_job(self.agent, self.pid, self.uid, base)
+            self.data["goal_job"] = spec
+            self._save()
+        return goal_report(self.agent, self.pid, self.uid, spec)
 
     def _summary(self):
         d = self.data
@@ -521,9 +507,12 @@ class ProjectTask:
         if submitted:
             entry["job_id"] = job
             if name == "experiment_start" and arguments.get("goal") is not None:
-                self.data["goal_job"] = dict(id=job, solution_id=arguments["solution_id"],
-                                             evidence_id=arguments["evidence_id"], goal=arguments["goal"],
-                                             budget=arguments["adaptive_budget"])
+                from .experiment_workflow import attach_goal_job
+
+                spec = {"id": job, "solution_id": arguments["solution_id"],
+                        "evidence_id": arguments["evidence_id"], "goal": arguments["goal"],
+                        "budget": arguments["adaptive_budget"]}
+                self.data["goal_job"] = attach_goal_job(self.agent, self.pid, self.uid, spec)
                 self.data["state"] = "paused"
                 self.handoff = (f"目标实验已提交（{job}），按批准的预算自动推进。"
                                 "用 /task-status 查看进度，完成后用 /resume 核对报告。")

@@ -150,6 +150,28 @@ def test_workflow_runtime_nodes_wait_approval_job_and_restart(tmp_path):
         pass
 
 
+def test_workflow_cancel_marks_active_step_and_is_idempotent(tmp_path):
+    store = WorkflowStore(tmp_path / "workflow.db")
+    definition = _node_definition()
+    handlers = {
+        "bind": lambda ctx: {"status": "succeeded"},
+        "job": lambda ctx: {"status": "waiting_job", "job_id": "j1"},
+        "verify": lambda ctx: {"status": "succeeded", "branch": "met"},
+    }
+    runtime = WorkflowRuntime(store, definition, handlers)
+    run = runtime.create("alice", "scope-cancel")
+    run = runtime.advance(run.run_id)
+    run = runtime.resolve_approval(run.run_id, True)
+    run = runtime.advance(run.run_id)
+    assert run.status == "waiting_job"
+    cancelled = runtime.cancel(run.run_id, actor="alice", reason="user cancelled")
+    assert cancelled.status == "cancelled"
+    assert store.list_steps(run.run_id)[-1]["status"] == "cancelled"
+    again = runtime.cancel(run.run_id)
+    assert again.status == "cancelled"
+    assert [e["type"] for e in store.list_events(run.run_id)].count("run.state_changed") == 1
+
+
 def test_workflow_definition_validation_and_missing_handler(tmp_path):
     import pytest
 

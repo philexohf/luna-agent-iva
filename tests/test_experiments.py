@@ -1103,6 +1103,15 @@ def test_task_goal_handoff_verifies_result_without_new_model_call(setup, monkeyp
     job = ag.jobs.wait(jobs[0].id, timeout=15)
     assert job.status == "succeeded", job.error
     assert "回归目标达成" in ag.chat("/task-status")
+    from luna_industrial.engine.workflow import WorkflowStore
+    from luna_industrial.industrial.experiment_workflow import goal_scope
+
+    wf = WorkflowStore(ag.projects.base_dir / "workflow.db").latest_run(goal_scope(sol.project_id))
+    assert wf is not None and wf.status == "finished"
+    assert wf.projection["outputs"]["verify_goal"]["met"] is True
+    assert {s["step_id"] for s in WorkflowStore(ag.projects.base_dir / "workflow.db").list_steps(wf.run_id)} == {
+        "wait_job", "verify_goal", "end",
+    }
     if corrupt:
         (service._root(sol.id) / (job.result["experiment_id"] + ".json")).write_text("{}")
         assert "无法核实" in ag.chat("/task-status")

@@ -764,14 +764,24 @@ class WorkflowRuntime:
             raise KeyError(f"workflow run not found: {run_id}")
         if run.status in ("cancelled", "finished"):
             return run
-        step_id = self._step_id(run.run_id, run.current_step_id or "cancelled")
+        previous = run.status
+        node_id = run.current_step_id
+        step_id = self._step_id(run.run_id, node_id or "cancelled")
+        if node_id:
+            step = self._step(run.run_id, node_id)
+            if step is not None and step.get("status") not in ("succeeded", "failed", "cancelled"):
+                step.update({"status": "cancelled", "error_class": "cancelled", "finished_at": _now_iso()})
+                self.store.upsert_step(step)
+                self._append_step_event(run.run_id, step_id, "step.ended",
+                                        key=f"step-end:{run.run_id}:{node_id}:cancelled",
+                                        payload={"step_id": node_id, "reason": "cancelled"})
         run.status = "cancelled"
         run.pause_reason = reason or None
         self._save(run)
         self.store.append_event(
             run.run_id, "run.state_changed", actor,
             idempotency_key=f"cancelled:{run.run_id}:{uuid.uuid4().hex[:8]}",
-            payload_ref=json.dumps({"from": "active", "to": "cancelled", "reason": reason}, ensure_ascii=False),
+            payload_ref=json.dumps({"from": previous, "to": "cancelled", "reason": reason}, ensure_ascii=False),
             step_run_id=step_id,
         )
         return run
