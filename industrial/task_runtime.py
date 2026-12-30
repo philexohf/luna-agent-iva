@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..engine.messages import content_text
-from .util import atomic_write_json, now_iso, safe_segment, stable_hash
+from ..engine.workflow import WorkflowRun, WorkflowStore
+from .util import now_iso, safe_segment, stable_hash
 
 if TYPE_CHECKING:
     from .agent import IndustrialAgent
@@ -23,6 +24,20 @@ CAMERA_ACTIONS = frozenset({"camera_capture", "signal_write", "plc_cycle_run", "
 PLC_ACTIONS = frozenset({"plc_cycle_run", "plc_signal_write", "device_restore"})
 DEVICE_ACTIONS = CAMERA_ACTIONS | PLC_ACTIONS
 _STATES = {"running": "上次执行中断", "paused": "已暂停", "cancelled": "已取消", "finished": "本轮已结束"}
+_PROJECTION_KEYS = ("effects", "jobs", "failures", "decisions", "pending", "intent")
+_DOMAIN_KEYS = ("goal_job",)
+_WORKFLOW_KEY = "agent_task"
+_WORKFLOW_VERSION = "1"
+_DEFINITION_HASH = stable_hash([_WORKFLOW_KEY, _WORKFLOW_VERSION])
+_STEP_STATUS = {
+    "running": "running",
+    "waiting_approval": "waiting_approval",
+    "waiting_job": "waiting_job",
+    "paused": "failed",
+    "uncertain": "failed",
+    "cancelled": "cancelled",
+    "finished": "succeeded",
+}
 
 
 _RECOVERY = {
@@ -65,6 +80,9 @@ class ProjectTask:
         self.pid = agent.current_project_id
         self.uid = agent.user_id
         self.path = agent.projects.base_dir / "projects" / safe_segment(self.pid, "project_id") / "task.json"
+        self.store = WorkflowStore(agent.projects.base_dir / "workflow.db")
+        self._exists = False
+        self._prev_state: str | None = None
         self.data = {}
         self.resuming = False
         self.limit = agent.max_turns
@@ -80,15 +98,158 @@ class ProjectTask:
         versions = [(s.id, s.version, s.status) for s in self.agent.solutions.list(self.pid, user_id=self.uid)]
         return stable_hash([project.spec, project.status, versions])
 
+    def _to_run(self) -> WorkflowRun:
+        data = self.data
+        return WorkflowRun(
+            run_id=str(data["id"]),
+            owner=str(data["owner"]),
+            scope_id=self.pid,
+            workflow_key=_WORKFLOW_KEY,
+            workflow_version=_WORKFLOW_VERSION,
+            definition_hash=_DEFINITION_HASH,
+            status=str(data.get("state") or "running"),
+            pause_reason=data.get("pause_reason"),
+            current_step_id="agent",
+            current_attempt=1,
+            rounds=int(data.get("rounds") or 0),
+            round_limit=data.get("limit"),
+            last_success_tool=data.get("last_success"),
+            last_success_round=data.get("last_success_round"),
+            context_revision=data.get("revision"),
+            history_start=data.get("start"),
+            history_size=data.get("history_size"),
+            history_hash=data.get("history_hash"),
+            projection={key: data[key] for key in _PROJECTION_KEYS if key in data},
+            metadata={key: data[key] for key in _DOMAIN_KEYS if key in data},
+            created_at=str(data.get("created_at") or now_iso()),
+            updated_at=str(data.get("updated_at") or now_iso()),
+            finished_at=data.get("finished_at"),
+        )
+
+    def _from_run(self, run: WorkflowRun) -> dict:
+        data = {
+            "schema": 2,
+            "id": run.run_id,
+            "owner": run.owner,
+            "project_id": run.scope_id,
+            "state": run.status,
+            "rounds": run.rounds,
+            "effects": [],
+            "jobs": [],
+            "start": run.history_start if run.history_start is not None else 0,
+            "created_at": run.created_at,
+            "updated_at": run.updated_at,
+        }
+        if run.pause_reason is not None:
+            data["pause_reason"] = run.pause_reason
+        if run.round_limit is not None:
+            data["limit"] = run.round_limit
+        if run.last_success_tool is not None:
+            data["last_success"] = run.last_success_tool
+        if run.last_success_round is not None:
+            data["last_success_round"] = run.last_success_round
+        if run.context_revision is not None:
+            data["revision"] = run.context_revision
+        if run.history_size is not None:
+            data["history_size"] = run.history_size
+        if run.history_hash is not None:
+            data["history_hash"] = run.history_hash
+        if run.finished_at is not None:
+            data["finished_at"] = run.finished_at
+        data.update(run.projection)
+        data.update(run.metadata)
+        return data
+
+    def _step_record(self, run: WorkflowRun) -> dict:
+        projection = run.projection
+        decisions = projection.get("decisions") if isinstance(projection.get("decisions"), list) else []
+        decision_id = decisions[-1].get("decision_id") if decisions and isinstance(decisions[-1], dict) else None
+        jobs = projection.get("jobs") if isinstance(projection.get("jobs"), list) else []
+        status = _STEP_STATUS.get(run.status, "running")
+        error_class = None
+        if status in ("failed", "cancelled"):
+            error_class = "uncertain" if run.status == "uncertain" else (
+                run.pause_reason if run.pause_reason in _RECOVERY else "execution"
+            )
+        return {
+            "step_run_id": f"{run.run_id}:agent:1",
+            "run_id": run.run_id,
+            "step_id": "agent",
+            "node_type": "agent",
+            "attempt": 1,
+            "status": status,
+            "decision_id": decision_id,
+            "job_id": jobs[-1] if jobs and isinstance(jobs[-1], str) else None,
+            "idempotency_key": f"{run.run_id}:agent:1",
+            "input_hash": run.context_revision,
+            "output_hash": run.history_hash,
+            "result_ref": None,
+            "error_class": error_class,
+            "metadata_json": {"rounds": run.rounds, "round_limit": run.round_limit},
+            "started_at": run.created_at,
+            "finished_at": run.finished_at if run.status in _TERMINAL else None,
+        }
+
+    def _event(self, event_type: str, key: str, payload: dict | None = None, *,
+               actor: str | None = None, step_run_id: str | None = None) -> None:
+        if not self._exists:
+            return
+        payload_ref = json.dumps(payload or {}, ensure_ascii=False, sort_keys=True) if payload is not None else None
+        self.store.append_event(
+            str(self.data["id"]), event_type, actor or self.uid,
+            idempotency_key=key, payload_ref=payload_ref,
+            step_run_id=step_run_id or f"{self.data['id']}:agent:1",
+        )
+
     def _save(self):
         self.data["updated_at"] = now_iso()
-        atomic_write_json(self.path, self.data)
+        self.data.setdefault("created_at", self.data["updated_at"])
+        run = self._to_run()
+        if not self._exists:
+            self.store.create_run(run)
+            self._exists = True
+            self.store.append_event(
+                run.run_id, "run.created", "system",
+                idempotency_key=f"created:{run.run_id}",
+                payload_ref=json.dumps({
+                    "workflow_key": run.workflow_key,
+                    "workflow_version": run.workflow_version,
+                    "round_limit": run.round_limit,
+                }, ensure_ascii=False, sort_keys=True),
+            )
+            self.store.append_event(
+                run.run_id, "step.started", "system",
+                idempotency_key=f"step-start:{run.run_id}:agent:1",
+                payload_ref=json.dumps({"step_id": "agent", "node_type": "agent"}, ensure_ascii=False),
+                step_run_id=f"{run.run_id}:agent:1",
+            )
+            self._prev_state = run.status
+        else:
+            self.store.save_run(run)
+            if run.status != self._prev_state:
+                self.store.append_event(
+                    run.run_id, "run.state_changed", "system",
+                    idempotency_key=f"state:{run.run_id}:{run.status}:{uuid.uuid4().hex[:12]}",
+                    payload_ref=json.dumps({
+                        "from": self._prev_state, "to": run.status, "reason": run.pause_reason,
+                    }, ensure_ascii=False, sort_keys=True),
+                )
+                if run.status in _TERMINAL:
+                    self.store.append_event(
+                        run.run_id, "run.finished", "system",
+                        idempotency_key=f"finished:{run.run_id}",
+                        payload_ref=json.dumps({"status": run.status}, ensure_ascii=False),
+                    )
+                    self.store.append_event(
+                        run.run_id, "step.ended", "system",
+                        idempotency_key=f"step-end:{run.run_id}:agent:1",
+                        payload_ref=json.dumps({"status": run.status}, ensure_ascii=False),
+                        step_run_id=f"{run.run_id}:agent:1",
+                    )
+                self._prev_state = run.status
+        self.store.upsert_step(self._step_record(run))
 
-    def _load(self):
-        self.agent.projects.get(self.pid, owner=self.uid)
-        if not self.path.exists():
-            return
-        data = json.loads(self.path.read_text(encoding="utf-8"))
+    def _validate_legacy(self, data: object) -> dict:
         if (not isinstance(data, dict) or data.get("owner") != self.uid or data.get("project_id") != self.pid
                 or data.get("state") not in _STATES or data.get("schema") != 1):
             raise ValueError("Invalid task checkpoint")
@@ -107,7 +268,32 @@ class ProjectTask:
         failures = data.get("failures", {})
         if not isinstance(failures, dict) or any(v not in _RECOVERY for v in failures.values()):
             raise ValueError("Invalid task failures")
-        self.data = data
+        migrated = dict(data)
+        migrated["schema"] = 2
+        migrated.pop("phase", None)
+        migrated.setdefault("created_at", data.get("updated_at") or now_iso())
+        return migrated
+
+    def _load(self):
+        self.agent.projects.get(self.pid, owner=self.uid)
+        run = self.store.latest_run(self.pid)
+        if run is not None:
+            if run.scope_id != self.pid or run.owner != self.uid:
+                raise ValueError("Invalid task checkpoint")
+            self.data = self._from_run(run)
+            self._exists = True
+            self._prev_state = self.data["state"]
+            return
+        if not self.path.exists():
+            self.data = {}
+            self._exists = False
+            return
+        legacy = json.loads(self.path.read_text(encoding="utf-8"))
+        migrated = self._validate_legacy(legacy)
+        self.data = migrated
+        self._prev_state = migrated["state"]
+        self._exists = False
+        self._save()
 
     def snapshot(self):
         """Public fields only. Other agents may have persisted a running checkpoint."""
@@ -228,9 +414,11 @@ class ProjectTask:
         elif self.data and self.data["state"] not in _TERMINAL:
             return "当前项目有未完成的任务，请先 /resume 或 /cancel-task。"
         if not self.resuming:
-            self.data = {"schema": 1, "id": "task_" + uuid.uuid4().hex[:12], "owner": self.uid,
+            self.data = {"schema": 2, "id": "task_" + uuid.uuid4().hex[:12], "owner": self.uid,
                          "project_id": self.pid, "rounds": 0,
                          "effects": [], "jobs": [], "start": len(self.agent.messages)}
+            self._exists = False
+            self._prev_state = None
         self.data.update(state="running", limit=self.limit)
         return None
 
@@ -244,6 +432,14 @@ class ProjectTask:
         self.decision = dict(request, receipts=[])
         self.data["decisions"] = [*self.data.get("decisions", [])[-15:], self.decision]
         self.checkpoint()
+        self._event(
+            "decision.request",
+            f"decision:{self.data['id']}:{request.get('decision_id')}:request",
+            {key: request.get(key) for key in (
+                "decision_id", "task_id", "round", "model", "settings_hash", "prompt_hash",
+                "context_hash", "tools_hash", "policy_hash", "strategy",
+            ) if key in request},
+        )
         self.segment_started = True
 
     def _needs_receipt(self, name):
@@ -284,6 +480,11 @@ class ProjectTask:
         self.data["pending"] = name
         self.data["intent"] = {"action_hash": self.pending, "decision_id": self.decision["decision_id"]}
         self._save()
+        self._event(
+            "tool.intent",
+            f"intent:{self.data['id']}:{self.pending}",
+            {"tool": name, "action_hash": self.pending, "decision_id": self.decision["decision_id"]},
+        )
         return None
 
     def after_tool(self, name, arguments, status, result):
@@ -330,6 +531,28 @@ class ProjectTask:
             self.data["state"] = "paused"
             self.handoff = "目标实验没有有效提交回执，任务已暂停。请核对审批、预检依据和任务记录。"
         self.decision["receipts"].append(entry)
+        decision_id = self.decision.get("decision_id")
+        receipt_payload = {
+            key: entry[key] for key in ("tool", "action_hash", "result_hash", "status", "job_id")
+            if key in entry
+        }
+        self._event(
+            "tool.receipt",
+            f"receipt:{self.data['id']}:{decision_id}:{entry['action_hash']}:{entry['result_hash']}",
+            receipt_payload,
+        )
+        if submitted:
+            self._event(
+                "job.submitted",
+                f"job:{self.data['id']}:{job}",
+                {"job_id": job, "tool": name, "action_hash": entry["action_hash"]},
+            )
+        elif status != "success":
+            self._event(
+                "failure.recorded",
+                f"failure:{self.data['id']}:{entry['action_hash']}:{entry['result_hash']}",
+                {"tool": name, "category": _failure(status, result)},
+            )
         if self.pending:
             # A raised handler may already have submitted a physical operation.
             if (result.startswith("工具执行异常")

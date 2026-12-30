@@ -27,8 +27,8 @@ def test_budget_restart_and_terminal_state(tmp_path):
     a = agent_for(tmp_path, call("vision_models"))
     assert "暂停" in a.chat("/task 1 读取检测模型")
     assert len(a.llm.calls) == 1
-    path = ProjectTask(a).path
-    assert "读取检测模型" not in path.read_text(encoding="utf-8")
+    storage = json.dumps(ProjectTask(a).store.dump_all(), ensure_ascii=False)
+    assert "读取检测模型" not in storage
     b = agent_for(tmp_path, "done", pid=a.current_project_id)
     assert "vision_models" in b.chat("/task-status")
     assert "未完成" in b.chat("/task other")
@@ -62,10 +62,10 @@ def test_resume_checks_before_model_call(tmp_path, change, expected):
     elif change == "history":
         a.replace_history([])
     else:
-        path = ProjectTask(a).path
-        data = json.loads(path.read_text(encoding="utf-8"))
-        data[change] = "other"
-        path.write_text(json.dumps(data), encoding="utf-8")
+        task = ProjectTask(a)
+        task._load()
+        task.data[change] = "other"
+        task._save()
     assert expected in a.chat("/resume")
     assert len(a.llm.calls) == 1
 
@@ -107,11 +107,16 @@ def test_device_commands_never_replayed(tmp_path):
 def test_legacy_phase_checkpoint_still_loads(tmp_path):
     a = agent_for(tmp_path, call("vision_models"), "done")
     a.chat("/task 1 查看模型")
-    path = ProjectTask(a).path
-    data = json.loads(path.read_text(encoding="utf-8"))
-    data["phase"] = "plan"
-    path.write_text(json.dumps(data), encoding="utf-8")
+    task = ProjectTask(a)
+    task._load()
+    legacy = dict(task.data)
+    legacy["schema"] = 1
+    legacy["phase"] = "plan"
+    task.store.delete_scope(a.current_project_id)
+    task.path.parent.mkdir(parents=True, exist_ok=True)
+    task.path.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
     assert a.chat("/resume") == "done"
+    assert ProjectTask(a).snapshot()["state"] == "finished"
 
 
 def test_resume_requires_job_receipt_and_new_approval(tmp_path):
@@ -208,7 +213,9 @@ def test_task_cannot_accept_missing_run(tmp_path):
 
 def test_request_persisted_before_dispatch_and_private_receipt(tmp_path):
     def inspect(_):
-        checkpoint = json.loads(ProjectTask(a).path.read_text(encoding="utf-8"))
+        checkpoint_task = ProjectTask(a)
+        checkpoint_task._load()
+        checkpoint = checkpoint_task.data
         request = checkpoint["decisions"][-1]
         assert request["round"] == 1 and request["receipts"] == []
         assert request["revision"] == checkpoint["revision"]
@@ -217,9 +224,11 @@ def test_request_persisted_before_dispatch_and_private_receipt(tmp_path):
 
     a = agent_for(tmp_path, inspect, confirm=lambda *_: True)
     a.chat("/task 1 更新项目 private-goal")
-    raw = ProjectTask(a).path.read_text(encoding="utf-8")
+    task = ProjectTask(a)
+    task._load()
+    raw = json.dumps(task.store.dump_all(), ensure_ascii=False)
     assert "private-goal" not in raw and "private-part" not in raw
-    data = json.loads(raw)
+    data = task.data
     request = data["decisions"][0]
     assert request["receipts"][0]["action_hash"] == data["effects"][0]
     assert "intent" not in data and "pending" not in data
@@ -246,7 +255,9 @@ def test_unknown_write_result_blocks_batch_and_restart(tmp_path):
     calls = []
 
     def lost(args):
-        intent = json.loads(ProjectTask(a).path.read_text(encoding="utf-8"))["intent"]
+        task = ProjectTask(a)
+        task._load()
+        intent = task.data["intent"]
         calls.append(intent)
         raise RuntimeError("lost acknowledgement")
 
