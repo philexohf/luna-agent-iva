@@ -1042,6 +1042,8 @@ def test_trusted_strategy_catalog_and_worker(monkeypatch):
         plugins._permutation([["threshold"]], "print('[1]')")
     with pytest.raises(ValueError, match="失败"):
         plugins._permutation([], "raise SystemExit(2)")
+    monkeypatch.setattr(plugins, "_permutation", lambda *_: (_ for _ in ()).throw(ValueError("超时")))
+    assert pinned.diagnose(lambda: {"patches": patches})["patches"] == patches
 
 
 @pytest.mark.parametrize("limit,budget,used,met", [(2, 4, 0, True), (1, 4, 1, True),

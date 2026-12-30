@@ -6,6 +6,9 @@ from .quality import quality_gate
 from .vision.runner import verified_run
 
 
+CHAIN_EVIDENCE_TOOLS = frozenset({"project_update", "solution_create", "solution_apply", "vision_run"})
+
+
 class InspectionEvidence:
     def __init__(self, agent):
         self.agent = agent
@@ -86,7 +89,7 @@ class InspectionEvidence:
         return evidence
 
     def resolve(self, name, args, result, *, standalone=False):
-        if name not in {"project_update", "solution_create", "solution_apply", "vision_run"}:
+        if name not in CHAIN_EVIDENCE_TOOLS:
             return "success", result
         data = None
         try:

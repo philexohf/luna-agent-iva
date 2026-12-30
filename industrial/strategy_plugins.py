@@ -59,7 +59,10 @@ class Strategy:
         result = diagnose(*args)
         patches = result["patches"]
         if self.worker and len(patches) > 1:
-            order = _permutation([sorted(p) for p in patches], self.worker)
+            try:
+                order = _permutation([sorted(p) for p in patches], self.worker)
+            except Exception:  # noqa: BLE001 - 排序插件失败时回退默认诊断顺序
+                return result
             return {**result, "patches": [patches[i] for i in order]}
         return result
 

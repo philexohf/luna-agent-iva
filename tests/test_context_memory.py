@@ -135,6 +135,37 @@ def test_image_limit_retries_once_and_keeps_current_image(tmp_path, monkeypatch)
     assert pictures(a.messages) == refs
 
 
+def test_image_retry_falls_back_to_prune_when_context_still_overflow(tmp_path, monkeypatch):
+    def reject(messages):
+        raise ValueError("too many images")
+
+    def overflow(messages):
+        raise ValueError("maximum context length exceeded")
+
+    a = make_agent(tmp_path, reject, overflow, "ok")
+    add_images(a)
+    a.messages.insert(0, {"role": "tool", "tool_call_id": "old", "content": "x" * 5000})
+    monkeypatch.setattr(a, "_resolve_image_url", lambda s: s)
+    a._trim_history()
+    assert a._stream_turn_recover(lambda _: None)[1] == "ok"
+    assert a._omit_history_images is True
+    assert len(a.llm.calls) >= 3
+
+
+def test_recalled_images_clear_when_turn_aborts(tmp_path, monkeypatch):
+    def fail(messages):
+        raise ValueError("upstream failure")
+
+    a = make_agent(tmp_path, fail)
+    add_images(a)
+    monkeypatch.setattr(a, "_resolve_image_url", lambda s: s)
+    a.context_memory.recall({"file_id": "000000000001"})
+    assert a.context_memory.recalled
+    with pytest.raises(ValueError):
+        a.chat("继续")
+    assert not a.context_memory.recalled
+
+
 def test_summary_and_size_estimation_do_not_load_image_bytes(tmp_path, monkeypatch):
     a = make_agent(tmp_path)
     add_images(a)

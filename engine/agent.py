@@ -815,8 +815,8 @@ class AgentCore:
                     for m in view[:self._last_user(view)]
                 ):
                     self._omit_history_images = True
-                    return self._stream_turn(on_text, allow_tools=allow_tools, on_reason=on_reason,
-                                             cancel_event=cancel_event)
+                    return self._stream_turn_recover(on_text, allow_tools=allow_tools, on_reason=on_reason,
+                                                     cancel_event=cancel_event)
             if not self._is_context_overflow_error(exc):
                 raise
             self.logger.warning("上下文超限错误（%s），尝试 prune+压缩后重试一次", type(exc).__name__)
@@ -1120,12 +1120,12 @@ class AgentCore:
             if cancel_event is not None and cancel_event.is_set():
                 return "已中断：用户停止。"
 
-            def recheck(owner, project_id):
+            def recheck(owner, metadata):
                 if (owner != self.user_id or self.tool_map.get(name) is not tool
                         or self._job_scope(name, tool, arguments) != scope[0]
                         or self._domain_denial(name, arguments)):
                     raise PermissionError("后台执行环境或权限已变化，任务未执行")
-                self._check_job_project(arguments, project_id)
+                self._check_job_metadata(arguments, metadata or {})
 
             with job_preflight(recheck, self._decision_id):
                 result = self._dispatch_tool(name, tool, args_json)
@@ -1152,7 +1152,7 @@ class AgentCore:
         return (self._job_scope(name, tool, arguments), self._advertised,
                 self._chain, self._chain.current() if self._chain else None, self.task_window)
 
-    def _check_job_project(self, arguments, project_id):
+    def _check_job_metadata(self, arguments, metadata):
         pass
 
     def _job_scope(self, name, tool, arguments):

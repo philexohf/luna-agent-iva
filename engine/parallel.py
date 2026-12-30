@@ -10,15 +10,6 @@ from time import monotonic
 _POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="luna-analysis")
 
 
-def analyze_snapshot(tasks, snapshot, cancelled, *, timeout=10):
-    """Run up to eight (name, function) pairs with isolated inputs and a shared deadline.
-
-    Each function receives (snapshot_copy, stopped). Running Python code must cooperate
-    with stopped(). A late worker has no reference to the job or published results.
-    """
-    return analyze_forks([(name, fn, snapshot) for name, fn in tasks], cancelled, timeout=timeout)
-
-
 def analyze_forks(tasks, cancelled, *, timeout=10):
     """Run trusted (name, function, projected input) triples under one deadline."""
     if not 1 <= len(tasks) <= 8 or not 0 < timeout <= 60:

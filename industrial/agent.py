@@ -21,7 +21,7 @@ from .deployment import DeploymentService
 from .decision import ThresholdSession
 from .diagnostics import DiagnosticsService
 from .feedback import FeedbackStore
-from .inspection_evidence import InspectionEvidence
+from .inspection_evidence import CHAIN_EVIDENCE_TOOLS, InspectionEvidence
 from .knowledge import KnowledgeService
 from .trigger import TriggerService
 from .mcp.client import MCPManager
@@ -33,7 +33,7 @@ from .skills import SkillStore
 from .solution import SolutionStore
 from .tools import make_tools
 from .tool_groups import GROUPS
-from .task_runtime import COMMANDS, DEVICE_ACTIONS, ProjectTask
+from .task_runtime import CAMERA_ACTIONS, COMMANDS, DEVICE_ACTIONS, PLC_ACTIONS, ProjectTask
 from .system_info import industrial_system_tools
 from .util import stable_hash
 from .vision.models import VisionModelRegistry
@@ -525,7 +525,8 @@ class IndustrialAgent(AgentCore):
         return (name in MANDATORY_APPROVALS or name in DEVICE_ACTIONS or name.startswith("mcp__")
                 or super()._needs_confirmation(name, tool))
 
-    def _check_job_project(self, arguments, project_id):
+    def _check_job_metadata(self, arguments, metadata):
+        project_id = metadata.get("project_id") if isinstance(metadata, dict) else None
         if project_id:
             if project_id != (arguments.get("project_id") or self.current_project_id):
                 raise PermissionError("后台任务项目与授权不一致")
@@ -533,10 +534,10 @@ class IndustrialAgent(AgentCore):
 
     def _job_scope(self, name, tool, arguments):
         camera = plc = None
-        if name in {"camera_capture", "signal_write", "plc_cycle_run", "device_restore"}:
+        if name in CAMERA_ACTIONS:
             camera = self.acquisition.approval_state(
                 str(arguments.get("camera_id") or "").strip(), arguments.get("snapshot_id"))
-        if name in {"plc_cycle_run", "plc_signal_write", "device_restore"}:
+        if name in PLC_ACTIONS:
             plc = self.trigger.approval_state(str(arguments.get("plc_id") or "").strip())
         return (super()._job_scope(name, tool, arguments), self._tool_signature(),
                 self.mcp.config_revision, self._confirm_callback, camera, plc)
@@ -554,6 +555,7 @@ class IndustrialAgent(AgentCore):
         return self.thresholds.verdict(self.current_project_id)
 
     def _on_turn_start(self) -> None:
+        self.context_memory.recalled.clear()
         self._decision_id = None
         self.thresholds.entries.clear()
         self._safe_transit(self._phase_to_state(), "turn_start")
@@ -610,7 +612,7 @@ class IndustrialAgent(AgentCore):
                     return InspectionEvidence(self).resolve(name, arguments, result, standalone=True)
                 if not isinstance(data, dict) or data.get("status") != "succeeded" or not data.get("run_id"):
                     return "unverified", result
-            if self._chain and name in {"project_update", "solution_create", "solution_apply", "vision_run"}:
+            if self._chain and name in CHAIN_EVIDENCE_TOOLS:
                 if not isinstance(data, dict) or data.get("ok") is not True:
                     return "unverified", result
                 if name == "vision_run" and (data.get("status") != "succeeded" or not data.get("run_id")):

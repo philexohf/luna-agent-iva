@@ -249,7 +249,7 @@ class JobManager:
             self._save(job, required=True)
             self._emit("job.started", job)
             if preflight is not None:
-                preflight(job.owner, job.metadata.get("project_id"))
+                preflight(job.owner, job.metadata)
             if cancel.is_set():
                 raise RuntimeError("任务已取消")
             result = fn(ctx)

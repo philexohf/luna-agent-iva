@@ -19,7 +19,9 @@ if TYPE_CHECKING:
 
 COMMANDS = {"/task", "/resume", "/task-status", "/cancel-task"}
 _TERMINAL = {"cancelled", "finished"}
-DEVICE_ACTIONS = frozenset({"camera_capture", "plc_cycle_run", "signal_write", "plc_signal_write", "device_restore"})
+CAMERA_ACTIONS = frozenset({"camera_capture", "signal_write", "plc_cycle_run", "device_restore"})
+PLC_ACTIONS = frozenset({"plc_cycle_run", "plc_signal_write", "device_restore"})
+DEVICE_ACTIONS = CAMERA_ACTIONS | PLC_ACTIONS
 _STATES = {"running": "上次执行中断", "paused": "已暂停", "cancelled": "已取消", "finished": "本轮已结束"}
 
 
