@@ -25,7 +25,7 @@ steps:
     step: trial
     tools: [vision_run, vision_inspect_sample, vision_batch_quality, vision_overlay, vision_metrics]
     prompt: |
-      当前环节：试跑。必须同步调用 vision_run，不提交后台任务；依据 RunRecord 说明哪些图 NG、
+      当前环节：试跑。使用刚创建的 solution_id 和方案参数同步调用 vision_run，不提交后台任务；依据 RunRecord 说明哪些图 NG、
       判据是什么、哪些结论尚未验证。
     complete_on: tool:vision_run
     on_fail: s6
@@ -35,9 +35,10 @@ steps:
     step: review
     tools: [solution_apply]
     prompt: |
-      当前环节：定稿。把定稿参数写回方案（solution_apply），
+      当前环节：定稿。仅调整本次试跑方案的参数，保留真值和门禁配置，写回方案（solution_apply），
       并给出导出前检查清单；不得用模型自评替代 RunRecord。
     complete_on: tool:solution_apply
+    on_fail: s6
     next: s5
 
   - id: s5
@@ -56,4 +57,4 @@ steps:
     exit: true
     complete_on: text
     prompt: |
-      收尾：没有定稿版本的成功运行记录时明确标注未验证。给出本方案的一页摘要（模型/哈希/参数/判据/验证结论/未决项）。
+      收尾：以复测 evidence 为准，缺失时标注未验证，gate.fail 不得宣称达标，warn 表示未做回归验收。给出本方案的一页摘要（模型/哈希/参数/判据/验证结论/未决项）。

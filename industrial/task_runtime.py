@@ -23,6 +23,22 @@ _DEVICE_ACTIONS = {"camera_capture", "plc_cycle_run", "signal_write", "plc_signa
 _STATES = {"running": "上次执行中断", "paused": "已暂停", "cancelled": "已取消", "finished": "本轮已结束"}
 
 
+_RECOVERY = {
+    "denied": "操作被拒绝，请核对授权，勿自动重试",
+    "arguments": "核对工具参数后再试",
+    "execution": "核对执行记录和运行环境后再试",
+    "evidence": "核实运行记录、样本和质量门禁后再试",
+}
+
+
+def _failure(status, result):
+    if result.startswith(("安全拒绝", "用户拒绝", "已中断", "该命令包含被禁止")):
+        return "denied"
+    if result.startswith(("参数错误", "参数校验失败")):
+        return "arguments"
+    return "evidence" if status == "unverified" else "execution"
+
+
 @contextmanager
 def _exclusive(path: Path):
     """Coordinate CLI and web workers. OS releases the lock on process exit."""
@@ -78,6 +94,9 @@ class ProjectTask:
                 or not all(isinstance(data.get(key), list) and all(isinstance(v, str) for v in data[key])
                            for key in ("jobs", "effects"))):
             raise ValueError("Invalid task checkpoint")
+        failures = data.get("failures", {})
+        if not isinstance(failures, dict) or any(v not in _RECOVERY for v in failures.values()):
+            raise ValueError("Invalid task failures")
         self.data = data
 
     def snapshot(self):
@@ -85,7 +104,7 @@ class ProjectTask:
         self._load()
         if not self.data:
             return None
-        keys = ("id", "state", "updated_at", "rounds", "limit", "last_success", "last_success_round", "pending")
+        keys = ("id", "state", "updated_at", "rounds", "limit", "last_success", "last_success_round", "pending", "failures")
         return {k: self.data[k] for k in keys if k in self.data}
 
     def _jobs(self):
@@ -98,6 +117,10 @@ class ProjectTask:
                 statuses[jid] = "unknown"
         return statuses
 
+    def _recovery(self):
+        return "；".join(f"{name}：{_RECOVERY[category]}"
+                        for name, category in self.data.get("failures", {}).items())
+
     def _summary(self):
         d = self.data
         if not d:
@@ -107,7 +130,8 @@ class ProjectTask:
         jobs = "、".join(f"{k} {v}" for k, v in self._jobs().items())
         return (f"任务 {d['id']}｜{_STATES[d['state']]}｜累计 {d['rounds']} 轮｜最近成功工具 {last}"
                 + (f"｜待核实动作 {pending}" if pending else "")
-                + (f"｜后台任务 {jobs}" if jobs else ""))
+                + (f"｜后台任务 {jobs}" if jobs else "")
+                + (f"｜{self._recovery()}" if d.get("failures") else ""))
 
     def _resume_error(self):
         d = self.data
@@ -184,22 +208,32 @@ class ProjectTask:
         return None
 
     def after_tool(self, name, arguments, status, result):
+        failures = self.data.setdefault("failures", {})
+        try:
+            payload = json.loads(result)
+        except (ValueError, TypeError):
+            payload = None
+        job = payload.get("job_id") if isinstance(payload, dict) else None
+        submitted = (self.pending and isinstance(job, str) and job
+                     and status in ("success", "unverified"))
+        if submitted and job not in self.data["jobs"]:
+            self.data["jobs"].append(job)
+        # A completed inference remains an effect even if its quality gate fails.
+        receipt = payload
+        if status == "unverified" and isinstance(payload, dict) and "receipt" in payload:
+            receipt = payload["receipt"]
+        ran = (name == "vision_run" and isinstance(receipt, dict) and receipt.get("status") == "succeeded"
+               and receipt.get("run_id"))
+        if self.pending and (status == "success" or submitted or ran):
+            self.data["effects"].append(self.pending)
+        key = name
+        if name == "vision_run" and arguments.get("solution_id"):
+            key += "/" + stable_hash(arguments["solution_id"])[:12]
         if status == "success":
-            if self.pending:
-                self.data["effects"].append(self.pending)
-            try:
-                payload = json.loads(result)
-            except (ValueError, TypeError):
-                payload = None
-            incomplete = isinstance(payload, dict) and (
-                payload.get("ok") is False or payload.get("status") in ("failed", "cancelled", "queued", "running")
-            )
-            if not incomplete:
-                self.data.update(last_success=name, last_success_round=self.data["rounds"])
-            if isinstance(payload, dict) and self.pending:
-                job_id = payload.get("job_id")
-                if isinstance(job_id, str) and job_id not in self.data["jobs"]:
-                    self.data["jobs"].append(job_id)
+            failures.pop(key, None)
+            self.data.update(last_success=name, last_success_round=self.data["rounds"])
+        elif not submitted:
+            failures[key] = _failure(status, result)
         self.pending = None
 
     def checkpoint(self):
@@ -253,7 +287,10 @@ class ProjectTask:
                 if cancel is not None and cancel.is_set():
                     self.data["state"] = "paused"
                 elif self.data["state"] == "running":
-                    if any(s != "succeeded" for s in self._jobs().values()):
+                    if self.data.get("failures"):
+                        self.data["state"] = "paused"
+                        answer += reply("\n任务暂停，仍有未解决的工具调用。" + self._recovery())
+                    elif any(s != "succeeded" for s in self._jobs().values()):
                         self.data["state"] = "paused"
                         answer += reply("\n后台任务尚未确认成功，已保留检查点。请用 /task-status 查看。")
                     else:

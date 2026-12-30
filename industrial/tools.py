@@ -175,6 +175,7 @@ def make_tools(
     include_engine: bool = True,
     delegate: Callable | None = None,
     review_llm=None,
+    inspection_guard: Callable | None = None,
 ) -> list[Tool]:
     ctx = ToolContext(
         projects=projects,
@@ -238,6 +239,8 @@ def make_tools(
         patch = args.get("patch")
         if not isinstance(patch, dict):
             return _fail("patch 应为对象")
+        if inspection_guard:
+            inspection_guard("project_update", args)
         denied = ctx.approve("project_update", args)
         if denied:
             return denied
@@ -301,6 +304,8 @@ def make_tools(
             return _fail("images 必须是非空数组")
         params = args.get("params") if isinstance(args.get("params"), dict) else None
         device = str(args.get("device") or "auto")
+        if inspection_guard:
+            inspection_guard("vision_run", args)
         denied = ctx.approve("vision_run", args)
         if denied:
             return denied
@@ -386,6 +391,8 @@ def make_tools(
         if not name:
             return _fail("方案名称不能为空")
         spec = args.get("spec") if isinstance(args.get("spec"), dict) else {}
+        if inspection_guard:
+            inspection_guard("solution_create", args)
         denied = ctx.approve("solution_create", args)
         if denied:
             return denied
@@ -457,7 +464,9 @@ def make_tools(
         denied = ctx.approve("solution_apply", args)
         if denied:
             return denied
-        record = solutions.apply(sid, patch, reason=str(args.get("reason") or ""), user_id=user_id)
+        expected = inspection_guard("solution_apply", args) if inspection_guard else None
+        record = solutions.apply(sid, patch, reason=str(args.get("reason") or ""), user_id=user_id,
+                                 expected_version=expected)
         return _json({"ok": True, "version": record.to_dict()})
 
     def solution_diff(args: dict[str, Any]) -> str:

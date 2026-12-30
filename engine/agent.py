@@ -886,12 +886,10 @@ class AgentCore:
                 result = f"参数错误: {args_error}"
             else:
                 result = self._execute_tool(name, arguments, cancel_event=cancel_event)
-            status = self._tool_status(result)
+            status, result = self._tool_outcome(name, arguments, result)
             if self.task_window:
                 self.task_window.after_tool(name, arguments, status, result)
             if self._chain is not None and self._chain.active:
-                if status == "success" and not self._chain_result_ready(name, result):
-                    status = "unverified"
                 blocked = status != "success"
             statuses.append((name, status, result[:150]))
 
@@ -911,13 +909,17 @@ class AgentCore:
             if tc["name"] == "todo_write" and on_todo:
                 on_todo(self.todo_list.items)
                 self.events.emit(Event(EventType.TODO_CHANGE, {"items": self.todo_list.items}))
-            if name == "run" and self._is_run_failure(result):
+            if (name == "run" and self._is_run_failure(result)
+                    and not result.startswith(("安全拒绝", "用户拒绝", "已中断", "该命令包含被禁止"))):
                 run_failure = run_failure or result
         return results, run_failure, statuses
 
-    def _chain_result_ready(self, name: str, result: str) -> bool:
-        """Domain hook for a submitted task or an otherwise incomplete result."""
-        return True
+    def _chain_verdict(self) -> str:
+        return ""
+
+    def _tool_outcome(self, name: str, arguments: dict, result: str) -> tuple[str, str]:
+        """Resolve business status before checkpoints, step transitions and UI events."""
+        return self._tool_status(result), result
 
     @staticmethod
     def _tool_status(result: str) -> str:
@@ -1689,7 +1691,13 @@ class AgentCore:
                         self._chain_notify(on_chain)
                         if not moved:
                             # 终步：优先返回本步文本；无则返回已产出文本累积
-                            return step.text if produced else self._chain_final_text()
+                            answer = step.text if produced else self._chain_final_text()
+                            verdict = self._chain_verdict()
+                            if verdict:
+                                self._append_assistant(verdict, {})
+                                on_text("\n\n" + verdict)
+                                answer += "\n\n" + verdict
+                            return answer
                         continue
                     # 未完成：complete_on=tool:{name} 且模型只给了文本 → 注入纠正，继续。
                     req = self._chain.required_tool()

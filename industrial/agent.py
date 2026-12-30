@@ -19,6 +19,7 @@ from .compressor import IndustrialCompressor
 from .deployment import DeploymentService
 from .diagnostics import DiagnosticsService
 from .feedback import FeedbackStore
+from .inspection_evidence import InspectionEvidence
 from .knowledge import KnowledgeService
 from .trigger import TriggerService
 from .mcp.client import MCPManager
@@ -241,6 +242,7 @@ class IndustrialAgent(AgentCore):
             include_engine=True,
             delegate=getattr(self.llm, "delegate", None),
             review_llm=self.llm,
+            inspection_guard=self._inspection_guard,
         )
         if self.discovery:
             # IVA uses project memory. The optional generic memory store is not mounted.
@@ -502,18 +504,45 @@ class IndustrialAgent(AgentCore):
     def _on_confirm_exit(self, name: str) -> None:
         self._safe_transit(self._phase_to_state(), f"confirmed:{name}")
 
-    def _chain_result_ready(self, name: str, result: str) -> bool:
-        if name not in {"project_update", "solution_create", "solution_apply", "vision_run"}:
-            return True
-        try:
-            data = json.loads(result)
-        except (ValueError, TypeError):
-            return False
-        if not isinstance(data, dict) or data.get("ok") is not True:
-            return False
-        if name == "vision_run":
-            return data.get("status") == "succeeded" and bool(data.get("run_id"))
-        return True
+    def set_chain(self, chain):
+        super().set_chain(chain)
+        self._inspection = InspectionEvidence(self) if chain.id == "defect-inspection" else None
+
+    def _chain_verdict(self):
+        return self._inspection.verdict() if self._inspection else ""
+
+    def _inspection_guard(self, name, args):
+        if self._chain and self._chain.active and self._inspection:
+            return self._inspection.guard(name, args)
+
+    def _tool_outcome(self, name, arguments, result):
+        status, result = super()._tool_outcome(name, arguments, result)
+        if status != "success":
+            return status, result
+        if self.task_window or self._chain:
+            try:
+                data = json.loads(result)
+            except (TypeError, ValueError):
+                data = None
+            if isinstance(data, dict):
+                if data.get("ok") is False or data.get("status") in ("failed", "cancelled"):
+                    status = "failed"
+                elif data.get("status") in ("queued", "running"):
+                    status = "unverified"
+        if status == "success":
+            if self._chain and self._chain.active and self._inspection:
+                return self._inspection.resolve(name, arguments, result)
+            if self.task_window and name == "vision_run" and not arguments.get("background"):
+                if arguments.get("solution_id"):
+                    return InspectionEvidence(self).resolve(name, arguments, result, standalone=True)
+                if not isinstance(data, dict) or data.get("status") != "succeeded" or not data.get("run_id"):
+                    return "unverified", result
+            if self._chain and name in {"project_update", "solution_create", "solution_apply", "vision_run"}:
+                if not isinstance(data, dict) or data.get("ok") is not True:
+                    return "unverified", result
+                if name == "vision_run" and (data.get("status") != "succeeded" or not data.get("run_id")):
+                    return "unverified", result
+        return status, result
 
     def _on_chain_end(self, log: list[dict[str, Any]]) -> None:
         if not self.current_project_id:
@@ -522,7 +551,10 @@ class IndustrialAgent(AgentCore):
             summary = json.dumps(log[-5:], ensure_ascii=False, default=str)[:1000]
         except Exception:  # noqa: BLE001
             summary = "流程结束"
-        self.projects.trace(self.current_project_id, "chain.end", summary[:200], {"log_tail": summary}, owner=self.user_id)
+        detail = {"log_tail": summary}
+        if self._inspection:
+            detail["evidence"] = self._inspection.final or self._inspection.trial
+        self.projects.trace(self.current_project_id, "chain.end", summary[:200], detail, owner=self.user_id)
         try:
             self.projects.update_memory(
                 self.current_project_id,

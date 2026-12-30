@@ -162,3 +162,30 @@ def test_sse_commands_are_local(tmp_path):
     events = list(a.stream("/task-status"))
     assert any(kind == "text" and "没有任务" in text for kind, text in events)
     assert not a.llm.calls
+
+
+def test_failed_receipt_survives_unrelated_success_and_text(tmp_path):
+    a = agent_for(tmp_path, call("vision_models"), call("solution_list"), "已完成",
+                  call("vision_models"), "已修复")
+    handler = a.tool_map["vision_models"].handler
+    a.tool_map["vision_models"].handler = lambda _: '{"ok":false,"status":"failed"}'
+    assert "任务暂停" in a.chat("/task 查看模型和方案")
+    snapshot = ProjectTask(a).snapshot()
+    assert snapshot["failures"] == {"vision_models": "execution"}
+    assert snapshot["last_success"] == "solution_list"
+    assert "核对执行记录" in a.chat("/task-status")
+    a.tool_map["vision_models"].handler = handler
+    assert a.chat("/resume") == "已修复"
+    assert ProjectTask(a).snapshot()["state"] == "finished"
+
+
+def test_task_cannot_accept_missing_run(tmp_path):
+    a = agent_for(tmp_path, confirm=lambda *_: True)
+    sid = a.solutions.create(a.current_project_id, "trial", {}).id
+    a.llm = FakeLLM([call("vision_run", model_id="demo", images=["part.png"], solution_id=sid),
+                     "检测已通过"])
+    a.tool_map["vision_run"].handler = lambda _: '{"ok":true,"status":"succeeded","run_id":"missing"}'
+    assert "任务暂停" in a.chat("/task 运行检测")
+    snapshot = ProjectTask(a).snapshot()
+    assert list(snapshot["failures"].values()) == ["evidence"]
+    assert not snapshot.get("last_success")
