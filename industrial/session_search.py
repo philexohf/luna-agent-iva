@@ -21,6 +21,12 @@ _CREDENTIAL = re.compile(
 )
 
 
+def is_identifier(query: str) -> bool:
+    """Standalone device codes, error codes and generated record identifiers."""
+    return bool(re.fullmatch(r"(?=[A-Za-z0-9_-]*[0-9])[A-Za-z][A-Za-z0-9_-]*", query)
+                or _REFERENCE.fullmatch(query))
+
+
 def _clean(text):
     return _CREDENTIAL.sub("[已隐藏]", text).replace("\x00", " ").strip()
 
@@ -119,17 +125,28 @@ class SessionIndex:
         if self.fts and len(query) >= 3:
             where = "docs MATCH ? AND "
             args.append('"' + query.replace('"', '""') + '"')
+        identifier = None
+        if is_identifier(query):
+            identifier = re.compile(r"(?<![a-z0-9_-])" + re.escape(query) + r"(?![a-z0-9_-])", re.ASCII | re.I)
         rows = self.db.execute(
             "SELECT sid,title,updated,n,role,body,instr(lower(body),lower(?)) AS pos "
             "FROM docs JOIN files USING(sid) WHERE " + where +
-            "pos > 0 ORDER BY updated DESC, sid, n LIMIT ?", (query, *args, limit))
+            "pos > 0 ORDER BY updated DESC, sid, n LIMIT ?", (query, *args, -1 if identifier else limit))
         hits = []
         for sid, title, updated, n, role, body, pos in rows:
+            if identifier:
+                # A longer code can precede the real hit, including in the same message.
+                match = identifier.search(body)
+                if not match:
+                    continue
+                pos = match.start() + 1
             start = max(0, pos - 1 - 65)
             end = pos - 1 + len(query)
             hits.append(dict(session_id=sid, name=title, updated_at=updated, number=n, role=role,
                              before=body[start:pos-1], match=body[pos-1:end], after=body[end:end+100],
                              offset=start))
+            if len(hits) == limit:
+                break
         return hits
 
     def read(self, sid, number, offset):
