@@ -207,6 +207,8 @@ export const endpoints = {
   switchProject: (project_id: string) =>
     apiPost<{ ok: boolean; project: Project; memory: string }>('/api/projects/switch', { project_id }),
   project: (pid: string) => api<{ project: Project; memory: string }>(`/api/projects/${pid}`),
+  verifyProjectTask: (pid: string, task_id: string) =>
+    apiPost<{ task: TaskSnapshot }>(`/api/projects/${encodeURIComponent(pid)}/task/verify`, { task_id }),
   projectTask: (pid: string) =>
     api<{ task: TaskSnapshot | null }>(`/api/projects/${encodeURIComponent(pid)}/task`),
   patchProject: (pid: string, patch: Record<string, unknown>) =>
@@ -410,7 +412,8 @@ export const endpoints = {
   adoptExperiment: (sid: string, eid: string) =>
     apiPost<{ version: SolutionVersion }>(`/api/solutions/${sid}/experiments/${eid}/adopt`, { confirm: true }),
   experimentJob: (id: string) => api<{ job: Job }>(`/api/jobs/${id}`),
-  jobs: (limit = 30) => api<{ jobs: Job[] }>(`/api/jobs?limit=${limit}`),
+  jobs: (limit = 30, pid?: string | null) =>
+    api<{ jobs: Job[] }>(`/api/jobs?limit=${limit}${pid ? '&project_id=' + encodeURIComponent(pid) : ''}`),
   cancelJob: (jobId: string) => apiPost<{ ok: boolean; cancelled: boolean; job: Job }>(`/api/jobs/${jobId}/cancel`),
 
   cameras: () => api<{ cameras: CameraInfo[] }>('/api/cameras'),

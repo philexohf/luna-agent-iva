@@ -7,7 +7,7 @@ import re
 import uuid
 from typing import TYPE_CHECKING
 
-from ..engine.budget import budget_snapshot, effective_segment_limits, empty_usage
+from ..engine.budget import budget_snapshot, effective_segment_limits, empty_usage, task_pricing
 from ..engine.messages import content_text
 from ..engine.workflow import WorkflowRun, WorkflowStore, exclusive_run as _exclusive
 from .util import now_iso, safe_segment, stable_hash
@@ -322,7 +322,7 @@ class ProjectTask:
             from ..engine.budget import BudgetLimits
 
             limits = BudgetLimits()
-        return budget_snapshot(limits, self._task_budget_usage())
+        return budget_snapshot(task_pricing(limits, self.agent.budget_limits), self._task_budget_usage())
 
     def snapshot(self):
         """Public fields only. Other agents may have persisted a running checkpoint."""
@@ -336,8 +336,20 @@ class ProjectTask:
             public["decision_id"] = self.data["decisions"][-1]["decision_id"]
         if self.data.get("job_evidence"):
             public["job_evidence"] = dict(self.data["job_evidence"])
+        public["job_states"] = self._jobs()
         public["task_budget"] = self.task_budget_status()
         return public
+
+    def refresh_evidence(self, task_id: str):
+        """Only update the displayed checkpoint, never a concurrent or replacement task."""
+        with _exclusive(self.path.with_suffix(".lock")) as locked:
+            if not locked:
+                return None
+            self._load()
+            if self.data.get("id") != task_id or not self._definition_matches:
+                return None
+            self._verify_background_jobs()
+            return self.snapshot()
 
     def _jobs(self):
         statuses = {}
@@ -432,7 +444,11 @@ class ProjectTask:
         decision = d["decisions"][-1]["decision_id"] if d.get("decisions") else None
         jobs = "、".join(f"{k} {v}" for k, v in self._jobs().items())
         try:
-            goal = self._goal_report()
+            goal_id = d["goal_job"]["id"] if d.get("goal_job") else None
+            if goal_id and d.get("failures", {}).get(f"job/{goal_id}") == "evidence":
+                goal = "目标结果无法核实，请核对回归样本与运行记录"
+            else:
+                goal = self._goal_report()
         except (KeyError, TypeError, ValueError, OSError):
             goal = "目标结果无法核实，请检查实验记录"
         return (f"任务 {d['id']}｜{_STATES[d['state']]}｜累计 {d['rounds']} 轮｜最近成功工具 {last}"
@@ -722,6 +738,8 @@ class ProjectTask:
             a.task_window = self
             self._budget_base = {k: self._task_budget_usage()[k] for k in empty_usage()}
             original_limits = a.budget.limits
+            original_cost = a.budget.task_cost
+            a.budget.task_cost = (task_pricing(a.task_budget_limits, a.budget_limits), self._budget_base)
             a.budget.limits = effective
             try:
                 answer = invoke(args, **options)
@@ -753,6 +771,7 @@ class ProjectTask:
             finally:
                 self._sync_budget()
                 self._budget_base = None
+                a.budget.task_cost = original_cost
                 a.budget.limits = original_limits
                 a.task_window = None
                 a.clear_session_approvals()

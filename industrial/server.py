@@ -625,6 +625,18 @@ def build_app(
             raise HTTPException(status_code=404, detail="任务检查点不存在或不可用") from exc
         return {"task": snapshot}
 
+    @app.post("/api/projects/{pid}/task/verify")
+    def verify_project_task(request: Request, pid: str, task_id: str = Body(..., embed=True)):
+        uid = _uid(request)
+        try:
+            projects.get(pid, owner=uid)
+            snapshot = ProjectTask(_agent_for(uid), pid).refresh_evidence(task_id)
+        except (KeyError, ValueError, OSError, TypeError) as exc:
+            raise HTTPException(status_code=404, detail="任务检查点不存在或不可用") from exc
+        if snapshot is None:
+            raise HTTPException(status_code=409, detail="任务正在执行或检查点已变化，请刷新后重试")
+        return {"task": snapshot}
+
     @app.delete("/api/projects/{pid}")
     def delete_project(request: Request, pid: str) -> dict[str, Any]:
         uid = _uid(request)
@@ -1287,13 +1299,14 @@ def build_app(
             raise HTTPException(409, str(exc)) from exc
 
     @app.get("/api/jobs")
-    def list_jobs(request: Request, limit: int = Query(20)) -> dict[str, Any]:
+    def list_jobs(request: Request, limit: int = Query(20), project_id: str | None = None) -> dict[str, Any]:
         uid = _uid(request)
         ag = _agent_for(uid)
         jobs = getattr(ag, "jobs", None)
         if jobs is None:
             return {"jobs": []}
-        return {"jobs": [job.to_dict() for job in jobs.list(owner=uid, limit=limit)]}
+        filters = {"project_id": project_id} if project_id is not None else None
+        return {"jobs": [job.to_dict() for job in jobs.list(owner=uid, limit=limit, metadata=filters)]}
 
     @app.get("/api/jobs/{job_id}")
     def get_job(request: Request, job_id: str) -> dict[str, Any]:

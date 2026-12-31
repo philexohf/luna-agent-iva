@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 
+from .evaluation import verify_snapshot
 from .experiments import Experiments
+from .runs import inspection_scope
 from .training import TrainingService
 from .util import file_sha256
 
@@ -62,6 +64,12 @@ def _verify_experiment(agent, job, project_id: str, user_id: str) -> dict:
     for key in ("version", "spec_hash", "model_id", "model_hash", "truth_hash", "size"):
         if key in metadata and context.get(key) != metadata.get(key):
             raise ValueError(f"实验报告与提交绑定不一致: {key}")
+    current, labels, bindings, _, _ = service._inputs(solution_id)
+    if current != context:
+        raise ValueError("方案、模型或回归集已变化，请重新实验")
+    if report.get("adaptive") and report["adaptive"]["scope"] != inspection_scope(
+            agent.projects.get(project_id, owner=user_id).spec):
+        raise ValueError("实验工况已变化")
     if "recommended" in result and report.get("recommended") != result.get("recommended"):
         raise ValueError("实验推荐结果与报告不匹配")
     if "goal" in metadata:
@@ -86,11 +94,14 @@ def _verify_experiment(agent, job, project_id: str, user_id: str) -> dict:
         if not isinstance(run_id, str) or not run_id:
             raise ValueError("实验试跑记录缺少 run_id")
         try:
-            run = agent.vision.get_run(run_id, user_id=user_id)
+            run, snapshot = service._score(current, run_id, labels, bindings, row["params"])
         except (KeyError, ValueError) as exc:
-            raise ValueError("实验运行记录不存在") from exc
+            raise ValueError("实验运行记录缺失或与试跑依据不匹配") from exc
         if run.project_id != project_id or run.status != "succeeded":
             raise ValueError("实验运行记录不可核验")
+        if snapshot["id"] != row.get("evaluation_id"):
+            raise ValueError("实验评估依据已变化")
+        verify_snapshot(agent.vision.projects, run, user_id, snapshot)
         run_ids.add(run_id)
     decision = report.get("decision")
     if not isinstance(decision, dict) or decision.get("run_id") not in run_ids:

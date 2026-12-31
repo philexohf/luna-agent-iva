@@ -7,7 +7,6 @@ import json
 import sys
 from pathlib import Path
 
-from .chat import auto_confirm, build_interactive_ask, build_session, deny_confirm
 from .project import ProjectStore
 
 
@@ -37,7 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--provider", default="deepseek")
     serve.add_argument("--base-url", default=None)
     serve.add_argument("--api-key-file", default="")
-    serve.add_argument("--confirm", choices=["interactive", "auto", "deny"], default="deny")
+    serve.add_argument("--confirm", choices=["interactive", "auto", "deny"], help=argparse.SUPPRESS)
 
     projects = sub.add_parser("projects", help="列出/创建项目")
     projects.add_argument("--data-dir", default="data")
@@ -52,6 +51,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _confirm_from_mode(mode: str):
+    from .chat import auto_confirm, deny_confirm
+
     if mode == "auto":
         return auto_confirm
     if mode == "deny":
@@ -62,6 +63,8 @@ def _confirm_from_mode(mode: str):
 
 
 def cmd_chat(args: argparse.Namespace) -> int:
+    from .chat import build_interactive_ask, build_session
+
     session = build_session(
         data_dir=args.data_dir,
         user_id=args.user_id,
@@ -86,11 +89,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     from .server import build_app
 
-    confirm = _confirm_from_mode(args.confirm)
+    if args.confirm is not None:
+        print("serve 忽略 --confirm，工具审批由 Web 工作台处理。", file=sys.stderr)
     app = build_app(
         data_dir=args.data_dir,
         user_id=args.user_id,
-        confirm=confirm,
         api_key_file=args.api_key_file or None,
         provider=args.provider,
         model=args.model,
@@ -136,10 +139,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command == "chat":
-        return cmd_chat(args)
-    if args.command == "serve":
-        return cmd_serve(args)
+    if args.command in {"chat", "serve"}:
+        try:
+            return cmd_chat(args) if args.command == "chat" else cmd_serve(args)
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"openai", "httpx", "uvicorn", "fastapi", "psutil", "pydantic", "multipart"}:
+                raise
+            parser.error(f'缺少依赖 {exc.name}，请在当前环境安装 luna_industrial[engine] 或执行 pip install -r requirements.txt')
     if args.command == "projects":
         return cmd_projects(args)
     if args.command == "doctor":

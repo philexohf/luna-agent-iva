@@ -237,3 +237,24 @@ def test_task_budget_persisted_before_dispatch_and_definition_checked(tmp_path):
     assert "已取消" in agent.chat("/cancel-task")
     assert task.store.latest_run(project.id).status == "cancelled"
     assert task.store.list_steps(run.run_id)[0]["status"] == "cancelled"
+
+
+def test_different_chat_and_task_cost_limits(tmp_path):
+    for chat_price, task_price, label in [(10, 1, "估算费用上限"), (1, 10, "任务累计估算费用上限"),
+                                          (10, 0, "估算费用上限")]:
+        agent, _ = _agent(tmp_path / str(task_price),
+                          budget_limits=BudgetLimits(max_cost=1, input_price_per_million=chat_price),
+                          task_budget_limits=BudgetLimits(max_cost=1, input_price_per_million=task_price))
+
+        def first(_messages):
+            agent.llm.last_usage = UsageRecord("p", "m", "chat", prompt_tokens=120000,
+                                               completion_tokens=0, total_tokens=120000)
+            return _tool_call()
+
+        agent.llm.script = [first, "never"]
+        assert label in agent.chat("/task 3 查看模型")
+        assert len(agent.llm.calls) == 1
+        assert agent.budget.task_cost is None
+        snapshot = ProjectTask(agent).snapshot()["task_budget"]
+        assert snapshot["used"]["estimated_cost"] == (0.12 if task_price == 1 else 1.2)
+        assert agent.budget_status()["used"]["estimated_cost"] == (1.2 if chat_price == 10 else 0.12)

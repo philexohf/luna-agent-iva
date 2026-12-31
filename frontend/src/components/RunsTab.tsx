@@ -128,9 +128,29 @@ export function RunsTab({ projectId, active, refreshTick, onUnauthorized }: Prop
       return () => clearTimeout(timer)
     }
 
-    const stopJobs = poll(() => endpoints.jobs(30), data => setJobs(data.jobs), setJobsError, '后台任务')
+    let checked = ''
+    const stopJobs = poll(() => endpoints.jobs(30, projectId), data => setJobs(data.jobs), setJobsError, '后台任务')
+
+    async function loadTask(pid: string) {
+      const data = await endpoints.projectTask(pid)
+      const current = data.task
+      if (disposed || !current || current.state === 'running') return data
+      // Hashing images or weights on every poll would be costly. Refresh on entry,
+      // explicit retry, or when another linked job finishes.
+      const linked = Object.entries(current.job_states ?? {})
+        .filter(([, status]) => status === 'succeeded')
+        .map(([id]) => id).sort()
+      const key = JSON.stringify([current.id, linked])
+      if (linked.length && checked !== key) {
+        const verified = await endpoints.verifyProjectTask(pid, current.id)
+        checked = key
+        return verified
+      }
+      return data
+    }
+
     const stopTask = projectId
-      ? poll(() => endpoints.projectTask(projectId), data => setTask(data.task), setTaskError, '工程任务')
+      ? poll(() => loadTask(projectId), data => setTask(data.task), setTaskError, '工程任务')
       : null
     return () => {
       disposed = true
@@ -213,11 +233,22 @@ export function RunsTab({ projectId, active, refreshTick, onUnauthorized }: Prop
       ) : <div className="muted">暂无任务检查点</div>}
 
       <h3>后台任务（{jobs.length}）</h3>
+      {!taskError && task && Object.values(task.job_states ?? {}).includes('succeeded') && (
+        <Button size="small" disabled={task.state === 'running'} onClick={() => setRetry(n => n + 1)}>
+          重新核验证据
+        </Button>
+      )}
       <div className="sol-list">
         {jobsError && warning(jobsError)}
         {!jobsError && jobs.length === 0 && <div className="muted">暂无后台任务</div>}
         {jobs.slice(0, 10).map((j) => {
           const evidence = evidenceOf(j)
+          const linked = task?.job_states?.[j.id] !== undefined
+          const label = taskError ? '核验状态不可用'
+            : evidence?.legacy ? '仅有旧作业状态'
+            : evidence?.verified === true ? '证据已核验'
+            : evidence?.verified === false ? '证据失效或无法核验'
+            : linked ? '待核验' : '未关联当前工程任务'
           return (
             <div key={j.id} className="sol-item" style={{ cursor: 'default', alignItems: 'center' }}>
               <div style={{ flex: 1, minWidth: 0 }}>
@@ -225,8 +256,8 @@ export function RunsTab({ projectId, active, refreshTick, onUnauthorized }: Prop
                 <div style={{ marginTop: 3 }}>
                   <Tag color={jobColor[j.status] || 'default'}>{j.status}</Tag>
                   {VERIFIABLE_KINDS.has(j.kind) && j.status === 'succeeded' && (
-                    <Tag color={evidence?.verified === true ? 'green' : evidence?.verified === false ? 'red' : 'default'}>
-                      {evidence?.verified === true ? '证据已核验' : evidence?.verified === false ? '证据核验失败' : '待核验'}
+                    <Tag color={evidence?.verified && !evidence.legacy ? 'green' : evidence?.verified === false ? 'red' : 'default'}>
+                      {label}
                     </Tag>
                   )}
                   {j.status === 'running' && <Progress percent={Math.round((j.progress || 0) * 100)} size="small" style={{ width: 120, display: 'inline-block', marginLeft: 4 }} />}

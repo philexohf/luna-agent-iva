@@ -10,6 +10,7 @@ import { RunsTab } from './RunsTab'
 vi.mock('antd', () => ({
   Button: ({ children, onClick }: ButtonHTMLAttributes<HTMLButtonElement>) =>
     <button onClick={onClick}>{children}</button>,
+  Tag: "span",
   Modal: () => null,
   Table: () => null,
   message: { error: vi.fn() },
@@ -75,6 +76,37 @@ it('ignores late failures after tab changes and still handles active authenticat
     await act(async () => { await vi.advanceTimersByTimeAsync(8000) })
     expect(unauthorized).toHaveBeenCalledTimes(1)
     expect(task).toHaveBeenCalledTimes(2)
+  } finally {
+    await act(async () => root.unmount())
+  }
+})
+
+
+it('filters project jobs, verifies linked completions once and supports explicit rechecks', async () => {
+  const { jobs, task, render, root, node } = setup()
+  const job = {
+    id: 'j', owner: 'u', status: 'succeeded', kind: 'experiment', progress: 1,
+    metadata: { project_id: 'p' }, result: {}, message: '', error: null,
+    created_at: '', started_at: null, finished_at: null,
+  }
+  jobs.mockResolvedValue({ jobs: [job, { ...job, id: 'unlinked' }] })
+  const snapshot = { id: 't', state: 'paused', job_states: { j: 'succeeded' } }
+  task.mockResolvedValue({ task: snapshot })
+  const verify = vi.spyOn(endpoints, 'verifyProjectTask').mockResolvedValue({
+    task: { ...snapshot, job_evidence: { j: { verified: true } } },
+  })
+  try {
+    await render(true)
+    expect(jobs).toHaveBeenCalledWith(30, 'p')
+    expect(verify).toHaveBeenCalledWith('p', 't')
+    expect(node.textContent).toContain('证据已核验')
+    expect(node.textContent).toContain('未关联当前工程任务')
+    await act(async () => { await vi.advanceTimersByTimeAsync(12000) })
+    expect(verify).toHaveBeenCalledTimes(1)
+    verify.mockResolvedValue({ task: { ...snapshot, job_evidence: { j: { verified: false } } } })
+    await act(async () => { node.querySelector('button')!.click() })
+    expect(verify).toHaveBeenCalledTimes(2)
+    expect(node.textContent).toContain('证据失效或无法核验')
   } finally {
     await act(async () => root.unmount())
   }

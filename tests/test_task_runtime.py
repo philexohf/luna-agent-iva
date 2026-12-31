@@ -340,3 +340,32 @@ def test_unknown_write_result_blocks_batch_and_restart(tmp_path):
     b = agent_for(tmp_path, "never called", pid=a.current_project_id)
     assert "禁止重放" in b.chat("/resume")
     assert not b.llm.calls
+
+
+def test_project_jobs_and_evidence_refresh(tmp_path):
+    app = build_app(data_dir=tmp_path, llm=FakeLLM([
+        call("vision_run", model_id="builtin-anomaly-v1", images=["ng.png"], background=True)
+    ]))
+    a = app.state.agent
+    a._confirm_callback = lambda *_: True
+    pid = a.projects.create("demo").id
+    other = a.projects.create("other").id
+    a.set_current_project(pid)
+    image = _image(a)
+    a.chat("/task 1 后台检测")
+    job = a.jobs.wait(a.jobs.list(kind="vision_run")[0].id, timeout=10)
+    url = f"/api/projects/{pid}/task"
+    with TestClient(app) as client:
+        assert client.get(f"/api/jobs?project_id={other}").json()["jobs"] == []
+        assert client.get(f"/api/jobs?project_id={pid}").json()["jobs"][0]["id"] == job.id
+        task = client.get(url).json()["task"]
+        assert task["job_states"] == {job.id: "succeeded"}
+        endpoint = url + "/verify"
+        assert client.post(endpoint, json={"task_id": "stale"}).status_code == 409
+        payload = {"task_id": task["id"]}
+        with _exclusive(ProjectTask(a).path.with_suffix(".lock")):
+            assert client.post(endpoint, json=payload).status_code == 409
+        assert client.post(endpoint, json=payload).json()["task"]["job_evidence"][job.id]["verified"]
+        image.write_bytes(b"changed")
+        assert not client.post(endpoint, json=payload).json()["task"]["job_evidence"][job.id]["verified"]
+        assert len(a.llm.calls) == 1

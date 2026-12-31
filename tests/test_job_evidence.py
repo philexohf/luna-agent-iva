@@ -41,6 +41,13 @@ def test_experiment_and_joint_review_evidence_verification(tmp_path):
     assert summary["experiment_id"] == done.result["experiment_id"]
 
     report = service.get(solution.id, done.result["experiment_id"])
+    row = report["rows"][0]
+    snapshot = ws.parent / "evaluations" / row["run_id"] / (row["evaluation_id"] + ".json")
+    saved = snapshot.read_bytes()
+    snapshot.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError):
+        verify_job_evidence(agent, done, project_id=project.id, user_id="default")
+    snapshot.write_bytes(saved)
     report_path = service._root(solution.id) / (report["id"] + ".json")
     original = report_path.read_text(encoding="utf-8")
     report_path.write_text("{}", encoding="utf-8")

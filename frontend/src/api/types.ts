@@ -490,6 +490,7 @@ export interface TaskSnapshot {
   failures?: Record<string, string>
   decision_id?: string
   pause_reason?: string
+  job_states?: Record<string, string>
   job_evidence?: Record<string, JobEvidence>
   task_budget?: BudgetSnapshot
 }

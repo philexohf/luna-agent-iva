@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 
@@ -78,8 +78,8 @@ def budget_snapshot(limits: BudgetLimits, used: dict[str, Any]) -> dict[str, Any
     usage = empty_usage()
     usage.update({key: used.get(key, 0) for key in _USAGE_FIELDS})
     usage["elapsed_seconds"] = round(float(used.get("elapsed_seconds", 0.0) or 0.0), 3)
-    cost = round(_estimate_cost(limits, int(usage["prompt_tokens"]), int(usage["completion_tokens"])), 6)
-    usage["estimated_cost"] = cost
+    cost = _estimate_cost(limits, int(usage["prompt_tokens"]), int(usage["completion_tokens"]))
+    usage["estimated_cost"] = round(cost, 6)
 
     def remaining(limit, value, cost_mode=False):
         if not limit:
@@ -112,6 +112,22 @@ def budget_snapshot(limits: BudgetLimits, used: dict[str, Any]) -> dict[str, Any
     }
 
 
+def task_pricing(task: BudgetLimits, per_chat: BudgetLimits) -> BudgetLimits:
+    """Inherit missing prices without changing the single-chat rate card."""
+    return replace(task,
+                   input_price_per_million=task.input_price_per_million or per_chat.input_price_per_million,
+                   output_price_per_million=task.output_price_per_million or per_chat.output_price_per_million)
+
+
+def task_cost_reason(limits: BudgetLimits, prior: dict[str, Any], prompt=0, completion=0) -> str | None:
+    if limits.max_cost:
+        cost = _estimate_cost(limits, int(prior.get("prompt_tokens", 0)) + prompt,
+                              int(prior.get("completion_tokens", 0)) + completion)
+        if cost >= limits.max_cost:
+            return f"任务累计估算费用上限（{cost:.6g}/{limits.max_cost:g}）"
+    return None
+
+
 def effective_segment_limits(
     per_chat: BudgetLimits, task: BudgetLimits, used: dict[str, Any],
 ) -> tuple[BudgetLimits, str | None]:
@@ -135,26 +151,8 @@ def effective_segment_limits(
             return per_chat, f"任务累计{label}上限（{shown}/{task_limit}）"
         per_limit = getattr(per_chat, field)
         effective[field] = min(per_limit, remaining) if per_limit else remaining
-    price_in = task.input_price_per_million or per_chat.input_price_per_million
-    price_out = task.output_price_per_million or per_chat.output_price_per_million
-    if task.max_cost:
-        task_cost = (
-            int(usage.get("prompt_tokens", 0) or 0) / 1_000_000 * price_in
-            + int(usage.get("completion_tokens", 0) or 0) / 1_000_000 * price_out
-        )
-        remaining_cost = task.max_cost - task_cost
-        if remaining_cost <= 0:
-            return per_chat, f"任务累计估算费用上限（{task_cost:.6g}/{task.max_cost:g}）"
-        effective["max_cost"] = (
-            min(per_chat.max_cost, remaining_cost) if per_chat.max_cost else remaining_cost
-        )
-        effective["input_price_per_million"] = price_in
-        effective["output_price_per_million"] = price_out
-    elif task.input_price_per_million or task.output_price_per_million:
-        if not per_chat.max_cost:
-            effective["input_price_per_million"] = price_in
-            effective["output_price_per_million"] = price_out
-    return BudgetLimits(**effective), None
+    # Token prices may differ, so a single minimum cost cap is not equivalent.
+    return BudgetLimits(**effective), task_cost_reason(task_pricing(task, per_chat), usage)
 
 
 class BudgetExceeded(RuntimeError):
@@ -164,6 +162,7 @@ class BudgetExceeded(RuntimeError):
 class BudgetTracker:
     def __init__(self, limits: BudgetLimits):
         self.limits = limits
+        self.task_cost: tuple[BudgetLimits, dict[str, Any]] | None = None
         self.reset()
 
     def reset(self) -> None:
@@ -208,6 +207,9 @@ class BudgetTracker:
             return f"任务时长上限（{limits.max_seconds:g} 秒）"
         if limits.max_cost and self.estimated_cost() >= limits.max_cost:
             return f"估算费用上限（{self.estimated_cost():.6g}/{limits.max_cost:g}）"
+        if self.task_cost:
+            limits, prior = self.task_cost
+            return task_cost_reason(limits, prior, self.prompt_tokens, self.completion_tokens)
         return None
 
     def stop(self, reason: str) -> None:

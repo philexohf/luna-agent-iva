@@ -85,3 +85,28 @@ def test_custom_dataset_profile(monkeypatch, tmp_path):
     (tmp_path / "dataset.json").write_text(json.dumps(dict(cfg, annotators=["single"])), encoding="utf8")
     with pytest.raises(ValueError, match="two"):
         load_profile(tmp_path)
+
+
+def test_basic_cli_without_engine_dependencies(tmp_path):
+    import subprocess
+    import sys
+
+    cli = Path(__file__).resolve().parents[1] / "cli.py"
+    result = subprocess.run([sys.executable, "-S", str(cli), "projects", "--data-dir", str(tmp_path)],
+                            capture_output=True, check=True, timeout=15)
+    assert json.loads(result.stdout) == {"projects": []}
+
+
+def test_serve_uses_web_approval_broker(tmp_path, monkeypatch):
+    import uvicorn
+    from luna_industrial.industrial.cli import main
+    from luna_industrial.industrial import server
+    from _fakes import FakeLLM
+
+    build = server.build_app
+    launched = []
+    monkeypatch.setattr(server, "build_app", lambda **kw: build(llm=FakeLLM([]), **kw))
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: launched.append(app))
+    assert main(["serve", "--data-dir", str(tmp_path)]) == 0
+    assert len(launched) == 1
+    launched[0].state.agent.jobs.shutdown()

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from pathlib import Path
 from typing import Any
 
+from ..engine.workflow import exclusive_run
 from .samples import SampleStore
 from .evaluation import evaluate, match_labels, norm_verdict, sample_path
 from .project import ProjectStore
@@ -288,10 +290,20 @@ class FeedbackStore:
             "note": str(note or ""),
             "added_at": now_iso(),
         }
-        regs = self.list_regression(project_id, user_id=user_id)
-        regs = [r for r in regs if r.get("sample") != rel]
-        regs.append(entry)
-        atomic_write_json(self._regression_path(project_id), {"project_id": project_id, "entries": regs})
+        # Lock a stable sibling: atomic replacement changes the JSON file's inode.
+        target = self._regression_path(project_id)
+        deadline = time.monotonic() + 5
+        while True:
+            with exclusive_run(target.with_suffix(".lock")) as acquired:
+                if acquired:
+                    regs = self.list_regression(project_id, user_id=user_id)
+                    regs = [r for r in regs if r.get("sample") != rel]
+                    regs.append(entry)
+                    atomic_write_json(target, {"project_id": project_id, "entries": regs})
+                    break
+            if time.monotonic() >= deadline:
+                raise ValueError("回归集正在更新，请稍后重试")
+            time.sleep(0.02)
         self.projects.trace(project_id, "regression.add", rel, {"expected_verdict": entry["expected_verdict"]}, owner=user_id)
         return entry
 

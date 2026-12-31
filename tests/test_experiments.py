@@ -1112,6 +1112,12 @@ def test_task_goal_handoff_verifies_result_without_new_model_call(setup, monkeyp
     assert {s["step_id"] for s in WorkflowStore(ag.projects.base_dir / "workflow.db").list_steps(wf.run_id)} == {
         "wait_job", "verify_goal", "end",
     }
+    if not corrupt:
+        ag.feedback.add_regression(sol.project_id, sample="ng.png", expected_verdict="OK")
+        assert "回归目标达成" not in ag.chat("/task-status")
+        assert "证据核验失败" in ag.chat("/resume")
+        assert len(ag.llm.calls) == 1
+        ag.feedback.add_regression(sol.project_id, sample="ng.png", expected_verdict="NG")
     if corrupt:
         (service._root(sol.id) / (job.result["experiment_id"] + ".json")).write_text("{}")
         assert "无法核实" in ag.chat("/task-status")
@@ -1161,3 +1167,28 @@ def test_goal_refusal_pauses_before_another_approval(setup, monkeypatch):
     assert len(ag.llm.calls) == len(approvals) == 1
     assert approvals[0]["完整检测次数上限（含基线）"] == body["adaptive_budget"] + 1
     assert not ag.jobs.list(kind="experiment")
+
+
+def test_concurrent_regression_updates_preserve_both_samples(setup, monkeypatch):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    agent, _, sol, ws = setup
+    read = agent.feedback.list_regression
+    start = threading.Barrier(2)
+
+    def slow_read(*args, **kwargs):
+        entries = read(*args, **kwargs)
+        time.sleep(0.08)  # Widen the read-modify-write window.
+        return entries
+
+    monkeypatch.setattr(agent.feedback, "list_regression", slow_read)
+
+    def add(name):
+        (ws / name).write_bytes((ws / "ok.png").read_bytes())
+        start.wait(timeout=5)
+        return agent.feedback.add_regression(sol.project_id, sample=name, expected_verdict="OK")
+
+    with ThreadPoolExecutor(2) as pool:
+        assert len(list(pool.map(add, ["a.png", "b.png"]))) == 2
+    assert {r["sample"] for r in read(sol.project_id)} == {"a.png", "b.png", "ng.png", "ok.png"}
