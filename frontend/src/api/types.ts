@@ -465,6 +465,7 @@ export interface JobEvidence {
   error?: string
   kind?: string
   legacy?: boolean
+  status_only?: boolean
   input_hash?: string
   model_hash?: string
   spec_hash?: string
@@ -479,6 +480,11 @@ export interface JobEvidence {
 }
 
 export interface TaskSnapshot {
+  status_code?: string
+  status_label?: string
+  next_action?: string
+  segment_rounds?: number
+  finished_at?: string
   id: string
   state: string
   updated_at?: string

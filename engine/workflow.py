@@ -26,7 +26,7 @@ RUN_STATUSES = frozenset({
     "running", "waiting_approval", "waiting_job", "paused", "uncertain", "cancelled", "finished",
 })
 STEP_STATUSES = frozenset({
-    "running", "waiting_approval", "waiting_job", "succeeded", "failed", "cancelled",
+    "running", "waiting_approval", "waiting_job", "paused", "succeeded", "failed", "cancelled",
 })
 
 _SCHEMA = """

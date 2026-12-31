@@ -1103,6 +1103,8 @@ def test_task_goal_handoff_verifies_result_without_new_model_call(setup, monkeyp
     job = ag.jobs.wait(jobs[0].id, timeout=15)
     assert job.status == "succeeded", job.error
     assert "回归目标达成" in ag.chat("/task-status")
+    from luna_industrial.industrial.task_runtime import ProjectTask
+    assert ProjectTask(ag).snapshot()["status_code"] == "goal_report"
     from luna_industrial.engine.workflow import WorkflowStore
     from luna_industrial.industrial.experiment_workflow import goal_scope
 

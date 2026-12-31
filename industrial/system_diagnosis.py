@@ -39,24 +39,12 @@ def _search(agent) -> dict:
     }
 
 
-def _recent_jobs(agent) -> dict:
-    pid = agent.current_project_id
-    if not pid:
-        return {"project_open": False}
-    agent.projects.get(pid, owner=agent.user_id)
-    jobs = agent.jobs.list(owner=agent.user_id, metadata={"project_id": pid}, limit=10)
-    evidence = {}
-    try:
-        from .task_runtime import ProjectTask
-
-        evidence = (ProjectTask(agent).snapshot() or {}).get("job_evidence") or {}
-    except (KeyError, ValueError, TypeError, OSError):
-        evidence = {}
-    return {"project_open": True, "recent": [
-        {"id": j.id, "kind": j.kind, "status": j.status,
-         "evidence_verified": (evidence.get(j.id) or {}).get("verified")
-         if isinstance(evidence, dict) else None} for j in jobs
-    ]}
+def _task_summary(read_tasks) -> dict:
+    tasks = read_tasks()
+    checkpoint = tasks.get("checkpoint") or {}
+    return {"project_open": bool(tasks.get("project_id")), "recent": tasks.get("recent_jobs", []),
+            "checkpoint": {key: checkpoint[key] for key in ("state", "status_code", "status_label", "next_action")
+                           if key in checkpoint}}
 
 
 def _connection(item, add):
@@ -108,7 +96,7 @@ def _diagnose(agent, sections, target):
     if target in ("all", "vision"):
         readers["vision"] = sections["vision"]
     if target in ("all", "tasks"):
-        readers["tasks"] = lambda: _recent_jobs(agent)
+        readers["tasks"] = lambda: _task_summary(sections["tasks"])
     evidence = read_sections(readers)
     route = evidence.get("search", {})
     if route.get("local") and route.get("enabled"):
@@ -146,6 +134,10 @@ def _diagnose(agent, sections, target):
         elif name == "tasks":
             if not data["project_open"]:
                 add("unknown", name, "未打开项目，无法检查后台任务", "选择目标项目后再查")
+            task = data["checkpoint"]
+            if task.get("status_code") in {"interrupted", "incompatible", "uncertain", "job_blocked",
+                                           "task_budget", "tool_failure", "exception", "evidence_invalid"}:
+                add(task["status_code"], name, task["status_label"], task["next_action"])
             for job in data.get("recent", []):
                 if job["status"] == "failed":
                     add("failed", job["id"], "项目最近十条任务中有失败记录，不代表当前仍故障", "用 job_status 核对此任务及后续重试结果")

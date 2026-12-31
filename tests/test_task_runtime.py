@@ -37,6 +37,9 @@ def test_budget_restart_and_terminal_state(tmp_path):
     assert b.chat("/resume 2") == "done"
     assert not b._session_approvals and b.task_window is None
     assert "累计 2 轮" in b.chat("/task-status")
+    snapshot = ProjectTask(b).snapshot()
+    assert snapshot["rounds"] == 2 and snapshot["segment_rounds"] == 1
+    assert snapshot["finished_at"] and snapshot["status_code"] == "finished"
     assert "没有可恢复" in b.chat("/resume")
     assert len(b.llm.calls) == 1
 
@@ -130,6 +133,7 @@ def test_background_vision_evidence_change_blocks_and_recovers(tmp_path):
     task._load()
     assert task.data["failures"][f"job/{job.id}"] == "evidence"
     assert task.data["job_evidence"][job.id]["verified"] is False
+    assert task.snapshot()["status_code"] == "evidence_invalid"
     calls = len(a.llm.calls)
     blocked = a.chat("/resume")
     assert "证据核验失败" in blocked
@@ -201,11 +205,19 @@ def test_resume_requires_job_receipt_and_new_approval(tmp_path):
     job = Job(id="j1", owner=a.user_id, kind="vision_run", metadata={"project_id": a.current_project_id})
     a.jobs._jobs[job.id] = job
     a.chat("/task 1 检测并更新项目需求")
+    assert ProjectTask(a).snapshot()["status_code"] == "waiting_job"
+    assert "等待后台作业" in a.chat("/task-status")
     assert "queued" in a.chat("/resume")
     job.status = "succeeded"
     job.metadata["project_id"] = "else"
+    assert ProjectTask(a).snapshot()["status_code"] == "job_blocked"
     assert "unknown" in a.chat("/resume")
     job.metadata["project_id"] = a.current_project_id
+    assert ProjectTask(a).snapshot()["status_code"] == "pending_verification"
+    a.chat("/task-status")
+    status = json.loads(a.tool_map["system_status"].handler({"section": "tasks"}))["tasks"]
+    assert status["recent_jobs"][0]["evidence_state"] == "status_only"
+    assert status["recent_jobs"][0]["evidence_verified"] is None
     assert a.chat("/resume") == "done"
     assert approvals == ["vision_run", "project_update"]
 
@@ -245,6 +257,14 @@ def test_web_budget_and_status(tmp_path):
     assert "vision_models" in post("/task-status")
     state = json.loads(agent.tool_map["system_status"].handler({"section": "tasks"}))
     assert state["tasks"]["checkpoint"]["last_success_round"] == 1
+    snapshot = client.get(f"/api/projects/{pid}/task").json()["task"]
+    assert snapshot["state"] == "paused" and snapshot["status_code"] == "round_limit"
+    assert snapshot["status_label"] in post("/task-status")
+    assert snapshot == state["tasks"]["checkpoint"]
+    diagnosis = json.loads(agent.tool_map["system_diagnose"].handler({"target": "tasks"}))
+    assert diagnosis["evidence"]["tasks"]["checkpoint"]["status_code"] == "round_limit"
+    step = ProjectTask(agent).store.list_steps(snapshot["id"])[0]
+    assert step["status"] == "paused" and step["error_class"] is None
     assert "finished" in post("/resume 2")
     assert len(llm.calls) == 2
 
@@ -369,3 +389,41 @@ def test_project_jobs_and_evidence_refresh(tmp_path):
         image.write_bytes(b"changed")
         assert not client.post(endpoint, json=payload).json()["task"]["job_evidence"][job.id]["verified"]
         assert len(a.llm.calls) == 1
+
+
+def test_running_interrupted_and_uncertain_are_distinct(tmp_path):
+    agent = agent_for(tmp_path, call("vision_models"))
+    agent.chat("/task 1 检查模型")
+    task = ProjectTask(agent)
+    task._load()
+    task.data.update(state="running")
+    task.data.pop("pause_reason", None)
+    task._save()
+    with _exclusive(task.path.with_suffix(".lock")) as locked:
+        assert locked
+        assert ProjectTask(agent).snapshot()["status_code"] == "running"
+    snapshot = ProjectTask(agent).snapshot()
+    assert snapshot["state"] == "running" and snapshot["status_code"] == "interrupted"
+    assert task.refresh_evidence(snapshot["id"])["status_code"] == "interrupted"
+    assert snapshot["status_label"] in agent.chat("/task-status")
+    task.data.update(pending="camera_capture")
+    task._save()
+    assert ProjectTask(agent).snapshot()["status_code"] == "uncertain"
+    assert "禁止重放" in agent.chat("/resume")
+    assert len(agent.llm.calls) == 1
+
+
+def test_cancelled_task_keeps_independent_job_and_terminal_state(tmp_path):
+    agent = agent_for(tmp_path, call("vision_run", model_id="test", images=["1.png"]),
+                      confirm=lambda *_: True)
+    agent.tool_map["vision_run"].handler = lambda _: '{"job_id":"j","status":"queued"}'
+    job = Job(id="j", owner=agent.user_id, kind="vision_run", metadata={"project_id": agent.current_project_id})
+    agent.jobs._jobs[job.id] = job
+    agent.chat("/task 1 检测")
+    assert "独立运行" in agent.chat("/cancel-task")
+    snapshot = ProjectTask(agent).snapshot()
+    assert snapshot["status_code"] == "cancelled"
+    assert snapshot["job_states"] == {"j": "queued"}
+    job.status = "failed"
+    assert ProjectTask(agent).snapshot()["status_code"] == "cancelled"
+    assert "没有可恢复" in agent.chat("/resume")

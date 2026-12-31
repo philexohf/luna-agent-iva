@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from ..engine.budget import budget_snapshot, effective_segment_limits, empty_usage, task_pricing
 from ..engine.messages import content_text
 from ..engine.workflow import WorkflowRun, WorkflowStore, exclusive_run as _exclusive
+from .task_status import describe_task
 from .util import now_iso, safe_segment, stable_hash
 
 if TYPE_CHECKING:
@@ -21,9 +22,9 @@ _TERMINAL = {"cancelled", "finished"}
 CAMERA_ACTIONS = frozenset({"camera_capture", "signal_write", "plc_cycle_run", "device_restore"})
 PLC_ACTIONS = frozenset({"plc_cycle_run", "plc_signal_write", "device_restore"})
 DEVICE_ACTIONS = CAMERA_ACTIONS | PLC_ACTIONS
-_STATES = {"running": "上次执行中断", "paused": "已暂停", "cancelled": "已取消", "finished": "本轮已结束"}
+_STATES = {"running", "paused", "cancelled", "finished"}
 _PROJECTION_KEYS = ("effects", "jobs", "failures", "decisions", "pending", "intent")
-_DOMAIN_KEYS = ("goal_job", "job_evidence", "task_budget")
+_DOMAIN_KEYS = ("goal_job", "job_evidence", "task_budget", "segment_rounds")
 _WORKFLOW_KEY = "agent_task"
 _WORKFLOW_VERSION = "1"
 _DEFINITION_HASH = stable_hash([_WORKFLOW_KEY, _WORKFLOW_VERSION])
@@ -31,7 +32,7 @@ _STEP_STATUS = {
     "running": "running",
     "waiting_approval": "waiting_approval",
     "waiting_job": "waiting_job",
-    "paused": "failed",
+    "paused": "paused",
     "uncertain": "failed",
     "cancelled": "cancelled",
     "finished": "succeeded",
@@ -149,10 +150,12 @@ class ProjectTask:
         jobs = projection.get("jobs") if isinstance(projection.get("jobs"), list) else []
         status = _STEP_STATUS.get(run.status, "running")
         error_class = None
-        if status in ("failed", "cancelled"):
-            error_class = "uncertain" if run.status == "uncertain" else (
-                run.pause_reason if run.pause_reason in _RECOVERY else "execution"
-            )
+        if run.status == "uncertain" or (run.status == "paused" and projection.get("pending")):
+            status, error_class = "failed", "uncertain"
+        elif run.status == "paused" and projection.get("failures"):
+            status, error_class = "failed", next(iter(projection["failures"].values()))
+        elif run.status == "cancelled":
+            error_class = "cancelled"
         return {
             "step_run_id": f"{run.run_id}:agent:1",
             "run_id": run.run_id,
@@ -167,7 +170,8 @@ class ProjectTask:
             "output_hash": run.history_hash,
             "result_ref": None,
             "error_class": error_class,
-            "metadata_json": {"rounds": run.rounds, "round_limit": run.round_limit},
+            "metadata_json": {"rounds": run.rounds, "round_limit": run.round_limit,
+                              "segment_rounds": run.metadata.get("segment_rounds"), "pause_reason": run.pause_reason},
             "started_at": run.created_at,
             "finished_at": run.finished_at if run.status in _TERMINAL else None,
         }
@@ -212,6 +216,9 @@ class ProjectTask:
     def _save_checkpoint(self):
         self.data["updated_at"] = now_iso()
         self.data.setdefault("created_at", self.data["updated_at"])
+        if self.data["state"] in _TERMINAL:
+            self.data.pop("pause_reason", None)
+            self.data.setdefault("finished_at", self.data["updated_at"])
         run = self._to_run()
         if not self._exists:
             self.store.create_run(run)
@@ -329,7 +336,20 @@ class ProjectTask:
         self._load()
         if not self.data:
             return None
-        keys = ("id", "state", "updated_at", "rounds", "limit", "last_success", "last_success_round",
+        active = False
+        if self.data["state"] == "running":
+            # A crashed writer leaves a running checkpoint but releases its OS lock.
+            with _exclusive(self.path.with_suffix(".lock")) as acquired:
+                active = not acquired
+                if acquired:
+                    self._load()
+                    if not self.data:
+                        return None
+        return self._public_snapshot(active=active)
+
+    def _public_snapshot(self, *, active: bool):
+        keys = ("id", "state", "updated_at", "finished_at", "rounds", "limit", "segment_rounds",
+                "last_success", "last_success_round",
                 "pending", "failures", "pause_reason")
         public = {k: self.data[k] for k in keys if k in self.data}
         if self.data.get("decisions"):
@@ -338,6 +358,10 @@ class ProjectTask:
             public["job_evidence"] = dict(self.data["job_evidence"])
         public["job_states"] = self._jobs()
         public["task_budget"] = self.task_budget_status()
+        if self.data["state"] in _TERMINAL:
+            public.pop("pause_reason", None)
+        public.update(describe_task(self.data, public["job_states"], public["task_budget"],
+                                    active=active, compatible=self._definition_matches))
         return public
 
     def refresh_evidence(self, task_id: str):
@@ -349,7 +373,8 @@ class ProjectTask:
             if self.data.get("id") != task_id or not self._definition_matches:
                 return None
             self._verify_background_jobs()
-            return self.snapshot()
+            # This reader owns the lock, not an executing worker.
+            return self._public_snapshot(active=False)
 
     def _jobs(self):
         statuses = {}
@@ -435,28 +460,34 @@ class ProjectTask:
         d = self.data
         if not d:
             return "当前项目没有任务检查点。"
-        try:
-            self._verify_background_jobs()
-        except Exception:  # noqa: BLE001 - status display remains available
-            pass
+        if d["state"] != "cancelled":
+            try:
+                self._verify_background_jobs()
+            except Exception:  # noqa: BLE001 - status display remains available
+                pass
         last = f"第 {d['last_success_round']} 轮 {d['last_success']}" if d.get("last_success") else "无"
         pending = d.get("pending")
         decision = d["decisions"][-1]["decision_id"] if d.get("decisions") else None
-        jobs = "、".join(f"{k} {v}" for k, v in self._jobs().items())
+        states = self._jobs()
+        view = describe_task(d, states, self.task_budget_status(), compatible=self._definition_matches)
+        jobs = "、".join(f"{k} {v}" for k, v in states.items())
         try:
             goal_id = d["goal_job"]["id"] if d.get("goal_job") else None
-            if goal_id and d.get("failures", {}).get(f"job/{goal_id}") == "evidence":
+            if d["state"] == "cancelled":
+                goal = None
+            elif goal_id and d.get("failures", {}).get(f"job/{goal_id}") == "evidence":
                 goal = "目标结果无法核实，请核对回归样本与运行记录"
             else:
                 goal = self._goal_report()
         except (KeyError, TypeError, ValueError, OSError):
             goal = "目标结果无法核实，请检查实验记录"
-        return (f"任务 {d['id']}｜{_STATES[d['state']]}｜累计 {d['rounds']} 轮｜最近成功工具 {last}"
+        return (f"任务 {d['id']}｜{view['status_label']}｜累计 {d['rounds']} 轮｜最近成功工具 {last}"
                 + (f"｜最近决策 {decision}" if decision else "")
                 + (f"｜待核实动作 {pending}" if pending else "")
                 + (f"｜后台任务 {jobs}" if jobs else "")
                 + (f"｜{goal}" if goal else "")
-                + (f"｜{self._recovery()}" if d.get("failures") else ""))
+                + (f"｜{self._recovery()}" if d.get("failures") else "")
+                + (f"｜{view['next_action']}" if view["next_action"] else ""))
 
     def _resume_error(self):
         d = self.data
@@ -488,6 +519,7 @@ class ProjectTask:
                 with self.store.transaction():
                     run = self.store.get_run(self.data["id"])
                     run.status = "cancelled"
+                    run.pause_reason = None
                     run.updated_at = run.finished_at = now_iso()
                     self.store.save_run(run)
                     for step in self.store.list_steps(run.run_id):
@@ -505,7 +537,7 @@ class ProjectTask:
                 return "没有待取消的任务。"
             self.data["state"] = "cancelled"
             self._save()
-            return self._summary() + "。后台作业独立运行，未被取消。"
+            return self._summary()
         self.resuming = command == "/resume"
         if self.resuming:
             error = self._resume_error()
@@ -527,12 +559,13 @@ class ProjectTask:
                          "task_budget": empty_usage()}
             self._exists = False
             self._prev_state = None
-        self.data.update(state="running", limit=self.limit)
+        self.data.update(state="running", limit=self.limit, segment_rounds=0)
         self.data.pop("pause_reason", None)
         return None
 
     def begin_round(self):
         self.data["rounds"] += 1
+        self.data["segment_rounds"] += 1
 
     def before_request(self, request):
         if self.agent.current_project_id != self.pid or self.agent.user_id != self.uid:
@@ -636,11 +669,11 @@ class ProjectTask:
                         "evidence_id": arguments["evidence_id"], "goal": arguments["goal"],
                         "budget": arguments["adaptive_budget"]}
                 self.data["goal_job"] = attach_goal_job(self.agent, self.pid, self.uid, spec)
-                self.data["state"] = "paused"
+                self.data.update(state="paused", pause_reason="job")
                 self.handoff = (f"目标实验已提交（{job}），按批准的预算自动推进。"
                                 "用 /task-status 查看进度，完成后用 /resume 核对报告。")
         elif name == "experiment_start" and arguments.get("goal") is not None:
-            self.data["state"] = "paused"
+            self.data.update(state="paused", pause_reason="tool")
             self.handoff = "目标实验没有有效提交回执，任务已暂停。请核对审批、预检依据和任务记录。"
         self.decision["receipts"].append(entry)
         decision_id = self.decision.get("decision_id")
@@ -672,7 +705,7 @@ class ProjectTask:
                     or (self.handoff and not submitted and status in ("success", "unverified"))):
                 self.handoff = None
                 self.uncertain = True
-                self.data["state"] = "paused"
+                self.data.update(state="paused", pause_reason="uncertain")
                 entry["uncertain"] = True
                 self._save()
                 return
@@ -692,7 +725,7 @@ class ProjectTask:
         self._save()
 
     def pause(self):
-        self.data["state"] = "paused"
+        self.data.update(state="paused", pause_reason="round_limit")
         return f"已用完本段 {self.limit} 轮预算，任务暂停。用 /task-status 查看进度，/resume 继续。"
 
     def run(self, message, invoke, options):
@@ -745,28 +778,28 @@ class ProjectTask:
                 answer = invoke(args, **options)
                 cancel = options.get("cancel_event")
                 if cancel is not None and cancel.is_set():
-                    self.data["state"] = "paused"
+                    self.data.update(state="paused", pause_reason="stopped")
                 elif getattr(a, "budget_stop_reason", None):
                     self.data["state"] = "paused"
                     self.data["pause_reason"] = "budget"
                 elif self.data["state"] == "running":
                     if self.data.get("failures"):
-                        self.data["state"] = "paused"
+                        self.data.update(state="paused", pause_reason="tool")
                         answer += reply("\n任务暂停，仍有未解决的工具调用。" + self._recovery())
                     elif any(s != "succeeded" for s in self._jobs().values()):
-                        self.data["state"] = "paused"
+                        self.data.update(state="paused", pause_reason="job")
                         answer += reply("\n后台任务尚未确认成功，已保留检查点。请用 /task-status 查看。")
                     else:
                         evidence_error = self._verify_background_jobs()
                         if evidence_error:
-                            self.data["state"] = "paused"
+                            self.data.update(state="paused", pause_reason="evidence")
                             answer += reply(f"\n{evidence_error}，任务暂停。请核对运行记录后重试。")
                         else:
                             self.data["state"] = "finished"
                             self.data.pop("pause_reason", None)
                 return answer
             except Exception:
-                self.data["state"] = "paused"
+                self.data.update(state="paused", pause_reason="exception")
                 raise
             finally:
                 self._sync_budget()

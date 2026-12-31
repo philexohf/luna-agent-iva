@@ -12,7 +12,11 @@ interface Props {
 }
 
 const jobColor: Record<string, string> = { queued: 'default', running: 'blue', succeeded: 'green', failed: 'red', cancelled: 'orange' }
-const taskColor: Record<string, string> = { running: 'blue', paused: 'orange', cancelled: 'default', finished: 'green' }
+const taskColor: Record<string, string> = {
+  running: 'blue', waiting_job: 'blue', cancelled: 'default', finished: 'green',
+  job_blocked: 'red', uncertain: 'red', evidence_invalid: 'red', incompatible: 'red',
+}
+const isRunning = (task: TaskSnapshot) => (task.status_code ?? task.state) === 'running'
 const VERIFIABLE_KINDS = new Set(['vision_run', 'experiment', 'training', 'joint_review'])
 const limitText = (limit?: number, unit = '') => (limit && limit > 0 ? `${limit}${unit}` : '不限制')
 
@@ -134,7 +138,7 @@ export function RunsTab({ projectId, active, refreshTick, onUnauthorized }: Prop
     async function loadTask(pid: string) {
       const data = await endpoints.projectTask(pid)
       const current = data.task
-      if (disposed || !current || current.state === 'running') return data
+      if (disposed || !current || isRunning(current)) return data
       // Hashing images or weights on every poll would be costly. Refresh on entry,
       // explicit retry, or when another linked job finishes.
       const linked = Object.entries(current.job_states ?? {})
@@ -187,13 +191,17 @@ export function RunsTab({ projectId, active, refreshTick, onUnauthorized }: Prop
       {taskError ? warning(taskError) : task ? (
         <div className="card" style={{ marginBottom: 10, fontSize: 12 }}>
           <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-            <Tag color={taskColor[task.state] || 'default'}>{task.state}</Tag>
+            <Tag color={taskColor[task.status_code ?? task.state] ?? 'orange'}>{task.status_label ?? task.state}</Tag>
             <span className="mono">{task.id}</span>
-            {task.pause_reason && <Tag color="orange">暂停：{task.pause_reason}</Tag>}
+            {!task.status_code && task.state === 'paused' && task.pause_reason && <Tag color="orange">暂停：{task.pause_reason}</Tag>}
             {task.decision_id && <span className="muted">最近决策 {task.decision_id}</span>}
           </div>
+          {task.next_action && <div className="muted" style={{ marginTop: 6 }}>{task.next_action}</div>}
           <div className="kv" style={{ marginTop: 6 }}>
-            <span className="k">轮次</span><span>{task.rounds ?? 0} / {task.limit ?? '-'}</span>
+            <span className="k">累计轮次</span><span>{task.rounds ?? 0}</span>
+            {task.segment_rounds != null && <>
+              <span className="k">本段轮次</span><span>{task.segment_rounds} / {task.limit ?? '-'}</span>
+            </>}
             <span className="k">最近成功</span><span>{task.last_success ? `第 ${task.last_success_round ?? '-'} 轮 ${task.last_success}` : '无'}</span>
           </div>
           {task.task_budget && (
@@ -216,7 +224,7 @@ export function RunsTab({ projectId, active, refreshTick, onUnauthorized }: Prop
                   <span>{task.task_budget.remaining.tokens ?? '不限制'}</span>
                 </>
               )}
-              {task.task_budget.blocked_reason && (
+              {task.state !== 'finished' && task.state !== 'cancelled' && task.task_budget.blocked_reason && (
                 <>
                   <span className="k">预算状态</span>
                   <span style={{ color: '#f39c12' }}>{task.task_budget.blocked_reason}</span>
@@ -234,7 +242,7 @@ export function RunsTab({ projectId, active, refreshTick, onUnauthorized }: Prop
 
       <h3>后台任务（{jobs.length}）</h3>
       {!taskError && task && Object.values(task.job_states ?? {}).includes('succeeded') && (
-        <Button size="small" disabled={task.state === 'running'} onClick={() => setRetry(n => n + 1)}>
+        <Button size="small" disabled={isRunning(task)} onClick={() => setRetry(n => n + 1)}>
           重新核验证据
         </Button>
       )}
@@ -245,7 +253,7 @@ export function RunsTab({ projectId, active, refreshTick, onUnauthorized }: Prop
           const evidence = evidenceOf(j)
           const linked = task?.job_states?.[j.id] !== undefined
           const label = taskError ? '核验状态不可用'
-            : evidence?.legacy ? '仅有旧作业状态'
+            : evidence?.legacy || evidence?.status_only ? '仅核对作业状态'
             : evidence?.verified === true ? '证据已核验'
             : evidence?.verified === false ? '证据失效或无法核验'
             : linked ? '待核验' : '未关联当前工程任务'
@@ -256,7 +264,7 @@ export function RunsTab({ projectId, active, refreshTick, onUnauthorized }: Prop
                 <div style={{ marginTop: 3 }}>
                   <Tag color={jobColor[j.status] || 'default'}>{j.status}</Tag>
                   {VERIFIABLE_KINDS.has(j.kind) && j.status === 'succeeded' && (
-                    <Tag color={evidence?.verified && !evidence.legacy ? 'green' : evidence?.verified === false ? 'red' : 'default'}>
+                    <Tag color={evidence?.verified && !evidence.legacy && !evidence.status_only ? 'green' : evidence?.verified === false ? 'red' : 'default'}>
                       {label}
                     </Tag>
                   )}

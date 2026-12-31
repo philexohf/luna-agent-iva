@@ -9,6 +9,7 @@ from ..engine.system_info import system_tools
 from ..engine.tools import Tool
 from .system_diagnosis import diagnosis_tool
 from .task_runtime import ProjectTask
+from .task_status import recent_jobs
 
 if TYPE_CHECKING:
     from .agent import IndustrialAgent
@@ -74,18 +75,12 @@ def industrial_system_tools(agent: IndustrialAgent, overview: Callable[[], str])
             agent.projects.get(pid, owner=agent.user_id)
             try:
                 result["checkpoint"] = ProjectTask(agent).snapshot()
-            except (OSError, ValueError, TypeError):
+            except (KeyError, OSError, ValueError, TypeError):
                 result["checkpoint"] = {"state": "unknown"}
             jobs = agent.jobs.list(owner=agent.user_id, metadata={"project_id": pid},
                                    active_only=True, limit=None)
             result["active_jobs"] = [{"id": j.id, "kind": j.kind, "status": j.status} for j in jobs]
-            evidence = (result.get("checkpoint") or {}).get("job_evidence", {}) if isinstance(
-                result.get("checkpoint"), dict) else {}
-            recent = agent.jobs.list(owner=agent.user_id, metadata={"project_id": pid}, limit=10)
-            result["recent_jobs"] = [{
-                "id": j.id, "kind": j.kind, "status": j.status,
-                "evidence_verified": (evidence.get(j.id) or {}).get("verified"),
-            } for j in recent]
+            result["recent_jobs"] = recent_jobs(agent, pid, result["checkpoint"])
         return result
 
     sections = {

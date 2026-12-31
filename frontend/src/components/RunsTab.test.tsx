@@ -111,3 +111,23 @@ it('filters project jobs, verifies linked completions once and supports explicit
     await act(async () => root.unmount())
   }
 })
+
+
+it('shows checkpoint guidance and keeps cumulative rounds separate from the segment limit', async () => {
+  const { task, root, node, render } = setup()
+  task.mockResolvedValue({ task: {
+    id: 't', state: 'paused', pause_reason: 'job', status_code: 'waiting_job',
+    status_label: '等待后台作业', next_action: '完成后用 /task-status 核验证据。',
+    rounds: 9, segment_rounds: 1, limit: 2, job_states: { j: 'running' },
+  } })
+  try {
+    await render(true)
+    expect(node.textContent).toContain('等待后台作业')
+    expect(node.textContent).toContain('/task-status')
+    expect(node.textContent).toContain('累计轮次9')
+    expect(node.textContent).toContain('本段轮次1 / 2')
+    expect(node.textContent).not.toContain('暂停：job')
+  } finally {
+    await act(async () => root.unmount())
+  }
+})

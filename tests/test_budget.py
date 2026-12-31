@@ -174,6 +174,14 @@ def test_exhausted_task_budget_blocks_resume_without_model_call(tmp_path):
     assert len(agent.llm.calls) == calls
     task._load()
     assert task.data["state"] == "paused"
+    assert task.snapshot()["status_code"] == "task_budget"
+    assert "累计预算已耗尽" in agent.chat("/task-status")
+    assert "已取消" in agent.chat("/cancel-task")
+    cancelled = task.snapshot()
+    assert cancelled["status_code"] == "cancelled" and "pause_reason" not in cancelled
+    step = task.store.list_steps(cancelled["id"])[0]
+    assert step["status"] == step["error_class"] == "cancelled"
+    assert step["finished_at"] == cancelled["finished_at"]
 
 
 def test_task_endpoint_returns_budget_snapshot(tmp_path):
