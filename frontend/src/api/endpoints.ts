@@ -27,6 +27,7 @@ import type {
   RunRecord,
   SearchServiceStatus,
   SessionSummary,
+  SessionHit,
   Solution,
   SolutionVersion,
 } from './types'
@@ -470,6 +471,11 @@ export const endpoints = {
     apiPost<{ ok: boolean; tool_count?: number; tools?: string[]; error?: string }>(`/api/mcp/${sid}/test`),
   deleteMcpServer: (sid: string) => apiDelete<{ ok: boolean }>(`/api/mcp/${sid}`),
 
+  searchSessions: (pid: string, query: string) =>
+    apiPost<{ hits: SessionHit[] }>('/api/sessions/search', { project_id: pid, query }),
+  readSessionMessage: (pid: string, sid: string, number: number, offset: number) =>
+    apiPost<{ text: string; next_offset: number | null }>(`/api/sessions/${encodeURIComponent(sid)}/read`,
+      { project_id: pid, number, offset }),
   sessions: (pid: string) =>
     api<{ sessions: SessionSummary[] }>(`/api/sessions?project_id=${encodeURIComponent(pid)}`),
   saveSession: (pid: string, name: string) =>

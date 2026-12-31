@@ -2282,6 +2282,32 @@ def build_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="项目不存在") from exc
 
+    @app.post("/api/sessions/search")
+    def search_sessions(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        uid = _uid(request)
+        pid = str(body.get("project_id") or "")
+        if not pid:
+            raise HTTPException(status_code=400, detail="缺少 project_id")
+        try:
+            return {"hits": sessions.search(pid, body.get("query"), user_id=uid, limit=50)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="项目不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{sid}/read")
+    def read_session_message(request: Request, sid: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        uid = _uid(request)
+        pid = str(body.get("project_id") or "")
+        if not pid:
+            raise HTTPException(status_code=400, detail="缺少 project_id")
+        try:
+            return sessions.read_message(pid, sid, body.get("number"), user_id=uid, offset=body.get("offset", 0))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="找不到历史消息") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/sessions")
     def save_session(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         uid = _uid(request)

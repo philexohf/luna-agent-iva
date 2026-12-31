@@ -13,6 +13,8 @@ RISK_DELIVERABLE = "deliverable"
 
 _RISK_MATRIX: dict[str, dict[str, Any]] = {
     "result_read": {"level": RISK_READ, "confirm": False, "why": "分页读取当前会话的工具结果"},
+    "session_search": {"level": RISK_READ, "confirm": False, "why": "检索当前项目已保存的会话"},
+    "session_read": {"level": RISK_READ, "confirm": False, "why": "只读历史消息片段"},
     "image_recall": {"level": RISK_READ, "confirm": False, "why": "复查当前会话已发送的图片"},
     "discover_tools": {"level": RISK_READ, "confirm": False, "why": "仅查询和选择当前可见的工具"},
     "system_overview": {"level": RISK_READ, "confirm": False, "why": "读取系统架构说明"},

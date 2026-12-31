@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
 
 from .project import ProjectStore
-from .util import atomic_write_json, atomic_write_text, now_iso, read_json, safe_segment
+from .session_search import SessionIndex
+from .util import atomic_write_json, atomic_write_text, now_iso, read_json, safe_segment, write_lock
 
 MAX_SESSIONS_PER_PROJECT = 20
 
@@ -17,6 +20,29 @@ MAX_SESSIONS_PER_PROJECT = 20
 class SessionStore:
     def __init__(self, projects: ProjectStore):
         self.projects = projects
+        self._lock = threading.RLock()
+        self._index: SessionIndex | None = None
+        self.max_sessions = int(os.getenv("LUNA_MAX_SESSIONS_PER_PROJECT") or MAX_SESSIONS_PER_PROJECT)
+        if self.max_sessions < 1:
+            raise ValueError("LUNA_MAX_SESSIONS_PER_PROJECT 必须是正整数")
+
+    def _sync(self, folder, pid, uid):
+        if self._index is None or self._index.scope != (pid, uid):
+            if self._index is not None:
+                self._index.db.close()
+            self._index = SessionIndex((pid, uid))
+        self._index.sync(folder)
+        return self._index
+
+    def search(self, project_id, query, *, user_id="default", limit=10):
+        folder = self._dir(project_id, user_id)
+        with self._lock, write_lock(folder / "history"):
+            return self._sync(folder, project_id, user_id).search(query, limit)
+
+    def read_message(self, project_id, sid, number, *, user_id="default", offset=0):
+        folder = self._dir(project_id, user_id)
+        with self._lock, write_lock(folder / "history"):
+            return self._sync(folder, project_id, user_id).read(sid, number, offset)
 
     def _dir(self, project_id: str, user_id: str) -> Path:
         self.projects.get(project_id, owner=user_id)
@@ -59,18 +85,23 @@ class SessionStore:
             "updated_at": now_iso(),
             "messages": messages,
         }
-        atomic_write_json(sdir / f"{session_id}.json", record)
-        self._trim(sdir)
+        with self._lock, write_lock(sdir / "history"):
+            atomic_write_json(sdir / f"{session_id}.json", record)
+            if self._index and self._index.scope == (project_id, user_id):
+                self._index.drop(session_id)
+            self._trim(sdir)
         return record
 
     def _trim(self, sdir: Path) -> None:
         named = [p for p in sdir.glob("ses_*.json") if p.is_file()]
-        if len(named) <= MAX_SESSIONS_PER_PROJECT:
+        if len(named) <= self.max_sessions:
             return
         named.sort(key=lambda p: p.stat().st_mtime)
-        for path in named[: len(named) - MAX_SESSIONS_PER_PROJECT]:
+        for path in named[: len(named) - self.max_sessions]:
             try:
                 path.unlink()
+                if self._index and self._index.scope[0] == sdir.parent.name:
+                    self._index.drop(path.stem)
             except OSError:
                 pass
 
@@ -104,9 +135,12 @@ class SessionStore:
     def delete(self, project_id: str, session_id: str, *, user_id: str = "default") -> None:
         sdir = self._dir(project_id, user_id)
         path = sdir / f"{safe_segment(session_id, 'session_id')}.json"
-        if not path.is_file():
-            raise KeyError(f"会话不存在: {session_id}")
-        path.unlink()
+        with self._lock, write_lock(sdir / "history"):
+            if not path.is_file():
+                raise KeyError(f"会话不存在: {session_id}")
+            path.unlink()
+            if self._index and self._index.scope == (project_id, user_id):
+                self._index.drop(session_id)
 
     def export_markdown(
         self, project_id: str, session_id: str, *, user_id: str = "default", base_url: str = ""

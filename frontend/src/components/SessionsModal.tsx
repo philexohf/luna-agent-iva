@@ -3,6 +3,7 @@ import { Button, Input, Modal, message } from 'antd'
 import { endpoints, exportSessionMarkdown } from '../api/endpoints'
 import type { SessionSummary } from '../api/types'
 import { useChatStore } from '../store/chat'
+import { SessionSearch } from './SessionSearch'
 
 interface Props {
   open: boolean
@@ -12,6 +13,7 @@ interface Props {
 }
 
 export function SessionsModal({ open, projectId, onClose, onUnauthorized }: Props) {
+  const [query, setQuery] = useState('')
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
@@ -42,6 +44,7 @@ export function SessionsModal({ open, projectId, onClose, onUnauthorized }: Prop
   useEffect(() => {
     if (!open) return
     setName('')
+    setQuery('')
     void loadList()
   }, [open, loadList])
 
@@ -50,6 +53,7 @@ export function SessionsModal({ open, projectId, onClose, onUnauthorized }: Prop
     setBusy(true)
     try {
       await endpoints.saveSession(projectId, name.trim() || '会话')
+      setQuery('')
       setName('')
       message.success('会话已保存')
       await loadList()
@@ -112,7 +116,11 @@ export function SessionsModal({ open, projectId, onClose, onUnauthorized }: Prop
           保存
         </Button>
       </div>
-      <div className="sol-list">
+      <Input allowClear maxLength={128} disabled={!projectId} style={{ marginBottom: 10 }}
+        placeholder="搜索已保存的标题、对话和工具名" value={query} onChange={e => setQuery(e.target.value)} />
+      {open && projectId && query.trim() ? (
+        <SessionSearch key={projectId + ':' + query.trim()} pid={projectId} query={query.trim()} onError={handleErr} />
+      ) : <div className="sol-list">
         {!projectId && <div className="muted">请先打开项目</div>}
         {projectId && sessions.length === 0 && <div className="muted">暂无会话</div>}
         {sessions.map((s) => (
@@ -134,7 +142,7 @@ export function SessionsModal({ open, projectId, onClose, onUnauthorized }: Prop
             </div>
           </div>
         ))}
-      </div>
+      </div>}
     </Modal>
   )
 }

@@ -420,6 +420,18 @@ export interface SearchServiceStatus {
   pid: number | null
 }
 
+export interface SessionHit {
+  session_id: string
+  name: string
+  updated_at: string
+  number: number
+  role: 'title' | 'user' | 'assistant'
+  before: string
+  match: string
+  after: string
+  offset: number
+}
+
 export interface SessionSummary {
   id: string
   name: string
