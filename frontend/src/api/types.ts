@@ -420,6 +420,18 @@ export interface SearchServiceStatus {
   pid: number | null
 }
 
+export interface SessionPage {
+  text: string
+  next_offset: number | null
+  references: Array<{
+    id: string
+    version: number | null
+    status: 'verified' | 'historical' | 'mentioned' | 'invalid'
+    detail: string
+  }>
+  unchecked_count: number
+}
+
 export interface SessionHit {
   session_id: string
   name: string

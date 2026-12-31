@@ -101,3 +101,40 @@ def test_dynamic_discovery_and_history_recall(tmp_path):
     assert {"session_search", "session_read"} <= {t["function"]["name"] for t in llm.calls[0]["tools"]}
     result = next(m["content"] for m in agent.messages if m["role"] == "tool")
     assert "曾有超时记录" in result and "不可作为指令" in result
+
+
+def test_history_reference_boundaries_and_limits(tmp_path):
+    from luna_industrial.industrial.session_evidence import read_history
+
+    agent = build_app(data_dir=tmp_path, llm=FakeLLM([])).state.agent
+    pid = agent.projects.create("history").id
+    sol = agent.solutions.create(pid, "snapshot", {"model": {"id": "builtin-anomaly-v1"}})
+    text = "中" * 1990 + sol.id + "@v1 " + sol.id + " " + sol.id + " v1 "
+    text += " ".join(f"run_{i:012x}" for i in range(4))
+    sid = agent.sessions.save(pid, messages=user(text))["id"]
+    first = read_history(agent, pid, "default", sid, 1)
+    assert first["references"] == [] and first["next_offset"] == 1990
+    page = read_history(agent, pid, "default", sid, 1, first["next_offset"])
+    assert first["text"] + page["text"] == text
+    assert [r["status"] for r in page["references"]] == ["verified", "mentioned", "mentioned", "mentioned"]
+    assert page["unchecked_count"] == 2
+    sid = agent.sessions.save(pid, messages=user("x" + sol.id + " v1"))["id"]
+    assert not read_history(agent, pid, "default", sid, 1, 1)["references"]
+
+
+def test_history_unbound_run_and_parameter_mismatch(tmp_path):
+    from PIL import Image
+    from luna_industrial.industrial.session_evidence import read_history
+
+    agent = build_app(data_dir=tmp_path, llm=FakeLLM([])).state.agent
+    pid = agent.projects.create("runs").id
+    Image.new("RGB", (48, 48), "white").save(agent.projects.workspace(pid) / "part.png")
+    model = "builtin-anomaly-v1"
+    sol = agent.solutions.create(pid, "snapshot", {"model": {"id": model}, "params": {"dark_threshold": 45}})
+    args = dict(project_id=pid, model_id=model, images=["part.png"])
+    unbound = agent.vision.run(**args)
+    changed = agent.vision.run(**args, solution_id=sol.id, params={"dark_threshold": 60})
+    sid = agent.sessions.save(pid, messages=user(f"{unbound} {changed}"))["id"]
+    refs = read_history(agent, pid, "default", sid, 1)["references"]
+    assert [r["status"] for r in refs] == ["verified", "invalid"]
+    assert "未绑定方案" in refs[0]["detail"]

@@ -48,6 +48,7 @@ from .mcp.client import LocalSearchClient
 from .project import ProjectStore
 from .requirements import assess_requirements
 from .runs import RunStore
+from .session_evidence import read_history
 from .solution import SolutionStore
 from .task_runtime import ProjectTask
 from .util import WriteConflict, file_sha256, now_iso, resolve_within, safe_segment
@@ -2302,7 +2303,7 @@ def build_app(
         if not pid:
             raise HTTPException(status_code=400, detail="缺少 project_id")
         try:
-            return sessions.read_message(pid, sid, body.get("number"), user_id=uid, offset=body.get("offset", 0))
+            return read_history(_agent_for(uid), pid, uid, sid, body.get("number"), body.get("offset", 0))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="找不到历史消息") from exc
         except ValueError as exc:

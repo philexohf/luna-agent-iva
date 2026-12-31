@@ -28,6 +28,7 @@ import type {
   SearchServiceStatus,
   SessionSummary,
   SessionHit,
+  SessionPage,
   Solution,
   SolutionVersion,
 } from './types'
@@ -474,7 +475,7 @@ export const endpoints = {
   searchSessions: (pid: string, query: string) =>
     apiPost<{ hits: SessionHit[] }>('/api/sessions/search', { project_id: pid, query }),
   readSessionMessage: (pid: string, sid: string, number: number, offset: number) =>
-    apiPost<{ text: string; next_offset: number | null }>(`/api/sessions/${encodeURIComponent(sid)}/read`,
+    apiPost<SessionPage>(`/api/sessions/${encodeURIComponent(sid)}/read`,
       { project_id: pid, number, offset }),
   sessions: (pid: string) =>
     api<{ sessions: SessionSummary[] }>(`/api/sessions?project_id=${encodeURIComponent(pid)}`),

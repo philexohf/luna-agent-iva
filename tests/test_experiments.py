@@ -1233,3 +1233,41 @@ def test_trial_archive_required_by_adoption_and_recovery(setup):
     with pytest.raises(ValueError, match="归档样本"):
         verify_job_evidence(ag, job, project_id=sol.project_id, user_id="default")
     assert ag.solutions.get(sol.id).version == 1
+
+
+def test_history_rechecks_references_without_adopting_claims(setup):
+    ag, client, sol, ws = setup
+    pid = sol.project_id
+    ag.set_current_project(pid)
+    job = Experiments(ag.solutions, ag.vision, "default").submit(ag.jobs, sol.id, baseline_only=True)
+    job = ag.jobs.wait(job.id, timeout=15)
+    assert job.status == "succeeded", job.error
+    eid = job.result["experiment_id"]
+    rid = job.result["decision"]["run_id"]
+    text = f"误报 999 张。{sol.id} v1，运行{rid}，实验{eid}，重复引用 {rid}"
+    sid = ag.sessions.save(pid, messages=[{"role": "assistant", "content": text}])["id"]
+
+    def read():
+        result = client.post(f"/api/sessions/{sid}/read", json={"project_id": pid, "number": 1})
+        assert result.status_code == 200
+        return result.json()["references"]
+
+    refs = read()
+    assert [r["status"] for r in refs] == ["verified"] * 3
+    assert "共 2 张" in refs[1]["detail"] and "999" not in str(refs)
+    assert json.loads(ag._execute_tool("session_read", {"session_id": sid, "number": 1}))["references"] == refs
+    original = (ws / "ng.png").read_bytes()
+    (ws / "ng.png").write_bytes(b"changed")
+    assert [r["status"] for r in read()] == ["verified", "invalid", "invalid"]
+    (ws / "ng.png").write_bytes(original)
+    assert read() == refs
+    ag.solutions.apply(sol.id, {"params": {"dark_threshold": 55}})
+    assert [r["status"] for r in read()] == ["historical", "historical", "invalid"]
+    rolled = ag.solutions.rollback(sol.id, 1)
+    assert rolled.version == 3
+    assert [r["status"] for r in read()] == ["historical", "historical", "invalid"]
+    other = ag.projects.create("other").id
+    other_sid = ag.sessions.save(other, messages=[{"role": "user", "content": text}])["id"]
+    page = client.post(f"/api/sessions/{other_sid}/read", json={"project_id": other, "number": 1}).json()
+    assert [r["status"] for r in page["references"]] == ["mentioned"] * 3
+    assert "共 2 张" not in str(page)

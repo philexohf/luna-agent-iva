@@ -9,6 +9,11 @@ from pathlib import Path
 from .util import read_json
 
 
+_REFERENCE = re.compile(
+    r"(?<![a-zA-Z0-9_])(?P<id>run_[0-9a-f]{12}|exp_[0-9a-f]{64}|sol_[0-9a-f]{12})"
+    r"(?![a-zA-Z0-9_])(?:[ \t]{0,4}@?[ \t]{0,4}(?:[vV]|版本)[ \t]{0,4}(?P<version>[1-9][0-9]{0,8})(?![a-zA-Z0-9_]))?"
+)
+
 _CREDENTIAL = re.compile(
     r"""(?i)(?:\b(?:sk|tvly|ghp|github_pat)[_-][a-z0-9_-]{8,}|\bbearer\s+\S+"""
     r"""|(?:api[_ -]?key|password|token|secret|密钥|密码)["']?\s*[:=：]\s*[^\r\n]+"""
@@ -138,5 +143,16 @@ class SessionIndex:
         if offset > len(body):
             raise ValueError("偏移量超出消息长度")
         end = offset + 2000
-        return dict(session_id=sid, number=number, role=role, text=body[offset:end],
+        # Check identifier boundaries in the full message, never a truncated ID.
+        refs = {}
+        for match in _REFERENCE.finditer(body, offset, min(len(body), end + 128)):
+            if match.start() >= end:
+                break
+            if match.end() > end:
+                end = match.start()
+                break
+            ref = match["id"]
+            version = int(match["version"]) if ref.startswith("sol_") and match["version"] else None
+            refs[ref, version] = None
+        return dict(session_id=sid, number=number, role=role, text=body[offset:end], mentions=list(refs),
                     next_offset=end if end < len(body) else None)

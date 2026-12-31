@@ -23,7 +23,10 @@ it('ignores late responses and previews a literal match without loading the conv
   const late = new Promise<{ hits: typeof hit[] }>(resolve => { finish = resolve })
   const search = vi.spyOn(endpoints, 'searchSessions').mockReturnValueOnce(late)
     .mockResolvedValueOnce({ hits: [hit] })
-  const read = vi.spyOn(endpoints, 'readSessionMessage').mockResolvedValue({ text: '原始内容', next_offset: null })
+  const read = vi.spyOn(endpoints, 'readSessionMessage').mockResolvedValue({
+    text: '原始内容', next_offset: null, unchecked_count: 1,
+    references: [{ id: 'sol_0123456789ab', version: 1, status: 'historical', detail: '当前为 v2' }],
+  })
   const load = vi.spyOn(endpoints, 'loadSession')
   const onError = vi.fn()
   try {
@@ -38,6 +41,9 @@ it('ignores late responses and previews a literal match without loading the conv
     await act(async () => el.querySelector('button')!.click())
     expect(read).toHaveBeenCalledWith('new', 'ses_1', 4, 32)
     expect(el.textContent).toContain('原始内容')
+    expect(el.textContent).toContain('历史版本')
+    expect(el.textContent).toContain('当前为 v2')
+    expect(el.textContent).toContain('另有 1 条引用未核验')
     expect(load).not.toHaveBeenCalled()
   } finally {
     await act(async () => root.unmount())
