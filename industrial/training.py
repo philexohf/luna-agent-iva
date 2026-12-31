@@ -201,13 +201,22 @@ class TrainingService:
         registry = VisionModelRegistry(self.root)
         return [registry.get(key) for key in registry.ids() if key.startswith("trained_")]
 
-    def register(self, key):
+    def verify_training(self, key):
+        """Resolve the complete immutable evidence shared by registration and recovery."""
         record = self._get("training", key)
         dataset = self._get("dataset", record["dataset_id"])
-        digest = record["checkpoint_sha256"]
+        digest = record.get("checkpoint_sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("训练权重摘要非法")
         path = self.root / "weights" / (digest + ".pt")
         if not path.is_file() or file_sha256(path) != digest:
             raise ValueError("训练权重不可用")
+        self.store.verify_sources(dataset["samples"])
+        return record, dataset, path
+
+    def register(self, key):
+        record, dataset, path = self.verify_training(key)
+        digest = record["checkpoint_sha256"]
         model = VisionModel(id="trained_" + key[9:], name=dataset["name"], framework=BACKENDS[record.get("backend", "probe")].framework,
                             path=str(path), sha256=digest,
                             input_spec={"training_id": key, "dataset_id": dataset["id"]})

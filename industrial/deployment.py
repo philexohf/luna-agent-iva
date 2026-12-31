@@ -610,13 +610,13 @@ class DeploymentService:
             try:
                 cfg = read_json(out_dir / "config" / "config.json")
                 ver = self.solutions.get_version(record["solution_id"], record["solution_version"], user_id=user_id)
-                run = self.runs.get(source_id, user_id=user_id)
+                run = verified_run(self.runs, self.registry, record["project_id"], ver, user_id, run_id=source_id)
                 model = record["model"]
                 def signatures(rows):
                     return sorted((row["file"], row["sha256"], row["verdict"]) for row in rows)
 
                 source_ok = (
-                    cfg["model"] == model == manifest["model"]
+                    run is not None and cfg["model"] == model == manifest["model"]
                     and cfg["params"] == normalize_params(ver.spec.get("params"), model["framework"])
                     and model["id"] == ver.spec["model"]["id"]
                     and cfg["spec_hash"] == ver.spec_hash == manifest["spec_hash"]
@@ -631,8 +631,7 @@ class DeploymentService:
 
         if source_ok:
             saved = record.get("quality_gate")
-            live = verified_run(self.runs, self.registry, record["project_id"], ver, user_id, run_id=source_id)
-            gate = quality_gate(self, record["project_id"], ver, live, user_id, acceptance=saved)
+            gate = quality_gate(self, record["project_id"], ver, run, user_id, acceptance=saved)
             unchanged = saved == manifest.get("quality_gate") and (
                 saved == gate or (saved is None and gate["status"] == "warn")
             )

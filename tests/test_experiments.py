@@ -1213,3 +1213,21 @@ def test_adoption_holds_regression_lock_through_version_commit(setup, monkeypatc
     assert service.adopt(sol.id, job.result["experiment_id"]).version == 2
     with exclusive_run(path) as acquired:
         assert acquired
+
+
+def test_trial_archive_required_by_adoption_and_recovery(setup):
+    from luna_industrial.industrial.job_evidence import verify_job_evidence
+    from luna_industrial.industrial.samples import SampleStore
+
+    ag, _, sol, _ = setup
+    service = Experiments(ag.solutions, ag.vision, "default")
+    job = ag.jobs.wait(service.submit(ag.jobs, sol.id).id, timeout=15)
+    assert job.status == "succeeded", job.error
+    run = ag.runs.get(job.result["decision"]["run_id"])
+    archive = SampleStore(ag.projects, sol.project_id, "default").source(run.input_manifest[0])
+    archive.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="归档样本"):
+        service.adopt(sol.id, job.result["experiment_id"])
+    with pytest.raises(ValueError, match="归档样本"):
+        verify_job_evidence(ag, job, project_id=sol.project_id, user_id="default")
+    assert ag.solutions.get(sol.id).version == 1

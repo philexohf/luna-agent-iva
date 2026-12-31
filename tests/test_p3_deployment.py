@@ -328,3 +328,42 @@ def test_gate_rejects_damaged_snapshot(tmp_path):
         assert result["status"] == "acceptance_failed"
         assert any(c["name"] == "quality_gate" and c["status"] == "fail" for c in result["acceptance"]["checks"])
         path.unlink(missing_ok=True)
+
+
+def test_corrupt_archive_blocks_acceptance_even_without_regression(tmp_path):
+    from luna_industrial.industrial.samples import SampleStore
+
+    ag, p, sol, rid, ws = _setup(tmp_path)
+    package = ag.deployment.package(p.id, solution_id=sol.id)
+    run = ag.runs.get(rid)
+    source = run.input_manifest[0]
+    archive = SampleStore(ag.projects, p.id, "default").source(source)
+    original = archive.read_bytes()
+    archive.write_bytes(b"damaged")
+    assert (ws / source["file"]).read_bytes() == original
+    assert not json.loads(ag.tool_map["solution_preview"].handler({"solution_id": sol.id}))["verified"]
+    accepted = ag.deployment.accept(package["deployment_id"], expected_display="OK")
+    assert accepted["acceptance"]["status"] == "failed"
+    assert ag.runs.get(rid).status == "succeeded"
+    archive.write_bytes(original)
+    assert ag.deployment.accept(package["deployment_id"], expected_display="OK")["status"] == "accepted"
+
+
+@pytest.mark.parametrize("change", ["version_body", "sample_id"])
+def test_background_and_preview_reject_inconsistent_evidence(tmp_path, change):
+    ag, p, sol, rid, _ = _setup(tmp_path)
+    binding = ag.vision.resolve_binding(project_id=p.id, solution_id=sol.id,
+                                        model_id="builtin-anomaly-v1", images=["ok.png", "ng.png"])
+    ag.vision.verify_background_run(rid, project_id=p.id, expected=binding)
+    if change == "version_body":
+        version_path = ag.solutions.solution_dir(sol.id) / "versions" / "v1.json"
+        raw = json.loads(version_path.read_text(encoding="utf-8"))
+        raw["spec"]["params"]["score_threshold"] = 0.8
+        version_path.write_text(json.dumps(raw), encoding="utf-8")
+    else:
+        run = ag.runs.get(rid)
+        run.results[0]["sample_id"] = run.results[1]["sample_id"]
+        ag.runs._save(run)
+    with pytest.raises(ValueError):
+        ag.vision.verify_background_run(rid, project_id=p.id, expected=binding)
+    assert not json.loads(ag.tool_map["solution_preview"].handler({"solution_id": sol.id}))["verified"]

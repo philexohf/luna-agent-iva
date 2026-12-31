@@ -13,9 +13,10 @@ from .quality import quality_gate
 from .requirements import assess_requirements
 from .strategy import review_steps
 from .runs import inspection_scope
-from .samples import publish_once
+from .samples import SampleStore, publish_once
 from .util import canonical_json, file_sha256, read_json, safe_segment, stable_hash
-from .vision.runner import MAX_IMAGES_PER_RUN, ULTRALYTICS_FRAMEWORKS, normalize_params, project_model, verified_run
+from .vision.runner import (MAX_IMAGES_PER_RUN, ULTRALYTICS_FRAMEWORKS, normalize_params,
+                            project_model, valid_run_inputs, verified_run)
 
 
 def candidates(base, framework, patches=None):
@@ -243,7 +244,8 @@ class Experiments:
 
     def _score(self, context, rid, labels, bindings, params):
         run = self.vision.get_run(rid, user_id=self.uid)
-        if (run.project_id != context["project_id"] or run.model_id != context["model_id"]
+        if (not valid_run_inputs(run) or run.owner != self.uid or run.id != rid
+                or run.project_id != context["project_id"] or run.model_id != context["model_id"]
                 or run.model_hash != context["model_hash"] or run.params != params
                 or sorted(labels) != [item["file"] for item in run.input_manifest]):
             raise ValueError("实验模型、参数或输入已变化")
@@ -251,6 +253,22 @@ class Experiments:
         if snapshot["metrics"]["matched"] != len(labels):
             raise ValueError("回归样本未完全匹配，实验无效")
         return run, snapshot
+
+    def verify_trial(self, context, row, labels, bindings, checked_inputs):
+        """Recompute a stored trial for both job recovery and candidate adoption."""
+        run, snapshot = self._score(context, row["run_id"], labels, bindings, row["params"])
+        if row["index"] == 0 and (run.solution_id != context["solution_id"]
+                                  or run.solution_version != context["version"]
+                                  or run.spec_hash != context["spec_hash"]):
+            raise ValueError("实验基线与方案版本不一致")
+        if snapshot["id"] != row["evaluation_id"]:
+            raise ValueError("实验运行结果已变化")
+        verify_snapshot(self.projects, run, self.uid, snapshot)
+        # _inputs has checked the working copies. Hash identical archives once per verification.
+        if run.input_hash not in checked_inputs:
+            SampleStore(self.projects, run.project_id, self.uid).verify_sources(run.input_manifest)
+            checked_inputs.add(run.input_hash)
+        return snapshot
 
     def _execute(self, job, context, labels, bindings, params, experience_id=None, *, search=None):
         sid = context["solution_id"]
@@ -384,11 +402,9 @@ class Experiments:
                 or len(set(labels.values())) < 2):
             raise ValueError("推荐候选与实验依据不一致，请重新实验")
         errors = []
+        checked_inputs = set()
         for row in (trials[0], best):
-            run, snapshot = self._score(context, row["run_id"], labels, bindings, row["params"])
-            if snapshot["id"] != row["evaluation_id"]:
-                raise ValueError("实验运行结果已变化")
-            verify_snapshot(self.vision.projects, run, self.uid, snapshot)
+            snapshot = self.verify_trial(context, row, labels, bindings, checked_inputs)
             errors.append({m["file"] for m in snapshot["metrics"]["mismatches"]})
         if not errors[1] < errors[0]:
             raise ValueError("候选未减少误判或引入新误判，拒绝采用")

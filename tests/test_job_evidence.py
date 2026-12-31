@@ -40,6 +40,11 @@ def test_experiment_and_joint_review_evidence_verification(tmp_path):
     assert summary["verified"] is True and summary["kind"] == "experiment"
     assert summary["experiment_id"] == done.result["experiment_id"]
 
+    original_decision = done.result["decision"]
+    done.result["decision"] = {**original_decision, "fn": original_decision["fn"] + 1}
+    with pytest.raises(ValueError, match="实验决策"):
+        verify_job_evidence(agent, done, project_id=project.id, user_id="default")
+    done.result["decision"] = original_decision
     report = service.get(solution.id, done.result["experiment_id"])
     row = report["rows"][0]
     snapshot = ws.parent / "evaluations" / row["run_id"] / (row["evaluation_id"] + ".json")
@@ -63,6 +68,24 @@ def test_experiment_and_joint_review_evidence_verification(tmp_path):
     summary = verify_job_evidence(agent, review_done, project_id=project.id, user_id="default")
     assert summary["verified"] is True and summary["kind"] == "joint_review"
     assert summary["evidence_id"] == review["evidence_id"]
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    assert joint_review.latest(agent.jobs, "default", solution.id, review)["id"] == review_done.id
+    for change in ("run", "roles", "decision", "time"):
+        bad = deepcopy(review_done)
+        if change == "run":
+            bad.result["run_id"] = report["rows"][0]["run_id"] + "_other"
+        elif change == "roles":
+            bad.result["roles"][1] = bad.result["roles"][0]
+        elif change == "time":
+            bad.result.pop("finished_ns")
+        else:
+            bad.result["decision"] = "changed"
+        jobs = SimpleNamespace(list=lambda **kwargs: [bad])
+        assert joint_review.latest(jobs, "default", solution.id, review) is None
+        with pytest.raises(ValueError):
+            verify_job_evidence(agent, bad, project_id=project.id, user_id="default")
     agent.projects.update_spec(project.id, {"lighting": "changed"})
     with pytest.raises(ValueError):
         verify_job_evidence(agent, review_done, project_id=project.id, user_id="default")
@@ -86,6 +109,17 @@ def test_training_evidence_verification(tmp_path, monkeypatch):
     summary = verify_job_evidence(agent, done, project_id=project.id, user_id="default")
     assert summary["verified"] is True and summary["kind"] == "training"
     assert summary["training_id"] == done.result["id"]
+    sample = service._get("dataset", dataset["id"])["samples"][0]
+    (ws / sample["file"]).unlink()
+    assert verify_job_evidence(agent, done, project_id=project.id, user_id="default")["verified"]
+    archive = service.store.source(sample)
+    original = archive.read_bytes()
+    archive.write_bytes(b"damaged")
+    with pytest.raises(ValueError, match="归档样本"):
+        verify_job_evidence(agent, done, project_id=project.id, user_id="default")
+    with pytest.raises(ValueError, match="归档样本"):
+        service.register(done.result["id"])
+    archive.write_bytes(original)
     weights = service.root / "weights" / f"{done.result['checkpoint_sha256']}.pt"
     weights.write_bytes(b"changed")
     with pytest.raises(ValueError):

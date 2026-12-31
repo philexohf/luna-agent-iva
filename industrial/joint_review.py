@@ -383,12 +383,42 @@ def submit(service, jobs, sid, evidence_id, use_model=False, delegate=None, *, c
                                      cross_review=cross_review, route_id=route_id))
 
 
+def verify_result(result, review):
+    """Use the same current evidence, role identities and plan for display and resume."""
+    if (not isinstance(result, dict) or not review.get("evidence_id")
+            or type(result.get("version")) is not int
+            or any(result.get(k) != review.get(k) for k in ("evidence_id", "run_id", "version"))):
+        raise ValueError("联审证据已变化或运行记录不匹配")
+    finished = result.get("finished_ns")
+    if not isinstance(finished, str) or not finished.isdecimal() or len(finished) > 20:
+        raise ValueError("联审完成时间不可核验")
+    roles = result.get("roles")
+    if (not isinstance(roles, list) or any(not isinstance(role, dict) for role in roles)
+            or [role.get("name") for role in roles] != [name for name, _ in _ROLES]):
+        raise ValueError("联审角色结果不完整")
+    plan = result.get("plan")
+    if (not isinstance(plan, dict) or not isinstance(plan.get("checks"), list)
+            or not isinstance(plan.get("steps"), list) or not plan["steps"]
+            or not isinstance(result.get("decision"), str) or result["decision"] != plan["steps"][0]):
+        raise ValueError("联审计划与决策不匹配")
+
+
 def latest(jobs, uid, sid, review):
     if not review.get("evidence_id"):
         return None
     rows = jobs.list(owner=uid, kind="joint_review",
                      metadata=dict(solution_id=sid, evidence_id=review["evidence_id"]))
     active = next((row for row in rows if row.status in ("queued", "running")), None)
-    selected = active or max((row for row in rows if row.status == "succeeded"),
-                             key=lambda row: row.result["finished_ns"], default=None)
+    if active:
+        return active.to_dict()
+    valid = []
+    for row in rows:
+        if row.status != "succeeded":
+            continue
+        try:
+            verify_result(row.result, review)
+        except ValueError:
+            continue
+        valid.append(row)
+    selected = max(valid, key=lambda row: int(row.result["finished_ns"]), default=None)
     return selected.to_dict() if selected else None

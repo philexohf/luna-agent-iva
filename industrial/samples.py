@@ -106,6 +106,20 @@ class SampleStore:
             raise ValueError("运行记录与归档样本不一致")
         return self.path(rec)
 
+    def verify_sources(self, manifest: list[dict], *, workspace: bool = False) -> None:
+        """Training uses archived inputs. Live detection also requires the working copy."""
+        for item in manifest:
+            try:
+                source = self.source(item)
+                if file_sha256(source) != item["sha256"]:
+                    raise ValueError("归档样本内容已变化")
+                if workspace and item.get("sample_id"):
+                    current = resolve_within(self.workspace, item["file"])
+                    if file_sha256(current) != item["sha256"]:
+                        raise ValueError(f"输入样本已变化: {item['file']}")
+            except (KeyError, OSError, TypeError, AttributeError) as exc:
+                raise ValueError("原始样本不可核验") from exc
+
     def read(self, item: dict) -> bytes:
         data = self.source(item).read_bytes()
         if hashlib.sha256(data).hexdigest() != item["sha256"]:

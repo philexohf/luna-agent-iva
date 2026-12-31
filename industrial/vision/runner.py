@@ -237,20 +237,30 @@ def _detect_builtin(image_path: Path, params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def valid_run_inputs(run: RunRecord) -> bool:
+    """Bind every verdict to the ordered manifest, including archived sample identity."""
+    return bool(
+        run.status == "succeeded" and run.input_manifest
+        and run.input_hash == stable_hash(run.input_manifest)
+        and len(run.results) == len(run.input_manifest)
+        and all(isinstance(src, dict) and isinstance(result, dict)
+                and isinstance(src.get("file"), str) and src["file"]
+                and isinstance(src.get("sha256"), str) and src["sha256"]
+                and all(src.get(key) == result.get(key) for key in ("file", "sha256", "sample_id"))
+                and result.get("verdict") in ("OK", "NG")
+                for src, result in zip(run.input_manifest, run.results))
+    )
+
+
 def matches_evidence(run: RunRecord, project_id: str, version: SolutionVersion, model_id: str,
                      model_hash: str, params: dict[str, Any]) -> bool:
     """Only a complete run of the exact release configuration counts as evidence."""
     return bool(
-        run.status == "succeeded" and run.project_id == project_id
+        run.project_id == project_id
         and run.solution_id == version.solution_id and run.solution_version == version.version
         and run.spec_hash == version.spec_hash == stable_hash(version.spec)
         and run.model_id == model_id and model_hash and run.model_hash == model_hash
-        and run.params == params and run.input_manifest
-        and run.input_hash == stable_hash(run.input_manifest)
-        and len(run.results) == len(run.input_manifest)
-        and all(src.get("file") and src.get("sha256") and src["file"] == result.get("file")
-                and src["sha256"] == result.get("sha256") and result.get("verdict") in ("OK", "NG")
-                for src, result in zip(run.input_manifest, run.results))
+        and run.params == params and valid_run_inputs(run)
     )
 
 
@@ -276,21 +286,20 @@ def verified_run(runs: RunStore, registry: VisionModelRegistry, project_id: str,
         digest = model.model_hash()
     except (KeyError, ValueError, TypeError, OSError):
         return None
-    workspace = runs.projects.workspace(project_id, owner=user_id)
+    samples = SampleStore(runs.projects, project_id, user_id)
     selected = sorted(images) if images is not None else None
     for run in runs.iter_recent(project_id, user_id=user_id):
         if run_id is not None and run.id != run_id:
             continue
-        if not matches_evidence(run, project_id, version, model.id, digest, params):
+        if run.owner != user_id or not matches_evidence(run, project_id, version, model.id, digest, params):
             continue
         if required_files and not required_files.issubset(item["file"] for item in run.input_manifest):
             continue
         if selected is not None and selected != [item["file"] for item in run.input_manifest]:
             continue
         try:
-            if all(file_sha256(resolve_within(workspace, item["file"])) == item["sha256"]
-                   for item in run.input_manifest):
-                return run
+            samples.verify_sources(run.input_manifest, workspace=True)
+            return run
         except (ValueError, OSError):
             continue
     return None
@@ -537,7 +546,7 @@ class VisionRunner:
             record = self.runs.get(run_id, user_id=user_id)
         except KeyError as exc:
             raise VisionError("执行记录不存在") from exc
-        if record.project_id != project_id or record.owner != str(user_id):
+        if record.id != run_id or record.project_id != project_id or record.owner != str(user_id):
             raise VisionError("执行记录归属不匹配")
         if record.status != "succeeded":
             raise VisionError(f"执行记录未成功: {record.status}")
@@ -548,31 +557,18 @@ class VisionRunner:
                 raise VisionError(f"执行记录与提交绑定不一致: {attr}")
         if expected_binding and "input_manifest" in expected and record.input_manifest != expected.get("input_manifest"):
             raise VisionError("执行记录与提交样本不一致")
-        if not record.input_manifest or record.input_hash != stable_hash(record.input_manifest):
-            raise VisionError("执行输入清单校验失败")
-        if len(record.results) != len(record.input_manifest):
-            raise VisionError("执行结果与输入数量不一致")
-        for src, result in zip(record.input_manifest, record.results):
-            if (not isinstance(src, dict) or not isinstance(result, dict)
-                    or src.get("file") != result.get("file") or src.get("sha256") != result.get("sha256")
-                    or result.get("verdict") not in ("OK", "NG")):
-                raise VisionError("执行结果与输入样本不一致")
+        if not valid_run_inputs(record):
+            raise VisionError("执行结果与输入清单不一致")
         try:
             model = project_model(self.registry, self.projects, project_id, user_id, record.model_id)
             if not model.available() or model.model_hash() != record.model_hash:
                 raise VisionError("执行记录模型与当前模型不一致")
         except (KeyError, ValueError, TypeError, OSError) as exc:
             raise VisionError("执行记录模型不可核验") from exc
-        workspace = self.projects.workspace(project_id, owner=user_id)
         try:
-            for src in record.input_manifest:
-                path = resolve_within(workspace, src["file"])
-                if file_sha256(path) != src["sha256"]:
-                    raise VisionError(f"输入样本已变化: {src['file']}")
-            for index in range(len(record.results)):
-                self.sample_bytes(record, index, user_id)
-        except (ValueError, OSError, KeyError) as exc:
-            raise VisionError(str(exc) or "输入样本不可核验") from exc
+            SampleStore(self.projects, project_id, user_id).verify_sources(record.input_manifest, workspace=True)
+        except ValueError as exc:
+            raise VisionError(str(exc)) from exc
         if record.solution_id is not None:
             from ..solution import SolutionStore
 
@@ -582,7 +578,8 @@ class VisionRunner:
                 if solution.project_id != project_id:
                     raise VisionError("执行记录方案归属不匹配")
                 ver = solutions.get_version(record.solution_id, int(record.solution_version or 0), user_id=user_id)
-                if ver.spec_hash != record.spec_hash:
+                if (ver.solution_id != record.solution_id or ver.version != record.solution_version
+                        or ver.spec_hash != record.spec_hash or stable_hash(ver.spec) != ver.spec_hash):
                     raise VisionError("执行记录方案版本不一致")
             except (KeyError, ValueError, TypeError) as exc:
                 raise VisionError("执行记录方案不可核验") from exc
