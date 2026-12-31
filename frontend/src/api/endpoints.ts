@@ -277,8 +277,8 @@ export const endpoints = {
       changed: boolean | null
       verdict_fixed: boolean
     }>(`/api/feedback/${fid}/compare`, payload),
-  updateFeedbackStatus: (fid: string, status: string) =>
-    apiPost<{ feedback: FeedbackRecord }>(`/api/feedback/${fid}/status`, { status }),
+  updateFeedbackStatus: (fid: string, status: string, expected_revision: number) =>
+    apiPost<{ feedback: FeedbackRecord }>(`/api/feedback/${fid}/status`, { status, expected_revision }),
   regression: (pid: string) =>
     api<{ project_id: string; entries: RegressionEntry[] }>(`/api/projects/${pid}/regression`),
   addRegression: (pid: string, payload: Record<string, unknown>) =>
@@ -347,15 +347,15 @@ export const endpoints = {
     api<{ project_id: string; proposals: Array<{ solution_id: string; name: string; version: number; status: string; title: string; cost: string; risk: string; validation: string; recommended: boolean; summary: string }> }>(
       `/api/projects/${pid}/solutions-compare`,
     ),
-  applySolution: (sid: string, patch: Record<string, unknown>, reason: string) =>
-    apiPatch<{ version: SolutionVersion }>(`/api/solutions/${sid}`, { patch, reason }),
+  applySolution: (sid: string, patch: Record<string, unknown>, reason: string, expected_version: number) =>
+    apiPatch<{ version: SolutionVersion }>(`/api/solutions/${sid}`, { patch, reason, expected_version }),
   solutionVersions: (sid: string) => api<{ versions: SolutionVersion[] }>(`/api/solutions/${sid}/versions`),
   solutionDiff: (sid: string, v1: number, v2: number) =>
     api<{ solution_id: string; v1: number; v2: number; changes: Array<{ path: string; old: unknown; new: unknown; kind: string }> }>(
       `/api/solutions/${sid}/diff?v1=${v1}&v2=${v2}`,
     ),
-  rollbackSolution: (sid: string, version: number, reason = '手动回滚') =>
-    apiPost<{ version: SolutionVersion }>(`/api/solutions/${sid}/rollback`, { version, reason }),
+  rollbackSolution: (sid: string, version: number, expected_version: number, reason = '手动回滚') =>
+    apiPost<{ version: SolutionVersion }>(`/api/solutions/${sid}/rollback`, { version, reason, expected_version }),
   previewSolution: (sid: string) => api<PreviewResponse>(`/api/solutions/${sid}/preview`),
   exportSolution: (sid: string, options: Record<string, unknown> = {}) =>
     apiPost<{ ok: boolean; solution_id: string; version: number; package_dir: string; artifacts: Artifact[]; verified_by_run: string | null }>(

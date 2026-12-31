@@ -484,12 +484,13 @@ def make_tools(
             return _fail("缺少 solution_id")
         if not isinstance(patch, dict):
             return _fail("patch 应为对象")
+        before_approval = solutions.get(sid, user_id=user_id).version
         denied = ctx.approve("solution_apply", args)
         if denied:
             return denied
         expected = inspection_guard("solution_apply", args) if inspection_guard else None
         record = solutions.apply(sid, patch, reason=str(args.get("reason") or ""), user_id=user_id,
-                                 expected_version=expected)
+                                 expected_version=before_approval if expected is None else expected)
         return _json({"ok": True, "version": record.to_dict()})
 
     def solution_diff(args: dict[str, Any]) -> str:
@@ -511,10 +512,12 @@ def make_tools(
             version = int(args["version"])
         except (KeyError, TypeError, ValueError):
             return _fail("version 应为整数")
+        before_approval = solutions.get(sid, user_id=user_id).version
         denied = ctx.approve("solution_rollback", args)
         if denied:
             return denied
-        record = solutions.rollback(sid, version, user_id=user_id, reason=str(args.get("reason") or ""))
+        record = solutions.rollback(sid, version, user_id=user_id, reason=str(args.get("reason") or ""),
+                                    expected_version=before_approval)
         return _json({"ok": True, "version": record.to_dict()})
 
     def solution_preview(args: dict[str, Any]) -> str:
@@ -693,7 +696,7 @@ def make_tools(
         manifest["truth_metrics"] = truth_metrics
         atomic_write_json(package_dir / "manifest.json", manifest)
         if version_num == solution.version:
-            solutions.set_status(sid, "exported", user_id=user_id)
+            solutions.set_status(sid, "exported", user_id=user_id, expected_version=version_num)
         ctx.trace("solution.export", f"{sid} v{version_num}", {"package": str(package_dir)})
         return _json({
             "ok": True,

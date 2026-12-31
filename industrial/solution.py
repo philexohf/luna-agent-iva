@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 import uuid
 from functools import wraps
 from dataclasses import asdict, dataclass, field
@@ -12,6 +11,8 @@ from typing import Any
 from .project import ProjectStore
 from .util import (
     atomic_write_json,
+    check_revision,
+    write_lock,
     deep_diff,
     deep_merge,
     file_sha256,
@@ -107,14 +108,12 @@ class Artifact:
         )
 
 
-_version_lock = threading.RLock()
-
-
 def _serialized_edit(fn):
     @wraps(fn)
-    def wrapped(*args, **kwargs):
-        with _version_lock:
-            return fn(*args, **kwargs)
+    def wrapped(self, sid, *args, **kwargs):
+        sdir, _ = self._find_dir(sid, kwargs.get("user_id", "default"))
+        with write_lock(sdir / "solution.json"):
+            return fn(self, sid, *args, **kwargs)
     return wrapped
 
 
@@ -182,21 +181,22 @@ class SolutionStore:
             raise ValueError("参数错误: 方案名称不能为空")
         solution_id = safe_segment(sid, "solution_id") if sid else f"sol_{uuid.uuid4().hex[:12]}"
         sdir = self._solution_dir(project_id, solution_id)
-        if (sdir / "solution.json").exists():
-            raise ValueError(f"参数错误: 方案已存在: {solution_id}")
         sdir.mkdir(parents=True, exist_ok=True)
-        (sdir / "versions").mkdir(parents=True, exist_ok=True)
-        solution = Solution(
-            id=solution_id,
-            project_id=project_id,
-            name=clean,
-            owner=user_id,
-            version=0,
-            status="draft",
-        )
-        self._write_version(sdir, solution_id, dict(spec or {}), user_id=user_id, reason="创建草稿")
-        solution.version = 1
-        self._save(sdir, solution)
+        with write_lock(sdir / "solution.json"):
+            if (sdir / "solution.json").exists():
+                raise ValueError(f"参数错误: 方案已存在: {solution_id}")
+            (sdir / "versions").mkdir(parents=True, exist_ok=True)
+            solution = Solution(
+                id=solution_id,
+                project_id=project_id,
+                name=clean,
+                owner=user_id,
+                version=0,
+                status="draft",
+            )
+            first = self._write_version(sdir, solution_id, dict(spec or {}), user_id=user_id, reason="创建草稿")
+            solution.version = first.version
+            self._save(sdir, solution)
         self.projects.trace(project_id, "solution.create", solution_id, owner=user_id)
         return solution
 
@@ -255,8 +255,7 @@ class SolutionStore:
         if not isinstance(patch, dict):
             raise ValueError("参数错误: patch 应为对象")
         sdir, solution = self._load(sid, user_id)
-        if expected_version is not None and solution.version != expected_version:
-            raise ValueError("方案版本已变更，请重新实验")
+        check_revision(expected_version, solution.version, "方案版本")
         current = self.get_version(sid, solution.version, user_id=user_id)
         spec = deep_merge(current.spec, patch)
         record = self._write_version(sdir, sid, spec, user_id=user_id, reason=reason or "apply patch")
@@ -274,8 +273,10 @@ class SolutionStore:
         return deep_diff(old.spec, new.spec)
 
     @_serialized_edit
-    def rollback(self, sid: str, version: int, *, user_id: str = "default", reason: str = "") -> SolutionVersion:
+    def rollback(self, sid: str, version: int, *, user_id: str = "default", reason: str = "",
+                 expected_version: int | None = None) -> SolutionVersion:
         sdir, solution = self._load(sid, user_id)
+        check_revision(expected_version, solution.version, "方案版本")
         target = self.get_version(sid, version, user_id=user_id)
         record = self._write_version(
             sdir, sid, target.spec, user_id=user_id, reason=reason or f"回滚到 v{version}"
@@ -289,10 +290,12 @@ class SolutionStore:
         return record
 
     @_serialized_edit
-    def set_status(self, sid: str, status: str, *, user_id: str = "default") -> Solution:
+    def set_status(self, sid: str, status: str, *, user_id: str = "default",
+                   expected_version: int | None = None) -> Solution:
         if status not in ALLOWED_STATUS:
             raise ValueError(f"参数错误: status 必须是 {ALLOWED_STATUS} 之一")
         sdir, solution = self._load(sid, user_id)
+        check_revision(expected_version, solution.version, "方案版本")
         if solution.status == "archived" and status != "draft":
             raise ValueError("参数错误: 已归档方案只能恢复到 draft")
         if status == "exported" and solution.version <= 0:

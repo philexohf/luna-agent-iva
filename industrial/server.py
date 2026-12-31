@@ -50,7 +50,7 @@ from .requirements import assess_requirements
 from .runs import RunStore
 from .solution import SolutionStore
 from .task_runtime import ProjectTask
-from .util import file_sha256, now_iso, resolve_within, safe_segment
+from .util import WriteConflict, file_sha256, now_iso, resolve_within, safe_segment
 from .vision.models import VisionModel
 from .vision.batch import batch_report
 from .evaluation import history as evaluation_history
@@ -953,7 +953,12 @@ def build_app(
         if not isinstance(patch, dict):
             raise HTTPException(status_code=400, detail="patch 应为对象")
         try:
-            ver = solutions.apply(sid, patch, reason=str(body.get("reason") or ""), user_id=uid)
+            ver = solutions.apply(sid, patch, reason=str(body.get("reason") or ""), user_id=uid,
+                                  expected_version=body.get("expected_version"))
+        except WriteConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="方案不存在") from exc
         return {"version": ver.to_dict()}
@@ -980,7 +985,10 @@ def build_app(
         uid = _uid(request)
         try:
             version = int(body.get("version"))
-            ver = solutions.rollback(sid, version, user_id=uid, reason=str(body.get("reason") or ""))
+            ver = solutions.rollback(sid, version, user_id=uid, reason=str(body.get("reason") or ""),
+                                     expected_version=body.get("expected_version"))
+        except WriteConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (KeyError, TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail="version 非法或不存在") from exc
         return {"version": ver.to_dict()}
@@ -1566,7 +1574,11 @@ def build_app(
         uid = _uid(request)
         ag = _agent_for(uid)
         try:
-            return {"feedback": ag.feedback.update_status(fid, str(body.get("status") or ""), user_id=uid)}
+            feedback = ag.feedback.update_status(fid, str(body.get("status") or ""), user_id=uid,
+                                                 expected_revision=body.get("expected_revision"))
+            return {"feedback": feedback}
+        except WriteConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="反馈工单不存在") from exc
         except ValueError as exc:
@@ -1597,6 +1609,8 @@ def build_app(
                 note=str(body.get("note") or ""),
             )
             return {"ok": True, "entry": entry}
+        except WriteConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="项目不存在") from exc
         except ValueError as exc:

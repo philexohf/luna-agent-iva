@@ -361,6 +361,13 @@ class Experiments:
         return [self.get(sid, p.stem) for p in paths[:20]]
 
     def adopt(self, sid, eid):
+        # Hold regression membership stable through the version-checked commit.
+        # Lock order is regression then solution, never the reverse.
+        project_id = self.solutions.get(sid, user_id=self.uid).project_id
+        with self.feedback.regression_lock(project_id):
+            return self._adopt_locked(sid, eid)
+
+    def _adopt_locked(self, sid, eid):
         data = self.get(sid, eid)
         if data["recommended"] is None:
             raise ValueError("本次实验没有推荐候选")

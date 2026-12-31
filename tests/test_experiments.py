@@ -1192,3 +1192,24 @@ def test_concurrent_regression_updates_preserve_both_samples(setup, monkeypatch)
     with ThreadPoolExecutor(2) as pool:
         assert len(list(pool.map(add, ["a.png", "b.png"]))) == 2
     assert {r["sample"] for r in read(sol.project_id)} == {"a.png", "b.png", "ng.png", "ok.png"}
+
+
+def test_adoption_holds_regression_lock_through_version_commit(setup, monkeypatch):
+    from luna_industrial.engine.workflow import exclusive_run
+
+    ag, _, sol, _ = setup
+    service = Experiments(ag.solutions, ag.vision, "default")
+    job = ag.jobs.wait(service.submit(ag.jobs, sol.id).id, timeout=15)
+    assert job.status == "succeeded", job.error
+    path = ag.feedback._regression_path(sol.project_id).with_suffix(".lock")
+    apply = ag.solutions.apply
+
+    def checked_apply(*args, **kwargs):
+        with exclusive_run(path) as acquired:
+            assert not acquired
+        return apply(*args, **kwargs)
+
+    monkeypatch.setattr(ag.solutions, "apply", checked_apply)
+    assert service.adopt(sol.id, job.result["experiment_id"]).version == 2
+    with exclusive_run(path) as acquired:
+        assert acquired

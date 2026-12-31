@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import pytest
 
+# Spawned Windows workers import this module without pytest's conftest.
+from _bootstrap import ensure_package_importable
+
+ensure_package_importable()
+
 from luna_industrial.industrial.project import ProjectStore
 from luna_industrial.industrial.solution import SolutionStore
 
@@ -74,3 +79,42 @@ def test_artifact_record_hash_and_boundary(tmp_path):
         solutions.record_artifact(sol.id, 1, "script", str(outside), user_id="alice")
     with pytest.raises(ValueError):
         solutions.record_artifact(sol.id, 1, "unknown", str(target), user_id="alice")
+
+
+def _race_edit(root, sid, key, ready, start, results):
+    from luna_industrial.industrial.util import WriteConflict
+
+    store = SolutionStore(ProjectStore(root))
+    ready.put(key)
+    assert start.wait(15)
+    try:
+        results.put(store.apply(sid, {key: True}, user_id="alice", expected_version=1).version)
+    except WriteConflict:
+        results.put("conflict")
+
+
+def test_version_compare_and_write_across_processes(tmp_path):
+    import multiprocessing
+
+    _, store, p = _ctx(tmp_path)
+    sol = store.create(p.id, "shared", user_id="alice")
+    ctx = multiprocessing.get_context("spawn")
+    ready, start, results = ctx.Queue(), ctx.Event(), ctx.Queue()
+    workers = [ctx.Process(target=_race_edit, args=(tmp_path, sol.id, key, ready, start, results))
+               for key in ("a", "b")]
+    for worker in workers:
+        worker.start()
+    try:
+        assert {ready.get(timeout=15), ready.get(timeout=15)} == {"a", "b"}
+        start.set()
+        assert {results.get(timeout=15), results.get(timeout=15)} == {2, "conflict"}
+    finally:
+        start.set()
+        for worker in workers:
+            worker.join(15)
+    assert all(w.exitcode == 0 for w in workers)
+    assert [v.version for v in store.list_versions(sol.id, user_id="alice")] == [1, 2]
+    assert store.get_version(sol.id, 2, user_id="alice").spec in ({"a": True}, {"b": True})
+    with pytest.raises(ValueError, match="已变更"):
+        store.set_status(sol.id, "exported", user_id="alice", expected_version=1)
+    assert store.get(sol.id, user_id="alice").status == "draft"

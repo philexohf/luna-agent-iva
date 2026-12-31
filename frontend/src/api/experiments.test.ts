@@ -126,3 +126,16 @@ it('sends both approved regression limits with the evidence and cap', async () =
     confirm: true, version: 2, context_id: 'ctx', evidence_id: 'ev', adaptive_budget: 3, goal,
   })
 })
+
+it('pins edits and rollback to the displayed versions, including legacy ticket revision zero', async () => {
+  const request = vi.fn(async (_url: string, _init: RequestInit) => new Response('{}'))
+  vi.stubGlobal('fetch', request)
+  await endpoints.applySolution('sol', { score: 1 }, 'review', 4)
+  await endpoints.rollbackSolution('sol', 1, 4)
+  await endpoints.updateFeedbackStatus('fb', 'verified', 0)
+  expect(request.mock.calls.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
+    { patch: { score: 1 }, reason: 'review', expected_version: 4 },
+    { version: 1, reason: '手动回滚', expected_version: 4 },
+    { status: 'verified', expected_revision: 0 },
+  ])
+})

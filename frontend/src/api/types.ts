@@ -513,6 +513,7 @@ export interface AuditItem {
 }
 
 export interface FeedbackRecord {
+  revision?: number
   id: string
   project_id: string
   owner: string

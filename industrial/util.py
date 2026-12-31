@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -13,6 +14,35 @@ from typing import Any
 FAILED_PREFIX = "参数错误: "
 FAILED_EXEC = "工具执行异常: "
 FAILED_DENY = "安全拒绝: "
+
+
+class WriteConflict(ValueError):
+    """Another writer changed the record or is still committing it."""
+
+
+def check_revision(expected: int | None, current: int, subject: str) -> None:
+    if expected is None:
+        return  # Compatibility for callers without an optimistic concurrency token.
+    if type(expected) is not int or expected < 0:
+        raise ValueError("预期版本必须是非负整数")
+    if expected != current:
+        raise WriteConflict(f"{subject}已变更，请刷新后重新核对")
+
+
+@contextmanager
+def write_lock(target: Path):
+    """Lock a stable sibling: atomic replacement changes the data file's inode."""
+    from ..engine.workflow import exclusive_run
+
+    deadline = time.monotonic() + 5
+    while True:
+        with exclusive_run(target.with_suffix(".lock")) as acquired:
+            if acquired:
+                yield
+                return
+        if time.monotonic() >= deadline:
+            raise WriteConflict("数据正在更新，请稍后重试")
+        time.sleep(0.02)
 
 
 def now_iso() -> str:

@@ -107,10 +107,11 @@ export function FeedbackTab({ projectId, refreshTick, onRefresh, onUnauthorized 
 
   const setStatus = async (fb: FeedbackRecord, status: string) => {
     try {
-      await endpoints.updateFeedbackStatus(fb.id, status)
+      await endpoints.updateFeedbackStatus(fb.id, status, fb.revision ?? 0)
       await load()
     } catch (e) {
       handleErr(e)
+      if ((e as { status?: number }).status === 409) await load()
     }
   }
 

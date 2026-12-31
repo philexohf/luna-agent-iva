@@ -331,3 +331,27 @@ def test_busy_switch_preserves_project_history(tmp_path):
         response = client.post("/api/projects/switch", json={"project_id": b})
     assert response.status_code == 409
     assert ag.current_project_id == a and ag.messages == history
+
+
+def test_stale_solution_and_feedback_writes_are_rejected(tmp_path):
+    client, app = _client(tmp_path)
+    ag = app.state.agent
+    pid = ag.projects.create("concurrent").id
+    sid = ag.solutions.create(pid, "trial").id
+    url = f"/api/solutions/{sid}"
+    with client:
+        body = {"patch": {"score": 1}, "expected_version": 1}
+        assert client.patch(url, json=body).status_code == 200
+        assert client.patch(url, json=body).status_code == 409
+        assert client.patch(url, json={**body, "expected_version": True}).status_code == 400
+        assert client.post(url + "/rollback", json={"version": 1, "expected_version": 1}).status_code == 409
+        assert client.get(url).json()["solution"]["version"] == 2
+        assert client.post(url + "/rollback", json={"version": 1, "expected_version": 2}).status_code == 200
+
+        fb = ag.feedback.create(pid, kind="other")
+        url = f"/api/feedback/{fb['id']}/status"
+        res = client.post(url, json={"status": "verified", "expected_revision": 0})
+        assert res.json()["feedback"]["revision"] == 1
+        assert client.post(url, json={"status": "closed", "expected_revision": 0}).status_code == 409
+        assert ag.feedback.get(fb["id"])["status"] == "verified"
+        assert client.post(url, json={"status": "closed"}).status_code == 200

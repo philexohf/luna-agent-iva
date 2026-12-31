@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 import json
-import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-from ..engine.workflow import exclusive_run
 from .samples import SampleStore
 from .evaluation import evaluate, match_labels, norm_verdict, sample_path
 from .project import ProjectStore
 from .runs import RunRecord, RunStore
-from .util import atomic_write_json, now_iso, read_json, resolve_within, safe_segment
+from .util import atomic_write_json, check_revision, now_iso, read_json, resolve_within, safe_segment, write_lock
 
 FEEDBACK_KINDS = ("false_positive", "false_negative", "other")
 PRIORITIES = ("high", "medium", "low")
@@ -148,8 +146,6 @@ class FeedbackStore:
         fb_id = safe_segment(feedback_id, "feedback_id") if feedback_id else f"fb_{uuid.uuid4().hex[:12]}"
         folder = self._dir(project_id, user_id)
         target = folder / f"{fb_id}.json"
-        if target.exists():
-            raise ValueError(f"参数错误: 反馈工单已存在: {fb_id}")
         record = {
             "id": fb_id,
             "project_id": project_id,
@@ -166,10 +162,14 @@ class FeedbackStore:
             "baseline_run_id": baseline_run_id,
             "current_run_id": current_run_id,
             "status": "open",
+            "revision": 0,
             "created_at": now_iso(),
             "updated_at": now_iso(),
         }
-        atomic_write_json(target, record)
+        with write_lock(target):
+            if target.exists():
+                raise ValueError(f"参数错误: 反馈工单已存在: {fb_id}")
+            atomic_write_json(target, record)
         self.projects.trace(project_id, "feedback.create", fb_id, {"kind": kind, "sample": sample_rel}, owner=user_id)
         return record
 
@@ -192,14 +192,18 @@ class FeedbackStore:
                 items.append(data)
         return items
 
-    def update_status(self, feedback_id: str, status: str, *, user_id: str = "default") -> dict[str, Any]:
+    def update_status(self, feedback_id: str, status: str, *, user_id: str = "default",
+                      expected_revision: int | None = None) -> dict[str, Any]:
         if status not in ("open", "verified", "closed"):
             raise ValueError("参数错误: status 只支持 open / verified / closed")
         fb = self.get(feedback_id, user_id=user_id)
-        fb["status"] = status
-        fb["updated_at"] = now_iso()
-        target = self._dir(fb["project_id"], user_id) / f"{fb['id']}.json"
-        atomic_write_json(target, fb)
+        target = self._dir(fb["project_id"], user_id) / f"{safe_segment(feedback_id, 'feedback_id')}.json"
+        with write_lock(target):
+            fb = self.get(feedback_id, user_id=user_id)
+            revision = fb.get("revision", 0)
+            check_revision(expected_revision, revision, "反馈工单")
+            fb.update(status=status, updated_at=now_iso(), revision=revision + 1)
+            atomic_write_json(target, fb)
         self.projects.trace(fb["project_id"], "feedback.status", f"{fb['id']} → {status}", owner=user_id)
         return fb
 
@@ -290,22 +294,16 @@ class FeedbackStore:
             "note": str(note or ""),
             "added_at": now_iso(),
         }
-        # Lock a stable sibling: atomic replacement changes the JSON file's inode.
-        target = self._regression_path(project_id)
-        deadline = time.monotonic() + 5
-        while True:
-            with exclusive_run(target.with_suffix(".lock")) as acquired:
-                if acquired:
-                    regs = self.list_regression(project_id, user_id=user_id)
-                    regs = [r for r in regs if r.get("sample") != rel]
-                    regs.append(entry)
-                    atomic_write_json(target, {"project_id": project_id, "entries": regs})
-                    break
-            if time.monotonic() >= deadline:
-                raise ValueError("回归集正在更新，请稍后重试")
-            time.sleep(0.02)
+        with self.regression_lock(project_id):
+            regs = self.list_regression(project_id, user_id=user_id)
+            regs = [r for r in regs if r.get("sample") != rel]
+            regs.append(entry)
+            atomic_write_json(self._regression_path(project_id), {"project_id": project_id, "entries": regs})
         self.projects.trace(project_id, "regression.add", rel, {"expected_verdict": entry["expected_verdict"]}, owner=user_id)
         return entry
+
+    def regression_lock(self, project_id: str):
+        return write_lock(self._regression_path(project_id))
 
     def list_regression(self, project_id: str, *, user_id: str = "default") -> list[dict[str, Any]]:
         self.projects.get(project_id, owner=user_id)

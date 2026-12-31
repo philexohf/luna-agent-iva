@@ -29,10 +29,9 @@ export function SolutionsTab({ projectId, models: shared, refreshTick, onRefresh
     params: { score_threshold: 0.5 },
     truth_path: 'truth.json',
   }, null, 2))
-  const [patchOpen, setPatchOpen] = useState(false)
+  const [edit, setEdit] = useState<{ id: string; version: number; action: 'patch' | 'rollback' } | null>(null)
   const [patchText, setPatchText] = useState('{"params":{"score_threshold":0.55}}')
   const [patchReason, setPatchReason] = useState('参数调整')
-  const [rollbackOpen, setRollbackOpen] = useState(false)
   const [rollbackVersion, setRollbackVersion] = useState(1)
   const [diffOpen, setDiffOpen] = useState(false)
   const [diffV1, setDiffV1] = useState(1)
@@ -222,7 +221,7 @@ export function SolutionsTab({ projectId, models: shared, refreshTick, onRefresh
   }
 
   const doPatch = async () => {
-    if (!selectedId) return
+    if (!edit || edit.id !== selectedId) return
     let patch: Record<string, unknown>
     try {
       patch = JSON.parse(patchText || '{}')
@@ -230,28 +229,38 @@ export function SolutionsTab({ projectId, models: shared, refreshTick, onRefresh
       return message.error('patch 不是合法 JSON')
     }
     try {
-      const data = await endpoints.applySolution(selectedId, patch, patchReason)
+      const data = await endpoints.applySolution(selectedId, patch, patchReason, edit.version)
       message.success(`已生成 v${data.version.version}`)
-      setPatchOpen(false)
+      setEdit(null)
       await loadDetail(selectedId)
       await loadSolutions()
       onRefresh()
     } catch (e) {
       handleErr(e)
+      if ((e as { status?: number }).status === 409) {
+        setEdit(null)
+        await loadDetail(selectedId)
+        await loadSolutions()
+      }
     }
   }
 
   const doRollback = async () => {
-    if (!selectedId) return
+    if (!edit || edit.id !== selectedId) return
     try {
-      const data = await endpoints.rollbackSolution(selectedId, rollbackVersion)
+      const data = await endpoints.rollbackSolution(selectedId, rollbackVersion, edit.version)
       message.success(`已回滚并生成 v${data.version.version}`)
-      setRollbackOpen(false)
+      setEdit(null)
       await loadDetail(selectedId)
       await loadSolutions()
       onRefresh()
     } catch (e) {
       handleErr(e)
+      if ((e as { status?: number }).status === 409) {
+        setEdit(null)
+        await loadDetail(selectedId)
+        await loadSolutions()
+      }
     }
   }
 
@@ -309,7 +318,7 @@ export function SolutionsTab({ projectId, models: shared, refreshTick, onRefresh
         ))}
       </div>
 
-      {detail && (
+      {detail && detail.solution.id === selectedId && (
         <div>
           <div className="stat-row">
             <div className="stat"><b>v{detail.solution.version}</b>当前版本</div>
@@ -319,10 +328,10 @@ export function SolutionsTab({ projectId, models: shared, refreshTick, onRefresh
           </div>
           <div className="row" style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
             <Button size="small" onClick={() => void doPreview()}>预览</Button>
-            <Button size="small" onClick={() => setPatchOpen(true)}>改参数</Button>
+            <Button size="small" onClick={() => setEdit({ id: detail.solution.id, version: detail.solution.version, action: 'patch' })}>改参数</Button>
             <ExperimentPanel key={detail.solution.id} sid={detail.solution.id} version={detail.solution.version}
               onError={handleErr} onApplied={() => { void loadDetail(detail.solution.id); onRefresh() }} />
-            <Button size="small" onClick={() => setRollbackOpen(true)}>回滚</Button>
+            <Button size="small" onClick={() => setEdit({ id: detail.solution.id, version: detail.solution.version, action: 'rollback' })}>回滚</Button>
             <Button size="small" onClick={() => setDiffOpen(true)}>版本差异</Button>
             <Button size="small" type="primary" onClick={() => void doExport()}>导出脚本包</Button>
           </div>
@@ -482,14 +491,14 @@ export function SolutionsTab({ projectId, models: shared, refreshTick, onRefresh
         </div>
       </Modal>
 
-      <Modal open={patchOpen} title="修改参数" okText="保存" onOk={() => void doPatch()} onCancel={() => setPatchOpen(false)} width={620}>
+      <Modal open={edit?.action === 'patch' && edit.id === selectedId} title={`修改参数 · 基于 v${edit?.version}`} okText="保存" onOk={() => void doPatch()} onCancel={() => setEdit(null)} width={620}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <Input placeholder="变更原因" value={patchReason} onChange={(e) => setPatchReason(e.target.value)} />
           <Input.TextArea rows={7} value={patchText} onChange={(e) => setPatchText(e.target.value)} />
         </div>
       </Modal>
 
-      <Modal open={rollbackOpen} title="回滚方案" okText="确认回滚" onOk={() => void doRollback()} onCancel={() => setRollbackOpen(false)}>
+      <Modal open={edit?.action === 'rollback' && edit.id === selectedId} title={`回滚方案 · 当前 v${edit?.version}`} okText="确认回滚" onOk={() => void doRollback()} onCancel={() => setEdit(null)}>
         <div className="muted" style={{ marginBottom: 8 }}>生成新版本，保留历史</div>
         <Input type="number" value={rollbackVersion} onChange={(e) => setRollbackVersion(parseInt(e.target.value || '1', 10))} />
       </Modal>
